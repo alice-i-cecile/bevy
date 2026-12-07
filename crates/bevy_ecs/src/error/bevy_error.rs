@@ -608,12 +608,17 @@ impl Display for BevyError {
             .map(|message| message.trim().to_string())
             .chain(self.chain().map(ToString::to_string))
             .collect();
-        match messages.as_slice() {
-            [context, error] if self.inner.context.len() == 1 => {
-                write!(f, "{context}: {error}")?;
+        // a single context message reads better inline
+        let head_len = if self.inner.context.len() == 1 { 2 } else { 1 };
+        let (head, causes) = messages.split_at(head_len.min(messages.len()));
+        if let Some((first, rest)) = head.split_first() {
+            f.write_str(first)?;
+            for message in rest {
+                f.write_str(": ")?;
+                f.write_str(message)?;
             }
-            messages => ErrorReport::fmt_messages(f, messages)?,
         }
+        ErrorReport::fmt_causes(f, causes)?;
         writeln!(f)?;
         self.format_backtrace(f)?;
         Ok(())
@@ -1066,11 +1071,22 @@ Caused by:
             .context("failed to upload")
             .unwrap_err();
         assert!(with_context.to_string().starts_with(
-            "failed to upload
+            "failed to upload: dispatch failure
 
 Caused by:
-\tdispatch failure
 \tno credentials provided
+"
+        ));
+        assert_eq!(
+            with_context.to_string().matches("dispatch failure").count(),
+            1
+        );
+
+        let without_source = Err::<(), _>(core::fmt::Error)
+            .context("failed to upload")
+            .unwrap_err();
+        assert!(without_source.to_string().starts_with(
+            "failed to upload: an error occurred when formatting an argument
 "
         ));
     }

@@ -10,7 +10,7 @@ use core::{
 /// Displays an error followed by its chain of [`Error::source`] causes.
 ///
 /// An error's own [`Display`] is only its message, leaving its causes out.
-/// Errors returned to Bevy as a [`BevyError`](crate::error::BevyError) are already reported this way,
+/// Errors returned to Bevy as a [`BevyError`](crate::error::BevyError) already include their source chain,
 /// so use this when logging an error directly.
 ///
 /// # Examples
@@ -43,17 +43,14 @@ impl<'a> ErrorReport<'a> {
         core::iter::successors(Some(self.0), |&error| error.source())
     }
 
-    /// Writes the first message, then the rest as an indented "Caused by:" list.
-    pub(super) fn fmt_messages(f: &mut Formatter<'_>, messages: &[String]) -> Result {
-        let Some((first, causes)) = messages.split_first() else {
+    /// Writes `causes` as an indented "Caused by:" list, if there are any.
+    pub(super) fn fmt_causes(f: &mut Formatter<'_>, causes: &[String]) -> Result {
+        if causes.is_empty() {
             return Ok(());
-        };
-        write!(f, "{first}")?;
-        if !causes.is_empty() {
-            write!(f, "\n\nCaused by:")?;
-            for line in causes.iter().flat_map(|cause| cause.lines()) {
-                write!(f, "\n\t{line}")?;
-            }
+        }
+        write!(f, "\n\nCaused by:")?;
+        for line in causes.iter().flat_map(|cause| cause.lines()) {
+            write!(f, "\n\t{line}")?;
         }
         Ok(())
     }
@@ -62,7 +59,11 @@ impl<'a> ErrorReport<'a> {
 impl Display for ErrorReport<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let messages: Vec<String> = self.chain().map(ToString::to_string).collect();
-        Self::fmt_messages(f, &messages)
+        let Some((first, causes)) = messages.split_first() else {
+            return Ok(());
+        };
+        write!(f, "{first}")?;
+        Self::fmt_causes(f, causes)
     }
 }
 
