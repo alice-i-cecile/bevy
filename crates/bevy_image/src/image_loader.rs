@@ -187,13 +187,13 @@ impl Default for ImageLoaderSettings {
 #[derive(Debug, Error)]
 pub enum ImageLoaderError {
     /// An error occurred while trying to load the image bytes.
-    #[error("Failed to load image bytes")]
+    #[error("Failed to load image bytes: {0}")]
     Io(#[from] std::io::Error),
     /// An error occurred while trying to decode the image bytes.
-    #[error("Could not load texture file")]
+    #[error("Could not load texture file: {0}")]
     FileTexture(#[from] FileTextureError),
     /// An error occurred while trying to interpret the image bytes as an array texture.
-    #[error("Invalid array layout")]
+    #[error("Invalid array layout: {0}")]
     ArrayLayout(#[from] TextureReinterpretationError),
 }
 
@@ -289,7 +289,7 @@ impl AssetLoader for ImageLoader {
 
 /// An error that occurs when loading a texture from a file.
 #[derive(Error, Debug)]
-#[error("Error reading image file {path}")]
+#[error("Error reading image file {path}: {error}.")]
 pub struct FileTextureError {
     #[source]
     error: TextureError,

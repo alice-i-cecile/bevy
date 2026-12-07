@@ -1229,6 +1229,17 @@ Caused by:
     }
 
     #[test]
+    fn bevy_errors_render_their_own_causes() {
+        let mut world = crate::world::World::new();
+        let entity = world.spawn_empty().id();
+        world.despawn(entity);
+        let error = BevyError::from(world.try_despawn(entity).unwrap_err());
+
+        // the message names the whole chain, so there is nothing left to list
+        assert!(!error.to_string().contains("Caused by:"));
+    }
+
+    #[test]
     fn display_multiline_cause() {
         assert!(
             dispatch_failure_with("no credentials provided\ncheck your profile")

@@ -150,7 +150,7 @@ pub enum ProcessError {
         ambiguous_processor_names: Vec<&'static str>,
     },
     /// Encountered an [`AssetReaderError`] for this path.
-    #[error("Encountered an AssetReader error for '{path}'")]
+    #[error("Encountered an AssetReader error for '{path}': {err}")]
     #[from(ignore)]
     AssetReaderError {
         path: AssetPath<'static>,
@@ -158,7 +158,7 @@ pub enum ProcessError {
         err: AssetReaderError,
     },
     /// Encountered an [`AssetWriterError`] for this path.
-    #[error("Encountered an AssetWriter error for '{path}'")]
+    #[error("Encountered an AssetWriter error for '{path}': {err}")]
     #[from(ignore)]
     AssetWriterError {
         path: AssetPath<'static>,
@@ -172,7 +172,7 @@ pub enum ProcessError {
     #[error(transparent)]
     MissingProcessedAssetWriterError(#[from] MissingProcessedAssetWriterError),
     /// Encountered an [`AssetReaderError`] when reading the asset metadata for this path.
-    #[error("Failed to read asset metadata for {path}")]
+    #[error("Failed to read asset metadata for {path}: {err}")]
     #[from(ignore)]
     ReadAssetMetaError {
         path: AssetPath<'static>,
@@ -192,7 +192,7 @@ pub enum ProcessError {
     #[from(ignore)]
     AssetSaveError(BevyError),
     /// Encountered an error while transforming the asset.
-    #[error("Encountered an error while transforming the asset")]
+    #[error("Encountered an error while transforming the asset: {0}")]
     #[from(ignore)]
     AssetTransformError(#[source] Box<dyn core::error::Error + Send + Sync + 'static>),
     /// Assets without extensions are not supported.

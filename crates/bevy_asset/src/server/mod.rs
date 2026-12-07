@@ -2271,7 +2271,7 @@ pub enum AssetLoadError {
     MissingProcessedAssetReaderError(#[from] MissingProcessedAssetReaderError),
     #[error("Encountered an error while reading asset metadata bytes")]
     AssetMetaReadError,
-    #[error("Failed to deserialize meta for asset {path}")]
+    #[error("Failed to deserialize meta for asset {path}: {error}")]
     DeserializeMeta {
         path: AssetPath<'static>,
         #[source]
@@ -2330,7 +2330,7 @@ impl AssetLoaderError {
 
 /// An error that occurs while resolving an asset added by `add_async`.
 #[derive(Error, Debug, Clone)]
-#[error("An error occurred while resolving an asset added by `add_async`")]
+#[error("An error occurred while resolving an asset added by `add_async`: {error}")]
 pub struct AddAsyncError {
     #[source]
     error: Arc<dyn core::error::Error + Send + Sync + 'static>,
@@ -2405,11 +2405,11 @@ pub enum WriteDefaultMetaError {
     MissingAssetSource(#[from] MissingAssetSourceError),
     #[error(transparent)]
     MissingAssetWriter(#[from] MissingAssetWriterError),
-    #[error("failed to write default asset meta file")]
+    #[error("failed to write default asset meta file: {0}")]
     FailedToWriteMeta(#[from] AssetWriterError),
     #[error("asset meta file already exists, so avoiding overwrite")]
     MetaAlreadyExists,
-    #[error("encountered an I/O error while reading the existing meta file")]
+    #[error("encountered an I/O error while reading the existing meta file: {0}")]
     IoErrorFromExistingMetaCheck(#[source] Arc<std::io::Error>),
     #[error("encountered HTTP status {0} when reading the existing meta file")]
     HttpErrorFromExistingMetaCheck(u16),

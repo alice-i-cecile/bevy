@@ -353,7 +353,7 @@ pub enum LoadDirectError {
     #[error("Requested to load an asset path ({0:?}) with a subasset, but this is unsupported. See issue #18291")]
     RequestedSubasset(AssetPath<'static>),
     /// A general [`AssetLoadError`] for an asset dependency.
-    #[error("Failed to load dependency {dependency:?}")]
+    #[error("Failed to load dependency {dependency:?}: {error}")]
     LoadError {
         /// Which dependency failed.
         dependency: AssetPath<'static>,
@@ -367,10 +367,10 @@ pub enum LoadDirectError {
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum DeserializeMetaError {
     /// Failed to deserialize the asset metadata.
-    #[error("Failed to deserialize asset meta")]
+    #[error("Failed to deserialize asset meta: {0}")]
     DeserializeSettings(#[from] SpannedError),
     /// Failed to deserialize the minimal asset metadata.
-    #[error("Failed to deserialize minimal asset meta")]
+    #[error("Failed to deserialize minimal asset meta: {0}")]
     DeserializeMinimal(#[source] SpannedError),
 }
 
@@ -765,7 +765,7 @@ pub enum ReadAssetBytesError {
     #[error(transparent)]
     ReadAssetError(#[from] ReadAssetError),
     /// Encountered an I/O error while loading an asset.
-    #[error("Encountered an io error while loading asset at `{}`", path.display())]
+    #[error("Encountered an io error while loading asset at `{}`: {source}", path.display())]
     Io {
         path: PathBuf,
         source: std::io::Error,

@@ -54,7 +54,7 @@ pub enum AssetReaderError {
     NotFound(PathBuf),
 
     /// Encountered an I/O error while loading an asset.
-    #[error("Encountered an I/O error while loading asset")]
+    #[error("Encountered an I/O error while loading asset: {0}")]
     Io(#[source] Arc<std::io::Error>),
 
     /// The HTTP request completed but returned an unhandled [HTTP response status code](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status).
@@ -326,7 +326,7 @@ pub type PathStream = dyn Stream<Item = PathBuf> + Unpin + Send;
 #[derive(Error, Debug)]
 pub enum AssetWriterError {
     /// Encountered an I/O error while loading an asset.
-    #[error("encountered an io error while loading asset")]
+    #[error("encountered an io error while loading asset: {0}")]
     Io(#[from] std::io::Error),
 }
 

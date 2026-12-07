@@ -113,10 +113,10 @@ pub enum SvgError {
 #[derive(Debug, Error)]
 pub enum SvgLoaderError {
     /// The file could not be read.
-    #[error("failed to read SVG file")]
+    #[error("failed to read SVG file: {0}")]
     Io(#[from] std::io::Error),
     /// The file could not be turned into an image.
-    #[error("failed to load SVG file {path}")]
+    #[error("failed to load SVG file {path}: {error}")]
     Svg {
         /// The asset path of the file.
         path: String,

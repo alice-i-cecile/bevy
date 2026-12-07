@@ -20,7 +20,7 @@ use thiserror::Error;
 pub enum PrepareAssetError<E: Send + Sync + 'static> {
     #[error("Failed to prepare asset")]
     RetryNextUpdate(E),
-    #[error("Failed to build bind group")]
+    #[error("Failed to build bind group: {0}")]
     AsBindGroupError(#[source] AsBindGroupError),
 }
 
