@@ -4,7 +4,7 @@ use alloc::{
 };
 use core::{
     error::Error,
-    fmt::{Display, Formatter, Result},
+    fmt::{Debug, Display, Formatter, Result},
 };
 
 /// Displays an error followed by its chain of [`Error::source`] causes.
@@ -28,8 +28,17 @@ use core::{
 ///     .to_string()
 ///     .starts_with("Could not despawn entity\n\nCaused by:\n\tEntity despawned"));
 /// ```
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ErrorReport<'a>(&'a (dyn Error + 'static));
+
+impl Debug for ErrorReport<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        // This intentionally formats the same for `Display` and `Debug`
+        // in order to improve the reporting when unwrapping an Error
+        // This pattern is used for std's `std::error::Report` type!
+        Display::fmt(self, f)
+    }
+}
 
 impl<'a> ErrorReport<'a> {
     /// Creates a report of `error` and its causes.

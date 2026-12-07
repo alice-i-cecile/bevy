@@ -634,12 +634,10 @@ impl Display for BevyError {
 
 impl Debug for BevyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        writeln!(f, "{:?}", self.inner.error)?;
-        if !self.inner.context.is_empty() {
-            writeln!(f, "context: {:?}", self.inner.context)?;
-        }
-        self.format_backtrace(f)?;
-        Ok(())
+        // This intentionally formats the same for `Display` and `Debug`
+        // in order to improve the reporting when unwrapping an Error
+        // This pattern is used for std's `std::error::Report` type!
+        Display::fmt(self, f)
     }
 }
 
