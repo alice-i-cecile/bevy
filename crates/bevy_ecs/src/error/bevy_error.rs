@@ -1,4 +1,3 @@
-use super::ErrorReport;
 use alloc::{
     borrow::Cow,
     boxed::Box,
@@ -246,7 +245,8 @@ impl BevyError {
     /// assert_eq!(messages, ["disk on fire"]);
     /// ```
     pub fn chain(&self) -> impl Iterator<Item = &(dyn Error + 'static)> {
-        ErrorReport::new(self.inner()).chain()
+        let inner: &(dyn Error + 'static) = self.inner();
+        core::iter::successors(Some(inner), |&error| error.source())
     }
 
     fn format_backtrace(&self, _f: &mut impl core::fmt::Write) -> core::fmt::Result {
@@ -596,18 +596,53 @@ where
     }
 }
 
+/// Appends the error and its causes to `messages`, skipping any cause its own source rendered.
+///
+/// Each cause is only compared to the message it hangs off, so unrelated messages cannot hide
+/// it, and a chain that renders itself all the way down collapses to its first message.
+// TODO: replace the substring test with an explicit `renders_own_source` marker on each error,
+// which needs `error_generic_member_access` to be stable to query from a `&dyn Error`.
+fn push_unrendered<'a>(
+    chain: impl Iterator<Item = &'a (dyn Error + 'static)>,
+    messages: &mut Vec<String>,
+) {
+    let mut rendered: Option<String> = None;
+    for cause in chain {
+        let message = cause.to_string();
+        let is_rendered = rendered
+            .as_ref()
+            .is_some_and(|rendered| rendered.contains(&message));
+        if !is_rendered && !message.is_empty() {
+            messages.push(message.clone());
+        }
+        rendered = Some(message);
+    }
+}
+
+/// Writes `causes` as an indented "Caused by:" list, if there are any.
+fn fmt_causes(f: &mut core::fmt::Formatter<'_>, causes: &[String]) -> core::fmt::Result {
+    if causes.is_empty() {
+        return Ok(());
+    }
+    write!(f, "\n\nCaused by:")?;
+    for line in causes.iter().flat_map(|cause| cause.lines()) {
+        write!(f, "\n\t{line}")?;
+    }
+    Ok(())
+}
+
 impl Display for BevyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // context is stored oldest first, so reverse it to lead with the most recent,
-        // then follow with the wrapped error and its `source` chain
-        let messages: Vec<String> = self
+        // then follow with the wrapped error and whatever part of its chain it doesn't render
+        let mut messages: Vec<String> = self
             .inner
             .context
             .iter()
             .rev()
             .map(|message| message.trim().to_string())
-            .chain(self.chain().map(ToString::to_string))
             .collect();
+        push_unrendered(self.chain(), &mut messages);
         // a single context message reads better inline
         let head_len = if self.inner.context.len() == 1 { 2 } else { 1 };
         let (head, causes) = messages.split_at(head_len.min(messages.len()));
@@ -618,7 +653,7 @@ impl Display for BevyError {
                 f.write_str(message)?;
             }
         }
-        ErrorReport::fmt_causes(f, causes)?;
+        fmt_causes(f, causes)?;
 
         #[cfg(feature = "backtrace")]
         {
@@ -1090,6 +1125,107 @@ Caused by:
         assert!(without_source
             .to_string()
             .starts_with("failed to upload: an error occurred when formatting an argument"));
+    }
+
+    #[test]
+    fn keeps_the_error_when_a_context_duplicates_it() {
+        let error = Err::<(), _>(core::fmt::Error)
+            .context("an error occurred when formatting an argument")
+            .unwrap_err();
+        assert_eq!(
+            error
+                .to_string()
+                .matches("an error occurred when formatting an argument")
+                .count(),
+            2
+        );
+    }
+
+    /// An error with no source of its own.
+    #[derive(Debug)]
+    struct Leaf(&'static str);
+
+    impl core::fmt::Display for Leaf {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl core::error::Error for Leaf {}
+
+    /// An error that names its source in its own message, like most Bevy errors.
+    #[derive(Debug)]
+    struct NamesSource {
+        message: &'static str,
+        source: Leaf,
+    }
+
+    impl core::fmt::Display for NamesSource {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "{}: {}", self.message, self.source.0)
+        }
+    }
+
+    impl core::error::Error for NamesSource {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+            Some(&self.source)
+        }
+    }
+
+    /// An error whose message is only a label, like many third-party errors.
+    #[derive(Debug)]
+    struct LabelOnly<S>(S, &'static str);
+
+    impl<S> core::fmt::Display for LabelOnly<S> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(self.1)
+        }
+    }
+
+    impl<S: core::error::Error + 'static> core::error::Error for LabelOnly<S> {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn skips_rendered_causes() {
+        let error = BevyError::from(NamesSource {
+            message: "failed to load",
+            source: Leaf("disk on fire"),
+        });
+        assert!(error
+            .to_string()
+            .starts_with("failed to load: disk on fire"));
+        assert!(!error.to_string().contains("Caused by:"));
+    }
+
+    #[test]
+    fn skips_only_the_rendered_cause() {
+        let error = BevyError::from(LabelOnly(
+            NamesSource {
+                message: "failed to load",
+                source: Leaf("disk on fire"),
+            },
+            "asset failed",
+        ));
+        assert!(error.to_string().starts_with(
+            "asset failed
+
+Caused by:
+\tfailed to load: disk on fire"
+        ));
+    }
+
+    #[test]
+    fn keeps_causes_that_are_not_rendered() {
+        let error = BevyError::from(LabelOnly(Leaf("disk on fire"), "asset failed"));
+        assert!(error.to_string().starts_with(
+            "asset failed
+
+Caused by:
+\tdisk on fire"
+        ));
     }
 
     #[test]
