@@ -604,7 +604,9 @@ pub fn resolve_scene_patches(
                             let mut patch = patches.get_mut(id).unwrap();
                             patch.resolved = Some(Arc::new(resolved));
                         }
-                        Err(err) => error!("Failed to resolve scene {id}: {err}"),
+                        Err(err) => {
+                            error!("Failed to resolve scene {id}: {}", ErrorReport::new(&err));
+                        }
                     }
                 }
             }
@@ -626,7 +628,10 @@ pub fn resolve_scene_patches(
                 if let Some(mut list_patch) = list_patches.get_mut(id)
                     && let Err(err) = list_patch.resolve(&assets, &patches)
                 {
-                    error!("Failed to resolve scene list {id}: {err}");
+                    error!(
+                        "Failed to resolve scene list {id}: {}",
+                        ErrorReport::new(&err)
+                    );
                 }
             }
             AssetEvent::Removed { id } => {
