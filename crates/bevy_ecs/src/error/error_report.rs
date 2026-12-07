@@ -71,7 +71,7 @@ impl Display for ErrorReport<'_> {
 mod tests {
     use super::ErrorReport;
     use crate::{error::BevyError, world::World};
-    use alloc::{format, string::ToString};
+    use alloc::string::ToString;
 
     #[test]
     fn without_source() {
@@ -88,8 +88,8 @@ mod tests {
 
         let report = ErrorReport::new(&error).to_string();
         assert!(report.contains(&entity.to_string()));
-        assert!(BevyError::from(error)
-            .to_string()
-            .starts_with(&format!("{report}\n")));
+        let rendered = BevyError::from(error).to_string();
+        assert!(rendered.starts_with(&report));
+        assert!(!rendered.ends_with('\n'));
     }
 }

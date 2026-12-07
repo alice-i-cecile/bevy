@@ -249,7 +249,7 @@ impl BevyError {
         ErrorReport::new(self.inner()).chain()
     }
 
-    fn format_backtrace(&self, _f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn format_backtrace(&self, _f: &mut impl core::fmt::Write) -> core::fmt::Result {
         #[cfg(feature = "backtrace")]
         {
             let f = _f;
@@ -619,8 +619,15 @@ impl Display for BevyError {
             }
         }
         ErrorReport::fmt_causes(f, causes)?;
-        writeln!(f)?;
-        self.format_backtrace(f)?;
+
+        #[cfg(feature = "backtrace")]
+        {
+            let mut backtrace = String::new();
+            self.format_backtrace(&mut backtrace)?;
+            if !backtrace.is_empty() {
+                write!(f, "\n{}", backtrace.trim_end())?;
+            }
+        }
         Ok(())
     }
 }
@@ -949,7 +956,7 @@ mod tests {
         assert!(as_result
             .unwrap_err()
             .to_string()
-            .starts_with("Didn't have anything!\n"));
+            .starts_with("Didn't have anything!"));
 
         let err: Result<i32, BevyError> =
             Err(BevyError::new(crate::error::Severity::Debug, "Oh no!"));
@@ -959,7 +966,7 @@ mod tests {
             .as_ref()
             .unwrap_err()
             .to_string()
-            .starts_with("Failed: Oh no!\n"));
+            .starts_with("Failed: Oh no!"));
 
         with_context = with_context.context("Something went wrong");
         assert!(with_context.unwrap_err().to_string().starts_with(
@@ -967,8 +974,7 @@ mod tests {
 
 Caused by:
 \tFailed
-\tOh no!
-"
+\tOh no!"
         ));
     }
 
@@ -1063,8 +1069,7 @@ Caused by:
             "dispatch failure
 
 Caused by:
-\tno credentials provided
-"
+\tno credentials provided"
         ));
 
         let with_context = Err::<(), _>(dispatch_failure())
@@ -1074,8 +1079,7 @@ Caused by:
             "failed to upload: dispatch failure
 
 Caused by:
-\tno credentials provided
-"
+\tno credentials provided"
         ));
         assert_eq!(
             with_context.to_string().matches("dispatch failure").count(),
@@ -1085,10 +1089,9 @@ Caused by:
         let without_source = Err::<(), _>(core::fmt::Error)
             .context("failed to upload")
             .unwrap_err();
-        assert!(without_source.to_string().starts_with(
-            "failed to upload: an error occurred when formatting an argument
-"
-        ));
+        assert!(without_source
+            .to_string()
+            .starts_with("failed to upload: an error occurred when formatting an argument"));
     }
 
     #[test]
@@ -1101,8 +1104,7 @@ Caused by:
 
 Caused by:
 \tno credentials provided
-\tcheck your profile
-"
+\tcheck your profile"
                 )
         );
     }
