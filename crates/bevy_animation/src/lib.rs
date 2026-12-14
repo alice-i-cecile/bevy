@@ -823,6 +823,7 @@ impl RootMotionMode {
 /// Configures the root motion for the entity. This must be placed in the same entity as the [`AnimationPlayer`].
 #[derive(Debug, Component, Clone, Copy, PartialEq, Eq, Reflect)]
 #[reflect(Component, Clone, PartialEq)]
+#[require(RootMotion)]
 #[component(on_remove = Self::on_remove)]
 pub struct RootMotionConfig {
     /// Describes which components of the bone should be extracted.
@@ -848,7 +849,6 @@ impl RootMotionConfig {
 /// spawned.
 #[derive(Component, Default, Reflect)]
 #[reflect(Component, Default, Clone)]
-#[component(on_remove=Self::on_remove)]
 pub struct AnimationPlayer {
     active_animations: HashMap<BlendNodeIndex, ActiveAnimation>,
 }
@@ -1115,15 +1115,6 @@ impl AnimationPlayer {
     /// If the animation isn't currently active, returns `None`.
     pub fn animation_mut(&mut self, animation: BlendNodeIndex) -> Option<&mut ActiveAnimation> {
         self.active_animations.get_mut(&animation)
-    }
-
-    fn on_remove(mut world: DeferredWorld<'_>, context: HookContext) {
-        // Removes potential [`RootMotion`] added by the [`AnimationPlayer`]
-        // Use queue_silenced because the entity may be despawned before the command is applied
-        world
-            .commands()
-            .entity(context.entity)
-            .queue_silenced(entity_command::remove::<RootMotion>());
     }
 }
 
@@ -2523,15 +2514,6 @@ mod tests {
             .entity_mut(animator_entity)
             .get::<RootMotion>()
             .is_none());
-    }
-
-    #[test]
-    fn test_root_motion_cleaning() {
-        let mut world = World::new();
-        let mut animation_player_entity =
-            world.spawn((AnimationPlayer::default(), RootMotion::default()));
-        animation_player_entity.remove::<AnimationPlayer>();
-        assert!(animation_player_entity.get::<RootMotion>().is_none());
     }
 
     #[test]
