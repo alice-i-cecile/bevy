@@ -1548,8 +1548,10 @@ pub fn animate_targets(
                 warn!("Animation application failed: {:?}", err);
             }
 
-            if is_root_target && let Some(config) = maybe_root_motion_config {
-                let mut root_motion_transform = entity_mut.get_mut::<Transform>().unwrap();
+            if is_root_target
+                && let Some(config) = maybe_root_motion_config
+                && let Some(mut root_motion_transform) = entity_mut.get_mut::<Transform>()
+            {
                 let translation_delta = if config.root_motion_mode.should_extract_translation() {
                     core::mem::take(&mut root_motion_transform.translation)
                 } else {
@@ -2714,5 +2716,18 @@ mod tests {
             accumulate_root_motion(&mut app, player, 3),
             Isometry3d::IDENTITY,
         );
+    }
+
+    #[test]
+    fn root_motion_target_without_a_transform_does_not_panic() {
+        let (mut app, _, bone) = root_motion_app(
+            RootMotionMode::Translation,
+            Isometry3d::IDENTITY,
+            Isometry3d::from_translation(Vec3::X),
+            &[1.0],
+        );
+        app.world_mut().entity_mut(bone).remove::<Transform>();
+
+        app.update();
     }
 }
