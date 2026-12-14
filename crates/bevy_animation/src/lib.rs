@@ -822,6 +822,7 @@ impl RootMotionMode {
 
 /// Configures the root motion for the entity. This must be placed in the same entity as the [`AnimationPlayer`].
 #[derive(Debug, Component, Clone, Copy, PartialEq, Eq, Reflect)]
+#[reflect(Component, Clone, PartialEq)]
 #[component(on_remove = Self::on_remove)]
 pub struct RootMotionConfig {
     /// Describes which components of the bone should be extracted.
