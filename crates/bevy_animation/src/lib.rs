@@ -754,7 +754,14 @@ impl ActiveAnimation {
     }
 }
 
-/// Contains the root motion extracted by the [`AnimationPlayer`].
+/// The motion of the root motion target since the last update.
+///
+/// Rotate [`translation_delta`](Self::translation_delta) by your entity's rotation before adding
+/// it, then multiply `rotation_delta` onto the right of that rotation.
+/// When rotation is extracted, both are relative to the previous pose of the target; otherwise,
+/// the translation is in the target's parent space.
+/// Transforms between the target and your entity are not applied.
+/// Required by [`RootMotionConfig`].
 #[derive(Debug, Clone, Component, Default, PartialEq, Reflect)]
 #[reflect(Component, Default)]
 pub struct RootMotion {
@@ -1250,12 +1257,7 @@ fn root_motion_delta(
     };
     let this_time = active_animation.seek_time;
     let between = |from, to| {
-        let from = root_motion_pose(curves, mode, from);
-        let to = root_motion_pose(curves, mode, to);
-        Isometry3d::new(
-            to.translation - from.translation,
-            to.rotation * from.rotation.inverse(),
-        )
+        root_motion_pose(curves, mode, from).inverse_mul(root_motion_pose(curves, mode, to))
     };
 
     // The animation wrapped around this update, and is still playing.
@@ -1265,12 +1267,7 @@ fn root_motion_delta(
         } else {
             (clip.duration, 0.0)
         };
-        let before = between(last_time, end);
-        let after = between(start, this_time);
-        Isometry3d::new(
-            before.translation + after.translation,
-            after.rotation * before.rotation,
-        )
+        between(last_time, end) * between(start, this_time)
     } else {
         between(last_time, this_time)
     }
@@ -1861,19 +1858,18 @@ impl<'a> Iterator for TriggeredEventsIter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use core::time::Duration;
-
     use crate::{
         self as bevy_animation,
         prelude::{BlendableCurve, BlendableKeyframeCurve},
     };
-    use bevy_app::{Last, ScheduleRunnerPlugin, TaskPoolPlugin};
+    use bevy_app::TaskPoolPlugin;
     use bevy_asset::AssetPlugin;
     use bevy_curve::{ConstantCurve, Interval};
-    use bevy_math::{Isometry3d, Vec3};
+    use bevy_math::Vec3;
     use bevy_reflect::map::{DynamicMap, Map};
-    use bevy_time::{TimePlugin, TimeSystems, TimeUpdateStrategy, Virtual};
+    use bevy_time::{TimePlugin, TimeUpdateStrategy, Virtual};
     use bevy_transform::components::Transform;
+    use core::time::Duration;
 
     use super::*;
 
@@ -2223,235 +2219,6 @@ mod tests {
         assert_eq!(value, None);
     }
 
-    #[track_caller]
-    fn compare_root_motion(
-        expected_translation: Vec3,
-        expected_rotation: Quat,
-        found: &RootMotion,
-    ) {
-        let translation_diff = expected_translation - found.translation_delta;
-        const TRANSLATION_DELTA_ERROR: f32 = 0.00001;
-        const ROTATION_DELTA_ERROR: f32 = 0.01;
-        assert!(
-            translation_diff.x.abs() <= TRANSLATION_DELTA_ERROR,
-            "Expected: {} | Found {}",
-            expected_translation.x,
-            found.translation_delta.x
-        );
-        assert!(
-            translation_diff.y.abs() <= TRANSLATION_DELTA_ERROR,
-            "Expected: {} | Found {}",
-            expected_translation.y,
-            found.translation_delta.y
-        );
-        assert!(
-            translation_diff.z.abs() <= TRANSLATION_DELTA_ERROR,
-            "Expected: {} | Found {}",
-            expected_translation.z,
-            found.translation_delta.z
-        );
-        assert!(
-            expected_rotation.angle_between(found.rotation_delta) <= ROTATION_DELTA_ERROR,
-            "Expected: {} | Found {} | Angle : {}",
-            expected_rotation,
-            found.rotation_delta,
-            expected_rotation.angle_between(found.rotation_delta)
-        );
-    }
-
-    #[track_caller]
-    fn root_motion_tests(
-        app: &mut App,
-        tick_count: u32,
-        target_translation: Vec3,
-        target_rotation: Quat,
-        animator_entity: Entity,
-        animated_entity: Entity,
-    ) {
-        let mut accumulated_deltas = RootMotion::default();
-        for _ in 0..tick_count {
-            app.update();
-            let root_motion = app.world().get::<RootMotion>(animator_entity).unwrap();
-            accumulated_deltas.translation_delta += root_motion.translation_delta;
-            accumulated_deltas.rotation_delta =
-                root_motion.rotation_delta * accumulated_deltas.rotation_delta;
-            // Check if the transform is erased in the root target
-            assert_eq!(
-                Transform::IDENTITY,
-                *app.world()
-                    .get_entity(animated_entity)
-                    .unwrap()
-                    .get::<Transform>()
-                    .unwrap()
-            );
-        }
-        compare_root_motion(target_translation, target_rotation, &accumulated_deltas);
-    }
-
-    #[test]
-    fn test_root_motion() {
-        let mut app = App::new();
-        app.add_plugins((
-            TimePlugin,
-            ScheduleRunnerPlugin::default(),
-            AssetPlugin::default(),
-            AnimationPlugin,
-        ));
-        // Animations settings
-        let play_count = 3;
-        // Choose tick_count such that ticks are not align perfectly with animation loops
-        let tick_count = 10;
-        let slow_speed = 1.0;
-        let fast_speed = 2.0;
-        let clip_duration = 1.0;
-        let total_duration = (play_count as f32 * clip_duration) / slow_speed;
-        let tick_duration = total_duration / tick_count as f32;
-        // Force each update to a fix duration
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
-            tick_duration,
-        )));
-        app.world_mut()
-            .resource_mut::<Time<Virtual>>()
-            .set_max_delta(Duration::MAX);
-        // Auto remove finished animations
-        app.add_systems(
-            Last,
-            (move |q_players: Query<&mut AnimationPlayer>| {
-                for mut player in q_players {
-                    player
-                        .active_animations
-                        .retain(|_, animation| !animation.is_finished());
-                }
-            })
-            .after(TimeSystems),
-        );
-        let mut clip = AnimationClip::default();
-        let target_translation = Vec3::new(100., 200., 400.);
-        let target_rotation =
-            Quat::from_axis_angle(Vec3::Z, 1.0) * Quat::from_axis_angle(Vec3::X, 1.0);
-        let root_target = AnimationTargetId::from_name(&Name::new("Root"));
-        let translation_curve = BlendableCurve::new(
-            animated_field!(Transform::translation),
-            BlendableKeyframeCurve::new([(0.0, Vec3::ZERO), (clip_duration, target_translation)])
-                .expect("Failed to create curve"),
-        );
-        clip.add_curve_to_target(root_target, translation_curve);
-        let rotation_curve = BlendableCurve::new(
-            animated_field!(Transform::rotation),
-            BlendableKeyframeCurve::new([(0.0, Quat::IDENTITY), (clip_duration, target_rotation)])
-                .expect("Failed to create curve"),
-        );
-        clip.add_curve_to_target(root_target, rotation_curve);
-        let mut graph = BlendGraph::default();
-        let clip_handle = {
-            let mut r_clips = app
-                .world_mut()
-                .get_resource_mut::<Assets<AnimationClip>>()
-                .unwrap();
-            r_clips.add(clip)
-        };
-        // Add multiple clips
-        let mut animation_player = AnimationPlayer::default();
-        let slow_animation = graph.add_clip(clip_handle.clone(), 1.0, graph.root);
-        animation_player
-            .play(slow_animation)
-            .set_speed(slow_speed)
-            .set_repeat(RepeatAnimation::Count(play_count));
-        let fast_animation = graph.add_clip(clip_handle.clone(), 1.0, graph.root);
-        animation_player
-            .play(fast_animation)
-            .set_speed(fast_speed)
-            .set_repeat(RepeatAnimation::Count(play_count));
-        let graph_handle = {
-            let mut r_graphs = app
-                .world_mut()
-                .get_resource_mut::<Assets<BlendGraph>>()
-                .unwrap();
-            BlendGraphHandle(r_graphs.add(graph))
-        };
-        // Update to create the ThreadedBlendGraph
-        app.update();
-        // Spawn entities
-        let animator_entity = app
-            .world_mut()
-            .spawn((
-                animation_player,
-                graph_handle,
-                RootMotionConfig {
-                    root_motion_target: root_target,
-                    root_motion_mode: Default::default(),
-                },
-            ))
-            .id();
-        let animated_entity = app
-            .world_mut()
-            .spawn((
-                AnimatedBy(animator_entity),
-                root_target,
-                Transform::default(),
-            ))
-            .id();
-
-        // Compute how much time each animation will be applied according to there speed and duration
-        let both_animation_duration = play_count as f32 * clip_duration / fast_speed;
-        let slow_only_animation_duration = total_duration - both_animation_duration;
-        let applied_factor = slow_only_animation_duration * slow_speed
-            + both_animation_duration * (fast_speed + slow_speed) / 2.;
-        let final_translation = target_translation * applied_factor;
-        let final_rotation = Quat::IDENTITY.slerp(target_rotation, applied_factor);
-
-        // Forward tests
-        root_motion_tests(
-            &mut app,
-            tick_count,
-            final_translation,
-            final_rotation,
-            animator_entity,
-            animated_entity,
-        );
-
-        // Setup for backward
-        let slow_speed = -slow_speed;
-        let fast_speed = -fast_speed;
-        {
-            let mut player_entity = app.world_mut().get_entity_mut(animator_entity).unwrap();
-            let mut animation_player = player_entity.get_mut::<AnimationPlayer>().unwrap();
-            assert_eq!(0, animation_player.active_animations.len());
-            animation_player
-                .play(slow_animation)
-                .set_repeat(RepeatAnimation::Count(play_count))
-                .set_speed(slow_speed)
-                .seek_to(clip_duration);
-            animation_player
-                .play(fast_animation)
-                .set_repeat(RepeatAnimation::Count(play_count))
-                .set_speed(fast_speed)
-                .seek_to(clip_duration);
-        }
-
-        // Backward tests
-        root_motion_tests(
-            &mut app,
-            tick_count,
-            -final_translation,
-            final_rotation.inverse(),
-            animator_entity,
-            animated_entity,
-        );
-
-        // Test if RootMotion is removed when root motion is disabled
-        app.world_mut()
-            .entity_mut(animator_entity)
-            .remove::<RootMotionConfig>();
-
-        app.update();
-        assert!(app
-            .world_mut()
-            .entity_mut(animator_entity)
-            .get::<RootMotion>()
-            .is_none());
-    }
-
     #[test]
     fn test_shared_clip_mask() {
         for use_root in [false, true] {
@@ -2624,6 +2391,44 @@ mod tests {
     }
 
     #[test]
+    fn root_motion_follows_the_previous_heading_across_loops() {
+        let end = Isometry3d::new(Vec3::new(1.0, 2.0, 4.0), Quat::from_rotation_y(1.0));
+        let (mut app, player, bone) = root_motion_app(
+            RootMotionMode::TranslationAndRotation,
+            Isometry3d::IDENTITY,
+            end,
+            &[1.0],
+        );
+
+        // Three loops.
+        let total = accumulate_root_motion(&mut app, player, 10);
+
+        assert_pose(total, end * end * end);
+        assert_eq!(app.world().get(bone), Some(&Transform::IDENTITY));
+    }
+
+    #[test]
+    fn root_motion_is_blended_in_both_directions() {
+        let distance = Vec3::new(1.0, 2.0, 4.0);
+        for direction in [1.0, -1.0] {
+            let (mut app, player, _) = root_motion_app(
+                RootMotionMode::Translation,
+                Isometry3d::IDENTITY,
+                Isometry3d::from_translation(distance),
+                &[direction, 2.0 * direction],
+            );
+
+            let total = accumulate_root_motion(&mut app, player, 10);
+
+            // Equal weights: three seconds at the mean speed of 1.5.
+            assert_pose(
+                total,
+                Isometry3d::from_translation(distance * 4.5 * direction),
+            );
+        }
+    }
+
+    #[test]
     fn root_motion_stops_while_paused() {
         let (mut app, player, _) = root_motion_app(
             RootMotionMode::Translation,
@@ -2675,6 +2480,11 @@ mod tests {
             app.world().get::<RootMotion>(player),
             Some(&RootMotion::default())
         );
+
+        app.world_mut()
+            .entity_mut(player)
+            .remove::<RootMotionConfig>();
+        assert!(app.world().get::<RootMotion>(player).is_none());
     }
 
     #[test]

@@ -40,10 +40,10 @@ fn apply_root_motion(
 ) {
     for (root_motion, apply_to) in q_root_motion {
         let mut transform = q_transform.get_mut(apply_to.0).unwrap();
-        // If your model is scaled, you probably want to scale the RootMotion accordingly
-        // By default, the RootMotion is not affected by the scale
-        let scaled_delta = root_motion.translation_delta * transform.scale;
-        transform.translation += scaled_delta;
+        // The deltas don't include the model's scale.
+        let delta = transform.rotation * (transform.scale * root_motion.translation_delta);
+        transform.translation += delta;
+        transform.rotation *= root_motion.rotation_delta;
 
         // We reset the fox position before it leaves the ground.
         if transform.translation.z > 70. {
