@@ -1228,8 +1228,8 @@ fn root_motion_translation_delta(
     let reverse = active_animation.is_playback_reversed();
     let is_finished = active_animation.is_finished();
 
-    // Return early if the animation have finished on a previous tick.
-    if is_finished && !active_animation.just_completed {
+    // Return early if the animation is paused or have finished on a previous tick.
+    if active_animation.paused || (is_finished && !active_animation.just_completed) {
         return result;
     }
 
@@ -1269,8 +1269,8 @@ fn root_motion_rotation_delta(
     let reverse = active_animation.is_playback_reversed();
     let is_finished = active_animation.is_finished();
 
-    // Return early if the animation have finished on a previous tick.
-    if is_finished && !active_animation.just_completed {
+    // Return early if the animation is paused or have finished on a previous tick.
+    if active_animation.paused || (is_finished && !active_animation.just_completed) {
         return result;
     }
 
@@ -1933,7 +1933,7 @@ mod tests {
     use bevy_app::{Last, ScheduleRunnerPlugin, TaskPoolPlugin};
     use bevy_asset::AssetPlugin;
     use bevy_curve::{ConstantCurve, Interval};
-    use bevy_math::Vec3;
+    use bevy_math::{Isometry3d, Vec3};
     use bevy_reflect::map::{DynamicMap, Map};
     use bevy_time::{TimePlugin, TimeSystems, TimeUpdateStrategy, Virtual};
     use bevy_transform::components::Transform;
@@ -2599,5 +2599,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Spawns a player with a root motion target, animated by one looping second long clip per
+    /// entry of `speeds`, moving from `start` to `end`. Each update advances time by 0.3 seconds.
+    fn root_motion_app(
+        mode: RootMotionMode,
+        start: Isometry3d,
+        end: Isometry3d,
+        speeds: &[f32],
+    ) -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            TimePlugin,
+            AssetPlugin::default(),
+            AnimationPlugin,
+        ));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            300,
+        )));
+        app.world_mut()
+            .resource_mut::<Time<Virtual>>()
+            .set_max_delta(Duration::MAX);
+
+        let target = AnimationTargetId::from_name(&Name::new("Root"));
+        let mut clip = AnimationClip::default();
+        clip.add_curve_to_target(
+            target,
+            BlendableCurve::new(
+                animated_field!(Transform::translation),
+                BlendableKeyframeCurve::new([
+                    (0.0, Vec3::from(start.translation)),
+                    (1.0, Vec3::from(end.translation)),
+                ])
+                .unwrap(),
+            ),
+        );
+        clip.add_curve_to_target(
+            target,
+            BlendableCurve::new(
+                animated_field!(Transform::rotation),
+                BlendableKeyframeCurve::new([(0.0, start.rotation), (1.0, end.rotation)]).unwrap(),
+            ),
+        );
+        let clip = app
+            .world_mut()
+            .resource_mut::<Assets<AnimationClip>>()
+            .add(clip);
+
+        let mut graph = BlendGraph::new();
+        let mut player = AnimationPlayer::default();
+        for &speed in speeds {
+            let node = graph.add_clip(clip.clone(), 1.0, graph.root);
+            player.play(node).repeat().set_speed(speed);
+        }
+        let graph = app
+            .world_mut()
+            .resource_mut::<Assets<BlendGraph>>()
+            .add(graph);
+        // Lets the graph be threaded before anything plays.
+        app.update();
+
+        let config = RootMotionConfig {
+            root_motion_mode: mode,
+            root_motion_target: target,
+        };
+        let player = app
+            .world_mut()
+            .spawn((player, BlendGraphHandle(graph), config))
+            .id();
+        let bone = app
+            .world_mut()
+            .spawn((AnimatedBy(player), target, Transform::default()))
+            .id();
+        (app, player, bone)
+    }
+
+    fn accumulate_root_motion(app: &mut App, player: Entity, updates: u32) -> Isometry3d {
+        let mut total = Isometry3d::IDENTITY;
+        for _ in 0..updates {
+            app.update();
+            let delta = app.world().get::<RootMotion>(player).unwrap();
+            total = total * Isometry3d::new(delta.translation_delta, delta.rotation_delta);
+        }
+        total
+    }
+
+    #[track_caller]
+    fn assert_pose(found: Isometry3d, expected: Isometry3d) {
+        assert!(
+            found.translation.distance(expected.translation) < 1e-4
+                && found.rotation.angle_between(expected.rotation) < 1e-2,
+            "expected {expected:?}, found {found:?}"
+        );
+    }
+
+    #[test]
+    fn root_motion_stops_while_paused() {
+        let (mut app, player, _) = root_motion_app(
+            RootMotionMode::Translation,
+            Isometry3d::IDENTITY,
+            Isometry3d::from_translation(Vec3::X),
+            &[1.0],
+        );
+        app.update();
+
+        app.world_mut()
+            .get_mut::<AnimationPlayer>(player)
+            .unwrap()
+            .pause_all();
+
+        assert_pose(
+            accumulate_root_motion(&mut app, player, 3),
+            Isometry3d::IDENTITY,
+        );
     }
 }
