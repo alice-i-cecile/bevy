@@ -758,8 +758,9 @@ impl ActiveAnimation {
 ///
 /// Rotate [`translation_delta`](Self::translation_delta) by your entity's rotation before adding
 /// it, then multiply `rotation_delta` onto the right of that rotation.
-/// When rotation is extracted, both are relative to the previous pose of the target; otherwise,
-/// the translation is in the target's parent space.
+/// Both are measured from each clip's first frame, in the target's parent space.
+/// When rotation is extracted, the translation is also turned back by however far the target had
+/// rotated, so that it follows your entity's heading.
 /// Transforms between the target and your entity are not applied.
 ///
 /// Added to the [`AnimationPlayer`]'s entity by [`RootMotionConfig`].
@@ -819,6 +820,14 @@ impl RootMotionMode {
         }
     }
 
+    /// Returns true if the curves with this [`EvaluatorId`] are extracted as root motion.
+    fn extracts(&self, id: EvaluatorId) -> bool {
+        (self.should_extract_translation()
+            && id == animated_field!(Transform::translation).evaluator_id())
+            || (self.should_extract_rotation()
+                && id == animated_field!(Transform::rotation).evaluator_id())
+    }
+
     /// Returns true if the rotation should be extracted
     pub fn should_extract_rotation(&self) -> bool {
         match self {
@@ -837,7 +846,8 @@ pub struct RootMotionConfig {
     /// Describes which components of the bone should be extracted.
     pub root_motion_mode: RootMotionMode,
     /// The bone used for root motion. Depending on the [`RootMotionMode`],
-    /// that means that the bone will no longer translate and / or rotate.
+    /// that means that the bone will no longer translate and / or rotate: it's held at the pose of
+    /// each clip's first frame.
     /// You can easily find the root bone by name using [`find_root_bone_recursive`].
     pub root_motion_target: AnimationTargetId,
 }
@@ -1243,7 +1253,7 @@ fn root_motion_pose(curves: &[VariableCurve], mode: RootMotionMode, time: f32) -
     pose
 }
 
-/// The motion of a root motion target in one clip since the last update, relative to its previous pose.
+/// The motion of a root motion target in one clip since the last update, measured from its first frame.
 fn root_motion_delta(
     clip: &AnimationClip,
     active_animation: &ActiveAnimation,
@@ -1258,9 +1268,10 @@ fn root_motion_delta(
         return Isometry3d::IDENTITY;
     };
     let this_time = active_animation.seek_time;
-    let between = |from, to| {
-        root_motion_pose(curves, mode, from).inverse_mul(root_motion_pose(curves, mode, to))
-    };
+    // The target is held at its first frame, so the motion is measured relative to that pose.
+    let to_reference = root_motion_pose(curves, mode, 0.0).inverse();
+    let motion = |time| root_motion_pose(curves, mode, time) * to_reference;
+    let between = |from, to| motion(from).inverse_mul(motion(to));
 
     // The animation wrapped around this update, and is still playing.
     if active_animation.just_completed && !is_finished {
@@ -1302,8 +1313,9 @@ pub fn animate_targets(
     animation_evaluation_state: Local<ThreadLocal<RefCell<AnimationEvaluationState>>>,
 ) {
     // Evaluate all animation targets in parallel.
-    targets.par_iter_mut().for_each(
-        |(entity, &target_id, &AnimatedBy(player_id), mut entity_mut)| {
+    targets
+        .par_iter_mut()
+        .for_each(|(entity, &target_id, &AnimatedBy(player_id), entity_mut)| {
             let (player_entity, animation_player, blend_graph_id, root_motion_config) =
                 if let Ok((player_entity, player, graph_handle, config)) = players.get(player_id) {
                     (player_entity, player, graph_handle.id(), config)
@@ -1463,6 +1475,15 @@ pub fn animate_targets(
                         }
 
                         for curve in curves {
+                            // The extracted parts of a root motion target are held at the first frame.
+                            let sample_time = if root_motion_mode
+                                .is_some_and(|mode| mode.extracts(curve.0.evaluator_id()))
+                            {
+                                0.0
+                            } else {
+                                seek_time
+                            };
+
                             // Fetch the curve evaluator. Curve evaluator types
                             // are unique to each property, but shared among all
                             // curve types. For example, given two curve types A
@@ -1484,7 +1505,7 @@ pub fn animate_targets(
                             if let Err(err) = AnimationCurve::apply(
                                 &*curve.0,
                                 curve_evaluator,
-                                seek_time,
+                                sample_time,
                                 node_weight,
                                 blend_graph_node_index,
                             ) {
@@ -1495,21 +1516,11 @@ pub fn animate_targets(
                 }
             }
 
-            if let Err(err) = evaluation_state.commit_all(entity_mut.reborrow()) {
+            if let Err(err) = evaluation_state.commit_all(entity_mut) {
                 warn!("Animation application failed: {:?}", err);
             }
 
-            if let Some(mode) = root_motion_mode {
-                // The extracted motion must not also move the target.
-                if let Some(mut transform) = entity_mut.get_mut::<Transform>() {
-                    if mode.should_extract_translation() {
-                        transform.translation = Vec3::ZERO;
-                    }
-                    if mode.should_extract_rotation() {
-                        transform.rotation = Quat::IDENTITY;
-                    }
-                }
-
+            if root_motion_mode.is_some() {
                 let delta = evaluation_state.root_motion.take();
                 par_commands.command_scope(move |mut commands| {
                     commands.entity(player_entity).insert(RootMotion {
@@ -1518,8 +1529,7 @@ pub fn animate_targets(
                     });
                 });
             }
-        },
-    );
+        });
 }
 
 /// Systems that move state forward.
@@ -1872,7 +1882,7 @@ mod tests {
     use bevy_reflect::map::{DynamicMap, Map};
     use bevy_time::{TimePlugin, TimeUpdateStrategy, Virtual};
     use bevy_transform::components::Transform;
-    use core::time::Duration;
+    use core::{f32::consts::FRAC_PI_2, time::Duration};
 
     use super::*;
 
@@ -2396,33 +2406,43 @@ mod tests {
 
     #[test]
     fn root_motion_follows_the_previous_heading_across_loops() {
-        let end = Isometry3d::new(Vec3::new(1.0, 2.0, 4.0), Quat::from_rotation_y(1.0));
-        let (mut app, player, bone) = root_motion_app(
-            RootMotionMode::TranslationAndRotation,
-            Isometry3d::IDENTITY,
-            end,
-            &[1.0],
+        // A typical rig: the bone is raised and lies on its back in its first frame.
+        let start = Isometry3d::new(Vec3::new(1.0, 1.0, 0.0), Quat::from_rotation_x(-FRAC_PI_2));
+        let motion = Isometry3d::new(Vec3::new(1.0, 2.0, 4.0), Quat::from_rotation_y(1.0));
+        let end = Isometry3d::new(
+            motion.translation + motion.rotation * start.translation,
+            motion.rotation * start.rotation,
         );
+        let (mut app, player, bone) =
+            root_motion_app(RootMotionMode::TranslationAndRotation, start, end, &[1.0]);
 
         // Three loops.
         let total = accumulate_root_motion(&mut app, player, 10);
 
-        assert_pose(total, end * end * end);
-        assert_eq!(app.world().get(bone), Some(&Transform::IDENTITY));
+        assert_pose(total, motion * motion * motion);
+        let bone = app.world().get::<Transform>(bone).unwrap();
+        assert_pose(Isometry3d::new(bone.translation, bone.rotation), start);
     }
 
     #[test]
     fn root_motion_is_blended_in_both_directions() {
         let distance = Vec3::new(1.0, 2.0, 4.0);
         for direction in [1.0, -1.0] {
-            let (mut app, player, _) = root_motion_app(
+            let (mut app, player, bone) = root_motion_app(
                 RootMotionMode::Translation,
-                Isometry3d::IDENTITY,
-                Isometry3d::from_translation(distance),
+                Isometry3d::from_translation(Vec3::Y),
+                Isometry3d::new(distance + Vec3::Y, Quat::from_rotation_y(1.0)),
                 &[direction, 2.0 * direction],
             );
 
-            let total = accumulate_root_motion(&mut app, player, 10);
+            let first = accumulate_root_motion(&mut app, player, 1);
+
+            // Translation is held at the first frame, while rotation still animates.
+            let bone = app.world().get::<Transform>(bone).unwrap();
+            assert_eq!(bone.translation, Vec3::Y);
+            assert!(bone.rotation.angle_between(Quat::IDENTITY) > 0.1);
+
+            let total = first * accumulate_root_motion(&mut app, player, 9);
 
             // Equal weights: three seconds at the mean speed of 1.5.
             assert_pose(
