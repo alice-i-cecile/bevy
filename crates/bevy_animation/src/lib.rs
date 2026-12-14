@@ -1303,6 +1303,12 @@ fn root_motion_rotation_delta(
         * result
 }
 
+fn reset_root_motion(mut query: Query<&mut RootMotion>) {
+    for mut root_motion in &mut query {
+        root_motion.set_if_neq(RootMotion::default());
+    }
+}
+
 /// A system that modifies animation targets (e.g. bones in a skinned mesh)
 /// according to the currently-playing animations.
 pub fn animate_targets(
@@ -1639,6 +1645,7 @@ impl Plugin for AnimationPlugin {
                 AnimationApply,
                 (
                     graph::thread_blend_graphs.in_set(AnimationApplySystems::Prepare),
+                    reset_root_motion.in_set(AnimationApplySystems::Apply),
                     animate_targets.in_set(AnimationApplySystems::Apply),
                     trigger_untargeted_animation_events.in_set(AnimationApplySystems::Apply),
                     expire_completed_transitions.in_set(AnimationApplySystems::Cleanup),
@@ -2729,5 +2736,25 @@ mod tests {
         app.world_mut().entity_mut(bone).remove::<Transform>();
 
         app.update();
+    }
+
+    #[test]
+    fn root_motion_is_cleared_when_the_target_is_despawned() {
+        let (mut app, player, bone) = root_motion_app(
+            RootMotionMode::Translation,
+            Isometry3d::IDENTITY,
+            Isometry3d::from_translation(Vec3::X),
+            &[1.0],
+        );
+        app.update();
+        app.update();
+
+        app.world_mut().despawn(bone);
+        app.update();
+
+        assert_eq!(
+            app.world().get::<RootMotion>(player),
+            Some(&RootMotion::default())
+        );
     }
 }
