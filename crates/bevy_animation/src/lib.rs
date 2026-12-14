@@ -23,7 +23,6 @@ mod util;
 pub use animation_event::*;
 
 use core::{
-    any::Any,
     any::TypeId,
     cell::RefCell,
     fmt::Debug,
@@ -34,8 +33,9 @@ use graph::BlendNodeType;
 use prelude::AnimationCurveEvaluator;
 
 use crate::{
+    animation_curves::RootMotionEvaluator,
     graph::{BlendGraphHandle, ThreadedBlendGraphs},
-    prelude::{BlendableCurveEvaluator, BlendableProperty, EvaluatorId},
+    prelude::{BlendableProperty, EvaluatorId},
 };
 
 use bevy_app::{App, MainScheduleOrder, Plugin, PostUpdate, PreUpdate};
@@ -48,7 +48,7 @@ use bevy_ecs::{
     system::entity_command,
     world::{DeferredWorld, EntityMutExcept},
 };
-use bevy_math::{FloatOrd, Quat, Vec3};
+use bevy_math::{FloatOrd, Isometry3d, Quat, Vec3};
 use bevy_platform::{collections::HashMap, hash::NoOpHash};
 use bevy_reflect::{prelude::ReflectDefault, Reflect, TypePath};
 use bevy_time::Time;
@@ -758,9 +758,9 @@ impl ActiveAnimation {
 #[derive(Debug, Clone, Component, Default, PartialEq, Reflect)]
 #[reflect(Component, Default)]
 pub struct RootMotion {
-    /// Translation delta with the previous frame.
+    /// Translation since the last update.
     pub translation_delta: Vec3,
-    /// Rotation delta with the previous frame.
+    /// Rotation since the last update.
     pub rotation_delta: Quat,
 }
 
@@ -882,6 +882,8 @@ pub struct AnimationEvaluationState {
     /// properties that are currently being animated, consult the
     /// [`Self::current_evaluators`] set.
     evaluators: AnimationCurveEvaluators,
+
+    root_motion: RootMotionEvaluator,
 
     /// The set of [`AnimationCurveEvaluator`] types that the current
     /// [`AnimationPlayer`] is animating.
@@ -1211,88 +1213,67 @@ pub type AnimationEntityMut<'w, 's> = EntityMutExcept<
     ),
 >;
 
-fn root_motion_translation_delta(
-    clip: &AnimationClip,
-    active_animation: &ActiveAnimation,
-    curve: &dyn AnimationCurve,
-) -> Vec3 {
-    let mut result = Vec3::ZERO;
-    let reverse = active_animation.is_playback_reversed();
-    let is_finished = active_animation.is_finished();
-
-    // Return early if the animation is paused or have finished on a previous tick.
-    if active_animation.paused || (is_finished && !active_animation.just_completed) {
-        return result;
-    }
-
-    // The animation completed this tick, while still playing.
-    let looping = active_animation.just_completed && !is_finished;
-
-    let Some(mut last_time) = active_animation.last_seek_time else {
-        return result;
-    };
-    let this_time = active_animation.seek_time;
-
-    if looping {
-        let last_translation = *(curve.sample_clamped(last_time).downcast::<Vec3>().unwrap());
-        if reverse {
-            result += *(curve.sample_clamped(0.).downcast::<Vec3>().unwrap()) - last_translation;
-            last_time = clip.duration;
-        } else {
-            result += *(curve
-                .sample_clamped(clip.duration)
-                .downcast::<Vec3>()
-                .unwrap())
-                - last_translation;
-            last_time = 0.;
+/// The pose of a root motion target in one clip, limited to the parts that `mode` extracts.
+fn root_motion_pose(curves: &[VariableCurve], mode: RootMotionMode, time: f32) -> Isometry3d {
+    let translation = animated_field!(Transform::translation);
+    let rotation = animated_field!(Transform::rotation);
+    let mut pose = Isometry3d::IDENTITY;
+    for curve in curves {
+        let id = curve.0.evaluator_id();
+        if mode.should_extract_translation() && id == translation.evaluator_id() {
+            if let Ok(value) = curve.0.sample_clamped(time).downcast::<Vec3>() {
+                pose.translation = (*value).into();
+            }
+        } else if mode.should_extract_rotation()
+            && id == rotation.evaluator_id()
+            && let Ok(value) = curve.0.sample_clamped(time).downcast::<Quat>()
+        {
+            pose.rotation = *value;
         }
     }
-
-    result + *(curve.sample_clamped(this_time).downcast::<Vec3>().unwrap())
-        - *(curve.sample_clamped(last_time).downcast::<Vec3>().unwrap())
+    pose
 }
 
-fn root_motion_rotation_delta(
+/// The motion of a root motion target in one clip since the last update.
+fn root_motion_delta(
     clip: &AnimationClip,
     active_animation: &ActiveAnimation,
-    curve: &dyn AnimationCurve,
-) -> Quat {
-    let mut result = Quat::IDENTITY;
-    let reverse = active_animation.is_playback_reversed();
+    curves: &[VariableCurve],
+    mode: RootMotionMode,
+) -> Isometry3d {
     let is_finished = active_animation.is_finished();
-
-    // Return early if the animation is paused or have finished on a previous tick.
-    if active_animation.paused || (is_finished && !active_animation.just_completed) {
-        return result;
-    }
-
-    // The animation completed this tick, while still playing.
-    let looping = active_animation.just_completed && !is_finished;
-
-    let Some(mut last_time) = active_animation.last_seek_time else {
-        return result;
+    let (false, Some(last_time)) = (
+        active_animation.paused || (is_finished && !active_animation.just_completed),
+        active_animation.last_seek_time,
+    ) else {
+        return Isometry3d::IDENTITY;
     };
     let this_time = active_animation.seek_time;
+    let between = |from, to| {
+        let from = root_motion_pose(curves, mode, from);
+        let to = root_motion_pose(curves, mode, to);
+        Isometry3d::new(
+            to.translation - from.translation,
+            to.rotation * from.rotation.inverse(),
+        )
+    };
 
-    if looping {
-        let last_rotation = *(curve.sample_clamped(last_time).downcast::<Quat>().unwrap());
-        if reverse {
-            let current_rotation = *(curve.sample_clamped(0.).downcast::<Quat>().unwrap());
-            result = current_rotation * last_rotation.inverse();
-            last_time = clip.duration;
+    // The animation wrapped around this update, and is still playing.
+    if active_animation.just_completed && !is_finished {
+        let (end, start) = if active_animation.is_playback_reversed() {
+            (0.0, clip.duration)
         } else {
-            let current_rotation = *(curve
-                .sample_clamped(clip.duration)
-                .downcast::<Quat>()
-                .unwrap());
-            result = current_rotation * last_rotation.inverse();
-            last_time = 0.;
-        }
+            (clip.duration, 0.0)
+        };
+        let before = between(last_time, end);
+        let after = between(start, this_time);
+        Isometry3d::new(
+            before.translation + after.translation,
+            after.rotation * before.rotation,
+        )
+    } else {
+        between(last_time, this_time)
     }
-
-    (*(curve.sample_clamped(this_time).downcast::<Quat>().unwrap())
-        * (curve.sample_clamped(last_time).downcast::<Quat>().unwrap()).inverse())
-        * result
 }
 
 fn reset_root_motion(mut query: Query<&mut RootMotion>) {
@@ -1320,28 +1301,22 @@ pub fn animate_targets(
     >,
     animation_evaluation_state: Local<ThreadLocal<RefCell<AnimationEvaluationState>>>,
 ) {
-    let translation_field = animated_field!(Transform::translation);
-    let rotation_field = animated_field!(Transform::rotation);
     // Evaluate all animation targets in parallel.
     targets.par_iter_mut().for_each(
         |(entity, &target_id, &AnimatedBy(player_id), mut entity_mut)| {
-            let (
-                animation_player_entity,
-                animation_player,
-                blend_graph_id,
-                maybe_root_motion_config,
-            ) = if let Ok((player_entity, player, graph_handle, config)) = players.get(player_id) {
-                (player_entity, player, graph_handle.id(), config)
-            } else {
-                trace!(
-                    "Either an animation player {} or a graph was missing for the target \
+            let (player_entity, animation_player, blend_graph_id, root_motion_config) =
+                if let Ok((player_entity, player, graph_handle, config)) = players.get(player_id) {
+                    (player_entity, player, graph_handle.id(), config)
+                } else {
+                    trace!(
+                        "Either an animation player {} or a graph was missing for the target \
                          entity {} ({:?}); no animations will play this frame",
-                    player_id,
-                    entity_mut.id(),
-                    entity_mut.get::<Name>(),
-                );
-                return;
-            };
+                        player_id,
+                        entity_mut.id(),
+                        entity_mut.get::<Name>(),
+                    );
+                    return;
+                };
 
             // The graph might not have loaded yet. Safely bail.
             let Some(blend_graph) = graphs.get(blend_graph_id) else {
@@ -1354,9 +1329,6 @@ pub fn animate_targets(
                 return;
             };
 
-            // Get root motion configuration
-            let is_root_target = maybe_root_motion_config
-                .is_some_and(|config| config.root_motion_target == target_id);
             let Some(threaded_blend_subgraph) = threaded_blend_graph
                 .animation_target_to_threaded_subgraph
                 .get(&target_id)
@@ -1370,6 +1342,10 @@ pub fn animate_targets(
 
             let mut evaluation_state = animation_evaluation_state.get_or_default().borrow_mut();
             let evaluation_state = &mut *evaluation_state;
+
+            let root_motion_mode = root_motion_config
+                .filter(|config| config.root_motion_target == target_id)
+                .map(|config| config.root_motion_mode);
 
             // Evaluate the graph.
             for (sorted_node_index, &blend_graph_node_index) in
@@ -1469,73 +1445,50 @@ pub fn animate_targets(
 
                         let seek_time = active_animation.seek_time;
 
-                        if is_root_target && let Some(config) = maybe_root_motion_config {
-                            let extract_translation =
-                                config.root_motion_mode.should_extract_translation();
-                            let extract_rotation =
-                                config.root_motion_mode.should_extract_rotation();
-                            for curve in curves {
-                                let curve_evaluator_id = (*curve.0).evaluator_id();
-                                let curve_evaluator =
-                                    evaluation_state.fetch_curve_evaluator(curve.0.as_ref());
-                                if extract_translation
-                                    && curve_evaluator_id == translation_field.evaluator_id()
-                                {
-                                    let curve_evaluator = (curve_evaluator as &mut dyn Any)
-                                        .downcast_mut::<BlendableCurveEvaluator<Vec3>>()
-                                        .unwrap();
-                                    let value = root_motion_translation_delta(
-                                        clip,
-                                        active_animation,
-                                        curve.0.as_ref(),
-                                    );
-                                    curve_evaluator.push_value(
-                                        value,
-                                        node_weight,
-                                        blend_graph_node_index,
-                                    );
-                                } else if extract_rotation
-                                    && curve_evaluator_id == rotation_field.evaluator_id()
-                                {
-                                    let curve_evaluator = (curve_evaluator as &mut dyn Any)
-                                        .downcast_mut::<BlendableCurveEvaluator<Quat>>()
-                                        .unwrap();
-                                    let value = root_motion_rotation_delta(
-                                        clip,
-                                        active_animation,
-                                        curve.0.as_ref(),
-                                    );
-                                    curve_evaluator.push_value(
-                                        value,
-                                        node_weight,
-                                        blend_graph_node_index,
-                                    );
-                                } else {
-                                    if let Err(err) = AnimationCurve::apply(
-                                        &*curve.0,
-                                        curve_evaluator,
-                                        seek_time,
-                                        node_weight,
-                                        blend_graph_node_index,
-                                    ) {
-                                        warn!("Animation application failed: {:?}", err);
-                                    }
-                                }
-                            }
-                        } else {
-                            for curve in curves {
-                                let curve_evaluator =
-                                    evaluation_state.fetch_curve_evaluator(curve.0.as_ref());
+                        if let Some(mode) = root_motion_mode {
+                            let delta = root_motion_delta(clip, active_animation, curves, mode);
+                            let translation = animated_field!(Transform::translation);
+                            let rotation = animated_field!(Transform::rotation);
+                            let animates = |id| curves.iter().any(|c| c.0.evaluator_id() == id);
+                            evaluation_state.root_motion.push(
+                                (mode.should_extract_translation()
+                                    && animates(translation.evaluator_id()))
+                                .then(|| delta.translation.into()),
+                                (mode.should_extract_rotation()
+                                    && animates(rotation.evaluator_id()))
+                                .then_some(delta.rotation),
+                                node_weight,
+                                blend_graph_node_index,
+                            );
+                        }
 
-                                if let Err(err) = AnimationCurve::apply(
-                                    &*curve.0,
-                                    curve_evaluator,
-                                    seek_time,
-                                    node_weight,
-                                    blend_graph_node_index,
-                                ) {
-                                    warn!("Animation application failed: {:?}", err);
-                                }
+                        for curve in curves {
+                            // Fetch the curve evaluator. Curve evaluator types
+                            // are unique to each property, but shared among all
+                            // curve types. For example, given two curve types A
+                            // and B, `RotationCurve<A>` and `RotationCurve<B>`
+                            // will both yield a `RotationCurveEvaluator` and
+                            // therefore will share the same evaluator in this
+                            // table.
+                            let curve_evaluator_id = (*curve.0).evaluator_id();
+                            let curve_evaluator = evaluation_state
+                                .evaluators
+                                .get_or_insert_with(curve_evaluator_id.clone(), || {
+                                    curve.0.create_evaluator()
+                                });
+
+                            evaluation_state
+                                .current_evaluators
+                                .insert(curve_evaluator_id);
+
+                            if let Err(err) = AnimationCurve::apply(
+                                &*curve.0,
+                                curve_evaluator,
+                                seek_time,
+                                node_weight,
+                                blend_graph_node_index,
+                            ) {
+                                warn!("Animation application failed: {:?}", err);
                             }
                         }
                     }
@@ -1546,24 +1499,22 @@ pub fn animate_targets(
                 warn!("Animation application failed: {:?}", err);
             }
 
-            if is_root_target
-                && let Some(config) = maybe_root_motion_config
-                && let Some(mut root_motion_transform) = entity_mut.get_mut::<Transform>()
-            {
-                let translation_delta = if config.root_motion_mode.should_extract_translation() {
-                    core::mem::take(&mut root_motion_transform.translation)
-                } else {
-                    Default::default()
-                };
-                let rotation_delta = if config.root_motion_mode.should_extract_rotation() {
-                    core::mem::take(&mut root_motion_transform.rotation)
-                } else {
-                    Default::default()
-                };
+            if let Some(mode) = root_motion_mode {
+                // The extracted motion must not also move the target.
+                if let Some(mut transform) = entity_mut.get_mut::<Transform>() {
+                    if mode.should_extract_translation() {
+                        transform.translation = Vec3::ZERO;
+                    }
+                    if mode.should_extract_rotation() {
+                        transform.rotation = Quat::IDENTITY;
+                    }
+                }
+
+                let delta = evaluation_state.root_motion.take();
                 par_commands.command_scope(move |mut commands| {
-                    commands.entity(animation_player_entity).insert(RootMotion {
-                        translation_delta,
-                        rotation_delta,
+                    commands.entity(player_entity).insert(RootMotion {
+                        translation_delta: delta.translation.into(),
+                        rotation_delta: delta.rotation,
                     });
                 });
             }
@@ -1701,6 +1652,7 @@ impl AnimationEvaluationState {
                 .unwrap()
                 .blend(node_index)?;
         }
+        self.root_motion.blend(node_index)?;
         Ok(())
     }
 
@@ -1715,6 +1667,7 @@ impl AnimationEvaluationState {
                 .unwrap()
                 .add(node_index)?;
         }
+        self.root_motion.add(node_index)?;
         Ok(())
     }
 
@@ -1735,6 +1688,7 @@ impl AnimationEvaluationState {
                 .unwrap()
                 .push_blend_register(weight, node_index)?;
         }
+        self.root_motion.push_blend_register(weight, node_index)?;
         Ok(())
     }
 
@@ -1753,24 +1707,6 @@ impl AnimationEvaluationState {
                 .unwrap()
                 .commit(entity_mut.reborrow())
         })
-    }
-
-    /// Fetch the curve evaluator. Curve evaluator types
-    /// are unique to each property, but shared among all
-    /// curve types. For example, given two curve types A
-    /// and B, `RotationCurve<A>` and `RotationCurve<B>`
-    /// will both yield a `RotationCurveEvaluator` and
-    /// therefore will share the same evaluator in this
-    /// table.
-    fn fetch_curve_evaluator<'a>(
-        &'a mut self,
-        curve: &(dyn AnimationCurve + 'static),
-    ) -> &'a mut (dyn AnimationCurveEvaluator + 'static) {
-        let curve_evaluator = self
-            .evaluators
-            .get_or_insert_with(curve.evaluator_id(), || curve.create_evaluator());
-        self.current_evaluators.insert(curve.evaluator_id());
-        curve_evaluator
     }
 }
 
@@ -2738,6 +2674,30 @@ mod tests {
         assert_eq!(
             app.world().get::<RootMotion>(player),
             Some(&RootMotion::default())
+        );
+    }
+
+    #[test]
+    fn root_motion_ignores_the_pose_the_target_already_has() {
+        let (mut app, player, bone) = root_motion_app(
+            RootMotionMode::Translation,
+            Isometry3d::IDENTITY,
+            Isometry3d::from_translation(Vec3::X),
+            &[1.0],
+        );
+        // Nothing writes to the target once the animation is stopped.
+        app.world_mut()
+            .get_mut::<AnimationPlayer>(player)
+            .unwrap()
+            .stop_all();
+        app.world_mut()
+            .get_mut::<Transform>(bone)
+            .unwrap()
+            .translation = Vec3::Y;
+
+        assert_pose(
+            accumulate_root_motion(&mut app, player, 1),
+            Isometry3d::IDENTITY,
         );
     }
 }
