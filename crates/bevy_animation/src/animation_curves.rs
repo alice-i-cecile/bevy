@@ -424,8 +424,8 @@ impl<B: Blendable> AnimationCurveEvaluator for BlendableCurveEvaluator<B> {
         self.evaluator.push_blend_register(weight, graph_node)
     }
 
-    fn commit(&mut self, entity: &mut AnimationEntityMut) -> Result<(), AnimationEvaluationError> {
-        let property = self.property.get_mut(entity)?;
+    fn commit(&mut self, mut entity: AnimationEntityMut) -> Result<(), AnimationEvaluationError> {
+        let property = self.property.get_mut(&mut entity)?;
         *property = self
             .evaluator
             .stack
@@ -722,7 +722,7 @@ pub trait AnimationCurveEvaluator: Any + Send + Sync {
     ///
     /// The property on the component must be overwritten with the value from
     /// the stack, not blended with it.
-    fn commit(&mut self, entity: &mut AnimationEntityMut) -> Result<(), AnimationEvaluationError>;
+    fn commit(&mut self, entity: AnimationEntityMut) -> Result<(), AnimationEvaluationError>;
 }
 
 /// A [curve] defined by keyframes with values in a [blendable] type.

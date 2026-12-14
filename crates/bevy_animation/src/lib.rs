@@ -1544,7 +1544,7 @@ pub fn animate_targets(
                 }
             }
 
-            if let Err(err) = evaluation_state.commit_all(&mut entity_mut) {
+            if let Err(err) = evaluation_state.commit_all(entity_mut.reborrow()) {
                 warn!("Animation application failed: {:?}", err);
             }
 
@@ -1744,10 +1744,14 @@ impl AnimationEvaluationState {
     /// components being animated.
     fn commit_all(
         &mut self,
-        entity_mut: &mut AnimationEntityMut,
+        mut entity_mut: AnimationEntityMut,
     ) -> Result<(), AnimationEvaluationError> {
-        self.current_evaluators
-            .clear(|id| self.evaluators.get_mut(id).unwrap().commit(entity_mut))
+        self.current_evaluators.clear(|id| {
+            self.evaluators
+                .get_mut(id)
+                .unwrap()
+                .commit(entity_mut.reborrow())
+        })
     }
 
     /// Fetch the curve evaluator. Curve evaluator types
