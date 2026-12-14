@@ -101,6 +101,7 @@ use bevy_curve::{
     Curve, Interval,
 };
 use bevy_ecs::component::{Component, Mutable};
+use bevy_math::{Isometry3d, Quat, Vec3};
 use bevy_platform::hash::Hashed;
 use bevy_reflect::{FromReflect, Reflect, Reflectable, TypeInfo, Typed};
 
@@ -305,18 +306,6 @@ pub struct BlendableCurveEvaluator<B: Blendable> {
     property: Box<dyn BlendableProperty<Property = B>>,
 }
 
-impl<B: Blendable> BlendableCurveEvaluator<B> {
-    pub(super) fn push_value(&mut self, value: B, weight: f32, graph_node: BlendNodeIndex) {
-        self.evaluator
-            .stack
-            .push(BasicAnimationCurveEvaluatorStackElement {
-                value,
-                weight,
-                graph_node,
-            });
-    }
-}
-
 impl<P, C> BlendableCurve<P, C>
 where
     P: BlendableProperty,
@@ -424,8 +413,8 @@ impl<B: Blendable> AnimationCurveEvaluator for BlendableCurveEvaluator<B> {
         self.evaluator.push_blend_register(weight, graph_node)
     }
 
-    fn commit(&mut self, entity: &mut AnimationEntityMut) -> Result<(), AnimationEvaluationError> {
-        let property = self.property.get_mut(entity)?;
+    fn commit(&mut self, mut entity: AnimationEntityMut) -> Result<(), AnimationEvaluationError> {
+        let property = self.property.get_mut(&mut entity)?;
         *property = self
             .evaluator
             .stack
@@ -434,6 +423,82 @@ impl<B: Blendable> AnimationCurveEvaluator for BlendableCurveEvaluator<B> {
             .value;
         self.evaluator.stack.clear();
         Ok(())
+    }
+}
+
+/// Blends the root motion of each clip through the blend graph, mirroring an
+/// [`AnimationCurveEvaluator`] that has no property to write to.
+#[derive(Default)]
+pub(crate) struct RootMotionEvaluator {
+    translation: BasicAnimationCurveEvaluator<Vec3>,
+    rotation: BasicAnimationCurveEvaluator<Quat>,
+}
+
+impl RootMotionEvaluator {
+    /// Pushes the motion of one clip. Pass `None` for a part that the clip doesn't animate, so
+    /// that it doesn't dilute the other clips.
+    pub(crate) fn push(
+        &mut self,
+        translation: Option<Vec3>,
+        rotation: Option<Quat>,
+        weight: f32,
+        graph_node: BlendNodeIndex,
+    ) {
+        if let Some(value) = translation {
+            self.translation
+                .stack
+                .push(BasicAnimationCurveEvaluatorStackElement {
+                    value,
+                    weight,
+                    graph_node,
+                });
+        }
+        if let Some(value) = rotation {
+            self.rotation
+                .stack
+                .push(BasicAnimationCurveEvaluatorStackElement {
+                    value,
+                    weight,
+                    graph_node,
+                });
+        }
+    }
+
+    pub(crate) fn blend(
+        &mut self,
+        graph_node: BlendNodeIndex,
+    ) -> Result<(), AnimationEvaluationError> {
+        self.translation.combine(graph_node, /*additive=*/ false)?;
+        self.rotation.combine(graph_node, /*additive=*/ false)
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        graph_node: BlendNodeIndex,
+    ) -> Result<(), AnimationEvaluationError> {
+        self.translation.combine(graph_node, /*additive=*/ true)?;
+        self.rotation.combine(graph_node, /*additive=*/ true)
+    }
+
+    pub(crate) fn push_blend_register(
+        &mut self,
+        weight: f32,
+        graph_node: BlendNodeIndex,
+    ) -> Result<(), AnimationEvaluationError> {
+        self.translation.push_blend_register(weight, graph_node)?;
+        self.rotation.push_blend_register(weight, graph_node)
+    }
+
+    /// Returns the blended result and resets for the next target.
+    pub(crate) fn take(&mut self) -> Isometry3d {
+        let translation = self.translation.stack.pop().map(|top| top.value);
+        let rotation = self.rotation.stack.pop().map(|top| top.value);
+        self.translation.stack.clear();
+        self.rotation.stack.clear();
+        Isometry3d::new(
+            translation.unwrap_or_default(),
+            rotation.unwrap_or_default(),
+        )
     }
 }
 
@@ -722,7 +787,7 @@ pub trait AnimationCurveEvaluator: Any + Send + Sync {
     ///
     /// The property on the component must be overwritten with the value from
     /// the stack, not blended with it.
-    fn commit(&mut self, entity: &mut AnimationEntityMut) -> Result<(), AnimationEvaluationError>;
+    fn commit(&mut self, entity: AnimationEntityMut) -> Result<(), AnimationEvaluationError>;
 }
 
 /// A [curve] defined by keyframes with values in a [blendable] type.
