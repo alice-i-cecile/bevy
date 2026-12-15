@@ -4,7 +4,7 @@ use crate::{
     bundle::{Bundle, BundleSpawner, NoBundleEffect},
     change_detection::MaybeLocation,
     entity::{AllocEntitiesIterator, Entity, EntitySetIterator},
-    world::World,
+    world::{changeset::Changeset, World},
 };
 use core::iter::FusedIterator;
 
@@ -21,6 +21,9 @@ where
     spawner: BundleSpawner<'w>,
     allocator: AllocEntitiesIterator<'w>,
     caller: MaybeLocation,
+    /// Collects the spawned entities when the bundle contains relationships,
+    /// so that their lifecycle events are triggered once every relationship has been updated.
+    relationships: Option<Changeset>,
 }
 
 impl<'w, I> SpawnBatchIter<'w, I>
@@ -40,11 +43,13 @@ where
         spawner.reserve_storage(length);
         let allocator = spawner.allocator().alloc_many(length as u32);
 
+        let relationships = spawner.has_relationships().then(|| Changeset::new(caller));
         Self {
             inner: iter,
             allocator,
             spawner,
             caller,
+            relationships,
         }
     }
 }
@@ -60,6 +65,14 @@ where
         // Free all the over allocated entities.
         for e in self.allocator.by_ref() {
             self.spawner.allocator().free(e);
+        }
+        if let Some(mut changes) = self.relationships.take() {
+            // SAFETY: `self.spawner` is not used again.
+            let world = unsafe { self.spawner.world_mut() };
+            changes.plan_relationships(world);
+            // Spawned entities exist, and other entities are only planned if they exist.
+            changes.apply(world).expect("planned entities exist");
+            return;
         }
         // Apply any commands from those operations.
         // SAFETY: `self.spawner` will be dropped immediately after this call.
@@ -77,6 +90,20 @@ where
     fn next(&mut self) -> Option<Entity> {
         let bundle = self.inner.next()?;
         move_as_ptr!(bundle);
+        if let Some(changes) = &mut self.relationships {
+            let entity = self
+                .allocator
+                .next()
+                .unwrap_or_else(|| self.spawner.allocator().alloc());
+            // SAFETY:
+            // - bundle matches spawner type and we just allocated it
+            // - I::Item::Effect: NoBundleEffect
+            unsafe {
+                self.spawner.write(entity, bundle, self.caller);
+            }
+            changes.spawned(entity);
+            return Some(entity);
+        }
         Some(if let Some(bulk) = self.allocator.next() {
             // SAFETY:
             // - bundle matches spawner type and we just allocated it

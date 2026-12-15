@@ -255,6 +255,15 @@ impl<'w> ComponentsRegistrator<'w> {
         update_from_component(&mut info.hooks);
 
         info.required_components = required_components;
+
+        // Relationships are only usable once both sides are registered.
+        if let Some(register_counterpart) = info
+            .descriptor
+            .relationship_accessor
+            .counterpart_registrator()
+        {
+            register_counterpart(self);
+        }
     }
 
     /// Registers a component described by `descriptor`.

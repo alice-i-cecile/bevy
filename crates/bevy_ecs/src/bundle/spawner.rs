@@ -86,6 +86,13 @@ impl<'w> BundleSpawner<'w> {
         spawner
     }
 
+    /// Whether the bundle contains relationships, which must be planned before triggering lifecycle events.
+    #[inline]
+    pub(crate) fn has_relationships(&self) -> bool {
+        // SAFETY: bundle info is valid for 'w
+        unsafe { self.bundle_info.as_ref() }.has_relationships
+    }
+
     #[inline]
     pub fn reserve_storage(&mut self, additional: usize) {
         // SAFETY: There are no outstanding world references
@@ -228,6 +235,16 @@ impl<'w> BundleSpawner<'w> {
     pub(crate) fn allocator(&mut self) -> &'w mut EntityAllocator {
         // SAFETY: No outstanding references to self.world, changes to entities cannot invalidate our internal pointers
         unsafe { &mut self.world.world_mut().entity_allocator }
+    }
+
+    /// Returns the world this spawner writes to.
+    ///
+    /// # Safety
+    /// - `Self` must not be used again, as the world may invalidate internal pointers.
+    #[inline]
+    pub(crate) unsafe fn world_mut(&mut self) -> &'w mut World {
+        // SAFETY: we have complete read+write access, and the caller ensures we are not used again.
+        unsafe { self.world.world_mut() }
     }
 
     /// # Safety

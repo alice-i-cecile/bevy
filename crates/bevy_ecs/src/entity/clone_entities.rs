@@ -702,12 +702,18 @@ impl EntityCloner {
                 deferred_cloned_component_ids.extend(&bundle_scratch.component_ids);
                 &deferred_cloned_component_ids
             };
-            source_entity.remove_by_ids_with_caller(
+            if !source_entity.remove_relationships_with_hook_mode(
                 cloned_components,
                 MaybeLocation::caller(),
                 RelationshipHookMode::RunIfNotLinked,
-                BundleRemover::empty_pre_remove,
-            );
+            ) {
+                source_entity.remove_by_ids_with_caller(
+                    cloned_components,
+                    MaybeLocation::caller(),
+                    RelationshipHookMode::RunIfNotLinked,
+                    BundleRemover::empty_pre_remove,
+                );
+            }
 
             let table_row = source_entity.location().table_row;
 

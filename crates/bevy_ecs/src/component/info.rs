@@ -228,7 +228,7 @@ pub struct ComponentDescriptor {
     mutable: bool,
     summary_tick: bool,
     clone_behavior: ComponentCloneBehavior,
-    relationship_accessor: MaybeRelationshipAccessor,
+    pub(super) relationship_accessor: MaybeRelationshipAccessor,
 }
 
 // We need to ignore the `drop` field in our `Debug` impl

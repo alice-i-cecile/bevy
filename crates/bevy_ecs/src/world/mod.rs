@@ -57,6 +57,7 @@ use crate::{
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
     system::Commands,
+    world::changeset::Changeset,
     world::{
         command_queue::CommandQueueRunner,
         error::{
@@ -1133,6 +1134,7 @@ impl World {
     ) -> EntityWorldMut<'_> {
         let change_tick = self.change_tick();
         let mut bundle_spawner = BundleSpawner::new::<B>(self, change_tick);
+        let has_relationships = bundle_spawner.has_relationships();
         let (bundle, entity_location) = bundle.partial_move(|bundle| {
             // SAFETY:
             // - `B` matches `bundle_spawner`'s type
@@ -1141,12 +1143,25 @@ impl World {
             // - This function ensures that the value pointed to by `bundle` must not be accessed for anything afterwards by consuming
             //   the `MovingPtr`. The value is otherwise only used to call `apply_effect` within this function, and the safety invariants
             //   of `DynamicBundle` ensure that only the elements that have not been moved out of by this call are accessed.
-            unsafe { bundle_spawner.spawn_at::<B>(entity, bundle, caller) }
+            unsafe {
+                if has_relationships {
+                    bundle_spawner.write::<B>(entity, bundle, caller)
+                } else {
+                    bundle_spawner.spawn_at::<B>(entity, bundle, caller)
+                }
+            }
         });
 
-        let mut entity_location = Some(entity_location);
+        if has_relationships {
+            let mut changes = Changeset::new(caller);
+            changes.spawned(entity);
+            changes.plan_relationships(self);
+            // The entity was just spawned, and other entities are only planned if they exist.
+            changes.apply(self).expect("planned entities exist");
+        }
 
-        if !self.command_queue_is_empty() {
+        let mut entity_location = Some(entity_location);
+        if has_relationships || !self.command_queue_is_empty() {
             self.flush();
             entity_location = self.entities().get_spawned(entity).ok();
         }
@@ -2602,6 +2617,50 @@ impl World {
         self.insert_batch_with_caller(batch, InsertMode::Keep, MaybeLocation::caller());
     }
 
+    /// Stages a batch of bundles containing relationships in one [`Changeset`].
+    ///
+    /// Returns the changeset and the entities that do not exist, whose bundles were dropped.
+    fn stage_batch_with_relationships<B: Bundle<Effect: NoBundleEffect>>(
+        &mut self,
+        batch: impl Iterator<Item = (Entity, B)>,
+        bundle_id: BundleId,
+        insert_mode: InsertMode,
+        caller: MaybeLocation,
+    ) -> (Changeset, Vec<Entity>) {
+        // SAFETY: `bundle_id` was registered by the caller.
+        let ids = unsafe { self.bundles.get_unchecked(bundle_id) }
+            .explicit_components()
+            .to_vec();
+        let mut changes = Changeset::new(caller);
+        let mut invalid = Vec::new();
+        for (entity, bundle) in batch {
+            if self.entities().get_spawned(entity).is_err() {
+                invalid.push(entity);
+                continue;
+            }
+            move_as_ptr!(bundle);
+            let world: &World = self;
+            let mut ids = ids.iter();
+            // SAFETY:
+            // - components are yielded in the order of the bundle's explicit components
+            // - each value is either moved into `changes` or dropped
+            // - `B::Effect: NoBundleEffect`
+            unsafe {
+                B::get_components(bundle, &mut |_, ptr| {
+                    let id = *ids.next().unwrap();
+                    if insert_mode == InsertMode::Keep && world.entity(entity).contains_id(id) {
+                        if let Some(drop) = world.components().get_info_unchecked(id).drop() {
+                            drop(ptr);
+                        }
+                    } else {
+                        changes.insert_by_id(world, entity, id, ptr);
+                    }
+                });
+            }
+        }
+        (changes, invalid)
+    }
+
     /// Split into a new function so we can differentiate the calling location.
     ///
     /// This can be called by:
@@ -2627,6 +2686,19 @@ impl World {
         let bundle_id = self.register_bundle_info::<B>();
 
         let mut batch_iter = batch.into_iter();
+
+        // SAFETY: `bundle_id` was just registered.
+        if unsafe { self.bundles.get_unchecked(bundle_id) }.has_relationships {
+            let (mut changes, invalid) =
+                self.stage_batch_with_relationships(batch_iter, bundle_id, insert_mode, caller);
+            if let Some(entity) = invalid.first() {
+                panic!("error[B0003]: Could not insert a bundle (of type `{}`) for entity {entity} because it does not exist. See: https://bevyengine.org/learn/errors/b0003", core::any::type_name::<B>());
+            }
+            changes.plan_relationships(self);
+            // Staged entities exist, and other entities are only planned if they exist.
+            changes.apply(self).expect("planned entities exist");
+            return;
+        }
 
         if let Some((first_entity, first_bundle)) = batch_iter.next() {
             match self.entities().get_spawned(first_entity) {
@@ -2775,6 +2847,23 @@ impl World {
 
         let mut invalid_entities = Vec::<Entity>::new();
         let mut batch_iter = batch.into_iter();
+
+        // SAFETY: `bundle_id` was just registered.
+        if unsafe { self.bundles.get_unchecked(bundle_id) }.has_relationships {
+            let (mut changes, invalid) =
+                self.stage_batch_with_relationships(batch_iter, bundle_id, insert_mode, caller);
+            changes.plan_relationships(self);
+            // Staged entities exist, and other entities are only planned if they exist.
+            changes.apply(self).expect("planned entities exist");
+            return if invalid.is_empty() {
+                Ok(())
+            } else {
+                Err(TryInsertBatchError {
+                    bundle_type: DebugName::type_name::<B>(),
+                    entities: invalid,
+                })
+            };
+        }
 
         // We need to find the first valid entity so we can initialize the bundle inserter.
         // This differs from `insert_batch_with_caller` because that method can just panic

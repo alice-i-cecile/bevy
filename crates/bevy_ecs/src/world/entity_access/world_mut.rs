@@ -18,14 +18,15 @@ use crate::{
     system::EntityCommands,
     template::{SceneEntityReferences, Template, TemplateContext},
     world::{
-        error::EntityComponentError, unsafe_world_cell::UnsafeEntityCell, ComponentEntry,
-        DynamicComponentFetch, EntityMut, EntityRef, FilteredEntityMut, FilteredEntityRef, Mut,
-        OccupiedComponentEntry, Ref, VacantComponentEntry, World,
+        changeset::Changeset, error::EntityComponentError, unsafe_world_cell::UnsafeEntityCell,
+        ComponentEntry, DynamicComponentFetch, EntityMut, EntityRef, FilteredEntityMut,
+        FilteredEntityRef, Mut, OccupiedComponentEntry, Ref, VacantComponentEntry, World,
     },
 };
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use bevy_ptr::{move_as_ptr, MovingPtr, OwningPtr};
+use core::cell::RefCell;
 use core::{
     any::TypeId,
     marker::PhantomData,
@@ -1073,11 +1074,52 @@ impl<'w> EntityWorldMut<'w> {
         relationship_hook_mode: RelationshipHookMode,
     ) -> &mut Self {
         let location = self.location();
+        let bundle_id = self.world.register_bundle_info::<T>();
+        // SAFETY: `bundle_id` was just registered.
+        let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        if bundle_info.has_relationships
+            && !matches!(relationship_hook_mode, RelationshipHookMode::Skip)
+        {
+            let ids: Vec<ComponentId> = bundle_info.explicit_components().to_vec();
+            let entity = self.entity;
+            let world: &World = self.world;
+            let mut changes =
+                Changeset::new(caller).with_relationship_hook_mode(relationship_hook_mode);
+            let (bundle, ()) = bundle.partial_move(|bundle| {
+                let mut ids = ids.iter();
+                // SAFETY:
+                // - components are yielded in the order of the bundle's explicit components
+                // - each value is either moved into `changes` or dropped
+                unsafe {
+                    T::get_components(bundle, &mut |_, ptr| {
+                        let id = *ids.next().unwrap();
+                        if mode == InsertMode::Keep && world.entity(entity).contains_id(id) {
+                            if let Some(drop) = world.components().get_info_unchecked(id).drop() {
+                                drop(ptr);
+                            }
+                        } else {
+                            changes.insert_by_id(world, entity, id, ptr);
+                        }
+                    });
+                }
+            });
+            changes.plan_relationships(self.world);
+            // This entity exists, and other entities are only planned if they exist.
+            changes.apply(self.world).expect("planned entities exist");
+            self.update_location();
+            // SAFETY:
+            // - This is called exactly once after `get_components`.
+            // - `bundle` points to the same `B` that `get_components` was called on.
+            unsafe { T::apply_effect(bundle, self) };
+            return self;
+        }
         let change_tick = self.world.change_tick();
         // SAFETY:
         // - `location.archetype_id` is part of a valid `EntityLocation`.
-        let mut bundle_inserter =
-            unsafe { BundleInserter::new::<T>(self.world, location.archetype_id, change_tick) };
+        // - `bundle_id` was just registered.
+        let mut bundle_inserter = unsafe {
+            BundleInserter::new_with_id(self.world, location.archetype_id, bundle_id, change_tick)
+        };
         // SAFETY:
         // - `location` matches current entity and thus must currently exist in the source
         //   archetype for this inserter and its location within the archetype.
@@ -1149,6 +1191,29 @@ impl<'w> EntityWorldMut<'w> {
         caller: MaybeLocation,
         relationship_hook_insert_mode: RelationshipHookMode,
     ) -> &mut Self {
+        if self.is_relationship(component_id)
+            && !matches!(relationship_hook_insert_mode, RelationshipHookMode::Skip)
+        {
+            if mode == InsertMode::Keep && self.contains_id(component_id) {
+                // SAFETY: `component_id` is valid, and `component` is a value of it per precondition.
+                if let Some(drop) =
+                    unsafe { self.world.components().get_info_unchecked(component_id) }.drop()
+                {
+                    unsafe { drop(component) };
+                }
+                return self;
+            }
+            // SAFETY: `component` is a value of `component_id` per precondition.
+            unsafe {
+                self.insert_relationships(
+                    &[component_id],
+                    Some(component).into_iter(),
+                    caller,
+                    relationship_hook_insert_mode,
+                );
+            }
+            return self;
+        }
         let location = self.location();
         let change_tick = self.world.change_tick();
         let bundle_id = self.world.bundles.init_component_info(
@@ -1185,6 +1250,38 @@ impl<'w> EntityWorldMut<'w> {
         self.world.flush();
         self.update_location();
         self
+    }
+
+    /// Returns whether `component_id` is part of a relationship.
+    fn is_relationship(&self, component_id: ComponentId) -> bool {
+        self.world
+            .components()
+            .get_info(component_id)
+            .is_some_and(|info| info.relationship_accessor().is_some())
+    }
+
+    /// Inserts dynamic components in a single [`Changeset`], keeping both sides of every relationship consistent.
+    ///
+    /// # Safety
+    /// - Each [`ComponentId`] must be from the same world as [`EntityWorldMut`]
+    /// - Each [`OwningPtr`] must be a valid reference to the type represented by its [`ComponentId`]
+    unsafe fn insert_relationships<'a>(
+        &mut self,
+        component_ids: &[ComponentId],
+        components: impl Iterator<Item = OwningPtr<'a>>,
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+    ) {
+        let mut changes =
+            Changeset::new(caller).with_relationship_hook_mode(relationship_hook_mode);
+        for (&id, component) in component_ids.iter().zip(components) {
+            // SAFETY: forwarded from the caller.
+            unsafe { changes.insert_by_id(self.world, self.entity, id, component) };
+        }
+        changes.plan_relationships(self.world);
+        // This entity exists, and other entities are only planned if they exist.
+        changes.apply(self.world).expect("planned entities exist");
+        self.update_location();
     }
 
     /// Inserts a dynamic [`Bundle`] into the entity.
@@ -1225,6 +1322,20 @@ impl<'w> EntityWorldMut<'w> {
         iter_components: I,
         relationship_hook_insert_mode: RelationshipHookMode,
     ) -> &mut Self {
+        if !matches!(relationship_hook_insert_mode, RelationshipHookMode::Skip)
+            && component_ids.iter().any(|&id| self.is_relationship(id))
+        {
+            // SAFETY: forwarded from the caller.
+            unsafe {
+                self.insert_relationships(
+                    component_ids,
+                    iter_components,
+                    MaybeLocation::caller(),
+                    relationship_hook_insert_mode,
+                );
+            }
+            return self;
+        }
         let location = self.location();
         let change_tick = self.world.change_tick();
         let bundle_id = self.world.bundles.init_dynamic_info(
@@ -1282,6 +1393,51 @@ impl<'w> EntityWorldMut<'w> {
     pub fn take<T: Bundle + BundleFromComponents>(&mut self) -> Option<T> {
         let location = self.location();
         let entity = self.entity;
+        let bundle_id = self.world.register_bundle_info::<T>();
+        // SAFETY: `bundle_id` was just registered.
+        let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        if bundle_info.has_relationships {
+            let ids = bundle_info.explicit_components().to_vec();
+            if !ids.iter().all(|&id| self.archetype().contains(id)) {
+                return None;
+            }
+            let taken = Rc::new(RefCell::new(None));
+            let output = taken.clone();
+            let mut changes = Changeset::new(MaybeLocation::caller());
+            for &id in &ids {
+                changes.remove_by_id(entity, id);
+            }
+            changes.take_removed(
+                entity,
+                Box::new(move |sets, table, components, removed, location| {
+                    debug_assert_eq!(removed, ids.as_slice());
+                    let mut removed = removed.iter().copied();
+                    // SAFETY: every component in `removed` is being removed from `location`,
+                    // and the remover does not drop them since we return `false`.
+                    let value = unsafe {
+                        T::from_components(&mut (sets, table), &mut |(sets, table)| {
+                            let component_id = removed.next().unwrap();
+                            match components.get_info_unchecked(component_id).storage_type() {
+                                StorageType::Table => table
+                                    .as_mut()
+                                    .unwrap_unchecked()
+                                    .take_component(component_id, location.table_row),
+                                StorageType::SparseSet => {
+                                    sets.get_mut(component_id).unwrap().take(entity).unwrap()
+                                }
+                            }
+                        })
+                    };
+                    *output.borrow_mut() = Some(value);
+                    false
+                }),
+            );
+            changes.plan_relationships(self.world);
+            // This entity exists, and other entities are only planned if they exist.
+            changes.apply(self.world).expect("planned entities exist");
+            self.update_location();
+            return taken.take();
+        }
         let change_tick = self.world.change_tick();
 
         let mut remover =
@@ -1328,6 +1484,48 @@ impl<'w> EntityWorldMut<'w> {
         Some(result)
     }
 
+    /// Removes `component_ids` from this entity in a single [`Changeset`] if any of them is part of a relationship,
+    /// keeping both sides of every relationship consistent.
+    ///
+    /// Returns `false`, doing nothing, if no relationship is affected.
+    fn remove_relationships(
+        &mut self,
+        component_ids: &[ComponentId],
+        caller: MaybeLocation,
+    ) -> bool {
+        self.remove_relationships_with_hook_mode(component_ids, caller, RelationshipHookMode::Run)
+    }
+
+    /// Like [`Self::remove_relationships`], honoring the given [`RelationshipHookMode`].
+    pub(crate) fn remove_relationships_with_hook_mode(
+        &mut self,
+        component_ids: &[ComponentId],
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+    ) -> bool {
+        let archetype = self.archetype();
+        let components = self.world.components();
+        let present = |id: &&ComponentId| archetype.contains(**id);
+        let affects_relationships = component_ids.iter().filter(present).any(|&id| {
+            components
+                .get_info(id)
+                .is_some_and(|info| info.relationship_accessor().is_some())
+        });
+        if !affects_relationships || matches!(relationship_hook_mode, RelationshipHookMode::Skip) {
+            return false;
+        }
+        let mut changes =
+            Changeset::new(caller).with_relationship_hook_mode(relationship_hook_mode);
+        for &id in component_ids.iter().filter(present) {
+            changes.remove_by_id(self.entity, id);
+        }
+        changes.plan_relationships(self.world);
+        // This entity exists, and other entities are only planned if they exist.
+        changes.apply(self.world).expect("planned entities exist");
+        self.update_location();
+        true
+    }
+
     /// Removes any components in the [`Bundle`] from the entity.
     ///
     /// See [`EntityCommands::remove`](crate::system::EntityCommands::remove) for more details.
@@ -1343,6 +1541,15 @@ impl<'w> EntityWorldMut<'w> {
     #[inline]
     pub(crate) fn remove_with_caller<T: Bundle>(&mut self, caller: MaybeLocation) -> &mut Self {
         let location = self.location();
+        let bundle_id = self.world.register_bundle_info::<T>();
+        // SAFETY: `bundle_id` was just registered.
+        let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        if bundle_info.has_relationships {
+            let ids = bundle_info.explicit_components().to_vec();
+            if self.remove_relationships(&ids, caller) {
+                return self;
+            }
+        }
         let change_tick = self.world.change_tick();
 
         let Some(mut remover) =
@@ -1386,6 +1593,13 @@ impl<'w> EntityWorldMut<'w> {
     ) -> &mut Self {
         let location = self.location();
         let bundle_id = self.world.register_contributed_bundle_info::<T>();
+        // SAFETY: `bundle_id` was just registered.
+        let ids = unsafe { self.world.bundles.get_unchecked(bundle_id) }
+            .contributed_components()
+            .to_vec();
+        if self.remove_relationships(&ids, caller) {
+            return self;
+        }
         let change_tick = self.world.change_tick();
 
         // SAFETY: We just created the bundle, and the archetype is valid, since we are in it.
@@ -1447,6 +1661,9 @@ impl<'w> EntityWorldMut<'w> {
             .iter_components()
             .filter(|c| !retained_bundle_info.contributed_components().contains(c))
             .collect::<Vec<_>>();
+        if self.remove_relationships(to_remove, caller) {
+            return self;
+        }
         let remove_bundle = self.world.bundles.init_dynamic_info(
             &mut self.world.storages,
             &self.world.components,
@@ -1503,6 +1720,9 @@ impl<'w> EntityWorldMut<'w> {
         component_id: ComponentId,
         caller: MaybeLocation,
     ) -> &mut Self {
+        if self.remove_relationships(&[component_id], caller) {
+            return self;
+        }
         let location = self.location();
         let change_tick = self.world.change_tick();
         let components = &mut self.world.components;
@@ -1554,6 +1774,9 @@ impl<'w> EntityWorldMut<'w> {
     /// entity has been despawned while this `EntityWorldMut` is still alive.
     #[track_caller]
     pub fn remove_by_ids(&mut self, component_ids: &[ComponentId]) -> &mut Self {
+        if self.remove_relationships(component_ids, MaybeLocation::caller()) {
+            return self;
+        }
         self.remove_by_ids_with_caller(
             component_ids,
             MaybeLocation::caller(),
@@ -1626,6 +1849,9 @@ impl<'w> EntityWorldMut<'w> {
 
         // PERF: this should not be necessary
         let component_ids: Vec<ComponentId> = self.archetype().components().to_vec();
+        if self.remove_relationships(&component_ids, caller) {
+            return self;
+        }
         let components = &mut self.world.components;
 
         let bundle_id = self.world.bundles.init_dynamic_info(
@@ -1704,6 +1930,26 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     pub(crate) fn despawn_no_free_no_flush_with_caller(&mut self, caller: MaybeLocation) {
+        let Some(location) = self.location else {
+            return;
+        };
+        let has_relationships = self.world.archetypes[location.archetype_id]
+            .components()
+            .iter()
+            .any(|&id| self.is_relationship(id));
+        if has_relationships {
+            let mut changes = Changeset::new(caller);
+            changes.despawn(self.entity);
+            changes.plan_relationships(self.world);
+            // This entity exists, and other entities are only planned if they exist.
+            let despawned = changes
+                .apply_without_cleanup(self.world)
+                .expect("planned entities exist");
+            // Only this entity is despawned.
+            self.entity = despawned[0];
+            self.location = None;
+            return;
+        }
         self.trigger_before_despawn(caller);
         self.despawn_no_free_no_flush_untriggered(caller);
     }

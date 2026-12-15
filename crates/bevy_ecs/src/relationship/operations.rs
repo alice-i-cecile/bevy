@@ -208,7 +208,7 @@ mod tests {
     use super::{RelatedEdit, RelationshipError};
     use crate::{
         change_detection::MaybeLocation,
-        lifecycle::{Insert, Remove},
+        lifecycle::{Add, Discard, Insert, Remove},
         observer::On,
         prelude::*,
     };
@@ -349,6 +349,148 @@ mod tests {
         assert_eq!(result, Err(RelationshipError::SelfReferential(parent)));
 
         assert!(!world.entity(a).contains::<ChildOf>());
+        assert!(!world.entity(parent).contains::<Children>());
+    }
+
+    #[test]
+    fn spawned_relationships_are_visible_to_observers() {
+        let mut world = World::new();
+        let log = consistency_log!(world, Insert<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.commands().spawn(ChildOf(parent)).id();
+        world.flush();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(a, Some(parent), true), (b, Some(parent), true)]
+        );
+    }
+
+    #[test]
+    fn reparenting_by_insert_is_one_operation() {
+        let mut world = World::new();
+        let inserted = consistency_log!(world, Insert<ChildOf>);
+        let discarded = consistency_log!(world, Discard<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(parent)).id();
+        inserted.lock().unwrap().clear();
+
+        world.entity_mut(child).insert(ChildOf(other));
+
+        assert_eq!(*discarded.lock().unwrap(), vec![(child, Some(parent), true)]);
+        assert_eq!(*inserted.lock().unwrap(), vec![(child, Some(other), true)]);
+        assert!(!world.entity(parent).contains::<Children>());
+    }
+
+    #[test]
+    fn removing_either_side_is_one_operation() {
+        let mut world = World::new();
+        let removed = consistency_log!(world, Remove<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn(ChildOf(parent)).id();
+        let c = world.spawn(ChildOf(parent)).id();
+
+        world.entity_mut(a).remove::<ChildOf>();
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b, c]);
+        world.entity_mut(parent).remove::<Children>();
+
+        assert_eq!(
+            *removed.lock().unwrap(),
+            vec![
+                (a, Some(parent), true),
+                (b, Some(parent), true),
+                (c, Some(parent), true),
+            ]
+        );
+        assert!(!world.entity(b).contains::<ChildOf>());
+        assert!(!world.entity(c).contains::<ChildOf>());
+    }
+
+    #[test]
+    fn invalid_relationships_are_never_inserted() {
+        #[derive(Component)]
+        struct Marker;
+
+        let mut world = World::new();
+        let added = consistency_log!(world, Add<ChildOf>);
+        let removed = consistency_log!(world, Remove<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let dead = world.spawn_empty().id();
+        world.despawn(dead);
+
+        let orphan = world.spawn((Marker, ChildOf(dead))).id();
+        let child = world.spawn(ChildOf(parent)).id();
+        world.entity_mut(child).insert((Marker, ChildOf(child)));
+
+        assert!(world.entity(orphan).contains::<Marker>());
+        assert!(!world.entity(orphan).contains::<ChildOf>());
+        // The invalid relationship is dropped; the existing one is kept.
+        assert!(world.entity(child).contains::<Marker>());
+        assert_eq!(world.entity(child).get::<ChildOf>().unwrap().parent(), parent);
+        assert_eq!(*added.lock().unwrap(), vec![(child, Some(parent), true)]);
+        assert!(removed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn spawn_batch_triggers_after_every_relationship() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        world.add_observer(move |_: On<Add<ChildOf>>, children: Query<&Children>| {
+            s.lock().unwrap().push(children.get(parent).unwrap().len());
+        });
+
+        let spawned: Vec<Entity> = world
+            .spawn_batch(core::iter::repeat_n(ChildOf(parent), 3))
+            .collect();
+
+        assert_eq!(*seen.lock().unwrap(), vec![3, 3, 3]);
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &spawned[..]);
+    }
+
+    #[test]
+    fn insert_batch_is_one_operation() {
+        let mut world = World::new();
+        let log = consistency_log!(world, Insert<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+
+        world.insert_batch([(a, ChildOf(parent)), (b, ChildOf(parent))]);
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(a, Some(parent), true), (b, Some(parent), true)]
+        );
+    }
+
+    #[test]
+    fn despawning_either_side_updates_the_other() {
+        let mut world = World::new();
+        let removed = consistency_log!(world, Remove<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn(ChildOf(parent)).id();
+
+        world.despawn(a);
+
+        assert_eq!(*removed.lock().unwrap(), vec![(a, Some(parent), true)]);
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b]);
+    }
+
+    #[test]
+    fn take_updates_the_target() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(parent)).id();
+
+        let taken = world.entity_mut(child).take::<ChildOf>();
+
+        assert_eq!(taken.map(|c| c.parent()), Some(parent));
         assert!(!world.entity(parent).contains::<Children>());
     }
 }

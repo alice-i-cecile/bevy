@@ -10,9 +10,6 @@ use bevy_platform::sync::Arc;
 use bevy_ptr::Ptr;
 use core::{any::TypeId, marker::PhantomData};
 
-use alloc::format;
-
-use bevy_utils::prelude::DebugName;
 pub(crate) use operations::RelatedEdit;
 pub use operations::RelationshipError;
 pub use related_methods::*;
@@ -20,13 +17,14 @@ pub use relationship_query::*;
 pub use relationship_source_collection::*;
 
 use crate::{
-    component::{Component, ComponentCloneBehavior, ComponentId, Components, Mutable},
+    component::{
+        Component, ComponentCloneBehavior, ComponentId, Components, ComponentsRegistrator, Mutable,
+    },
     entity::{ComponentCloneCtx, Entity},
     lifecycle::HookContext,
-    system::EntityCommand,
-    world::{DeferredWorld, EntityWorldMut},
+    world::{changeset::Changeset, DeferredWorld, World},
 };
-use log::warn;
+use alloc::vec::Vec;
 
 /// A [`Component`] on a "source" [`Entity`] that references another target [`Entity`], creating a "relationship" between them. Every [`Relationship`]
 /// has a corresponding [`RelationshipTarget`] type (and vice-versa), which exists on the "target" entity of a relationship and contains the list of all
@@ -148,119 +146,6 @@ pub trait Relationship: Component + Sized {
     ///
     /// Prefer to use regular means of insertions when possible.
     fn set_risky(&mut self, entity: Entity);
-
-    /// The `on_insert` component hook that maintains the [`Relationship`] / [`RelationshipTarget`] connection.
-    fn on_insert(
-        mut world: DeferredWorld,
-        HookContext {
-            entity,
-            caller,
-            relationship_hook_mode,
-            ..
-        }: HookContext,
-    ) {
-        match relationship_hook_mode {
-            RelationshipHookMode::Run => {}
-            RelationshipHookMode::Skip => return,
-            RelationshipHookMode::RunIfNotLinked => {
-                if <Self::RelationshipTarget as RelationshipTarget>::LINKED_SPAWN {
-                    return;
-                }
-            }
-        }
-        let target_entity = world.entity(entity).get::<Self>().unwrap().get();
-        if !Self::ALLOW_SELF_REFERENTIAL && target_entity == entity {
-            warn!(
-                "{}The {}({target_entity:?}) relationship on entity {entity:?} points to itself. The invalid {} relationship has been removed.\nIf this is intended behavior self-referential relations can be enabled with the allow_self_referential attribute: #[relationship(allow_self_referential)]",
-                caller.map(|location|format!("{location}: ")).unwrap_or_default(),
-                DebugName::type_name::<Self>(),
-                DebugName::type_name::<Self>()
-            );
-            world.commands().entity(entity).remove::<Self>();
-            return;
-        }
-        // For one-to-one relationships, remove existing relationship before adding new one
-        let current_source_to_remove = world
-            .get_entity(target_entity)
-            .ok()
-            .and_then(|target_entity_ref| target_entity_ref.get::<Self::RelationshipTarget>())
-            .and_then(|relationship_target| {
-                relationship_target
-                    .collection()
-                    .source_to_remove_before_add()
-            });
-
-        if let Some(current_source) = current_source_to_remove {
-            world.commands().entity(current_source).try_remove::<Self>();
-        }
-
-        if let Ok(mut entity_commands) = world.commands().get_entity(target_entity) {
-            // Deferring is necessary for batch mode
-            entity_commands
-                .entry::<Self::RelationshipTarget>()
-                .and_modify(move |mut relationship_target| {
-                    relationship_target.collection_mut_risky().add(entity);
-                })
-                .or_insert_with(move || {
-                    let mut target = Self::RelationshipTarget::with_capacity(1);
-                    target.collection_mut_risky().add(entity);
-                    target
-                });
-        } else {
-            warn!(
-                "{}The {}({target_entity:?}) relationship on entity {entity:?} relates to an entity that does not exist. The invalid {} relationship has been removed.",
-                caller.map(|location|format!("{location}: ")).unwrap_or_default(),
-                DebugName::type_name::<Self>(),
-                DebugName::type_name::<Self>()
-            );
-            world.commands().entity(entity).remove::<Self>();
-        }
-    }
-
-    /// The `on_discard` component hook that maintains the [`Relationship`] / [`RelationshipTarget`] connection.
-    // note: think of this as "on_drop"
-    fn on_discard(
-        mut world: DeferredWorld,
-        HookContext {
-            entity,
-            relationship_hook_mode,
-            ..
-        }: HookContext,
-    ) {
-        match relationship_hook_mode {
-            RelationshipHookMode::Run => {}
-            RelationshipHookMode::Skip => return,
-            RelationshipHookMode::RunIfNotLinked => {
-                if <Self::RelationshipTarget as RelationshipTarget>::LINKED_SPAWN {
-                    return;
-                }
-            }
-        }
-        let target_entity = world.entity(entity).get::<Self>().unwrap().get();
-        if let Ok(mut target_entity_mut) = world.get_entity_mut(target_entity)
-            && let Some(mut relationship_target) =
-                target_entity_mut.get_mut::<Self::RelationshipTarget>()
-        {
-            relationship_target.collection_mut_risky().remove(entity);
-            if relationship_target.len() == 0 {
-                let command = |mut entity: EntityWorldMut| {
-                    // this "remove" operation must check emptiness because in the event that an identical
-                    // relationship is inserted on top, this despawn would result in the removal of that identical
-                    // relationship ... not what we want!
-                    if entity
-                        .get::<Self::RelationshipTarget>()
-                        .is_some_and(RelationshipTarget::is_empty)
-                    {
-                        entity.remove::<Self::RelationshipTarget>();
-                    }
-                };
-
-                world
-                    .commands()
-                    .queue_silenced(command.with_entity(target_entity));
-            }
-        }
-    }
 }
 
 /// The iterator type for the source entities in a [`RelationshipTarget`] collection,
@@ -305,30 +190,6 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
     /// The collection should not contain duplicates.
     fn from_collection_risky(collection: Self::Collection) -> Self;
 
-    /// The `on_discard` component hook that maintains the [`Relationship`] / [`RelationshipTarget`] connection.
-    // note: think of this as "on_drop"
-    fn on_discard(
-        mut world: DeferredWorld,
-        HookContext {
-            entity,
-            relationship_hook_mode,
-            ..
-        }: HookContext,
-    ) {
-        match relationship_hook_mode {
-            RelationshipHookMode::Run => {}
-            // For RelationshipTarget we don't want to run this hook even if it isn't linked, but for Relationship we do.
-            RelationshipHookMode::Skip | RelationshipHookMode::RunIfNotLinked => return,
-        }
-        let (entities, mut commands) = world.entities_and_commands();
-        let relationship_target = entities.get(entity).unwrap().get::<Self>().unwrap();
-        for source_entity in relationship_target.iter() {
-            commands
-                .entity(source_entity)
-                .try_remove::<Self::Relationship>();
-        }
-    }
-
     /// The `on_despawn` component hook that despawns entities stored in an entity's [`RelationshipTarget`] when
     /// that entity is despawned.
     // note: think of this as "on_drop"
@@ -364,6 +225,63 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
     fn is_empty(&self) -> bool {
         self.collection().is_empty()
     }
+}
+
+/// Plans the new sources of `target`'s `T`, after removing `removes` and then adding `adds` in order.
+///
+/// Returns the sources that end up unrelated without being removed, such as sources evicted from a one-to-one relationship.
+fn plan_sources<T: RelationshipTarget>(
+    world: &World,
+    changes: &mut Changeset,
+    target: Entity,
+    removes: &[Entity],
+    adds: &[Entity],
+) -> Vec<Entity> {
+    use crate::entity::EntityHashSet;
+
+    let current = world.get::<T>(target);
+    let existing: Vec<Entity> = current.map(|t| t.iter().collect()).unwrap_or_default();
+    let removed: EntityHashSet = removes.iter().copied().collect();
+
+    let mut sources = T::Collection::with_capacity(existing.len() + adds.len());
+    sources.extend_from_iter(
+        existing
+            .as_slice()
+            .iter()
+            .copied()
+            .filter(|e| !removed.contains(e)),
+    );
+    let mut present: EntityHashSet = sources.iter().collect();
+    for &source in adds {
+        if present.insert(source) {
+            sources.add(source);
+        }
+    }
+
+    let kept: EntityHashSet = sources.iter().collect();
+    let mut evicted: Vec<Entity> = Vec::new();
+    for &source in existing.as_slice().iter().chain(adds) {
+        if !kept.contains(&source) && !removed.contains(&source) && !evicted.contains(&source) {
+            evicted.push(source);
+        }
+    }
+
+    // Registered whenever its relationship is.
+    let id = world.component_id::<T>().unwrap();
+    if sources.is_empty() {
+        if current.is_some() {
+            changes.remove_by_id(target, id);
+        }
+    } else if current.is_some() {
+        changes.edit(target, None, move |mut entity| {
+            if let Some(mut relationship_target) = entity.get_mut::<T>() {
+                *relationship_target.collection_mut_risky() = sources;
+            }
+        });
+    } else {
+        changes.insert_with_id(world, target, id, T::from_collection_risky(sources));
+    }
+    evicted
 }
 
 /// The "clone behavior" for [`RelationshipTarget`]. The [`RelationshipTarget`] will be populated with the proper components
@@ -544,6 +462,8 @@ pub enum RelationshipAccessorInitializer {
         /// Getter for [`ComponentId`] of the [`RelationshipTarget`] counterpart.
         /// Should return `None` if [`RelationshipTarget`] isn't registered yet.
         relationship_target_getter: Arc<dyn Fn(&Components) -> Option<ComponentId>>,
+        /// Registers the [`RelationshipTarget`] counterpart.
+        register_counterpart: fn(&mut ComponentsRegistrator) -> ComponentId,
     },
     /// Describes a [`RelationshipTarget`] component.
     RelationshipTarget {
@@ -560,7 +480,53 @@ pub enum RelationshipAccessorInitializer {
         /// Getter for [`ComponentId`] of the [`Relationship`] counterpart.
         /// Should return `None` if [`Relationship`] isn't registered yet.
         relationship_getter: Arc<dyn Fn(&Components) -> Option<ComponentId>>,
+        /// Registers the [`Relationship`] counterpart.
+        register_counterpart: fn(&mut ComponentsRegistrator) -> ComponentId,
+        /// Type-erased operations on this [`RelationshipTarget`].
+        ops: RelationshipTargetOps,
     },
+}
+
+/// Type-erased operations used to keep a [`RelationshipTarget`] in sync with its sources.
+#[derive(Clone, Copy)]
+pub struct RelationshipTargetOps {
+    /// Plans the target's new set of sources.
+    ///
+    /// Returns the sources that must lose their relationship, such as sources evicted from a one-to-one relationship.
+    pub(crate) plan_sources:
+        fn(&World, &mut Changeset, Entity, &[Entity], &[Entity]) -> Vec<Entity>,
+}
+
+impl RelationshipTargetOps {
+    /// Creates the operations for the [`RelationshipTarget`] `T`.
+    pub fn new<T: RelationshipTarget>() -> Self {
+        Self {
+            plan_sources: plan_sources::<T>,
+        }
+    }
+}
+
+impl core::fmt::Debug for RelationshipTargetOps {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RelationshipTargetOps")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelationshipAccessorInitializer {
+    /// Returns the function registering the other component of this relationship.
+    pub(crate) fn counterpart_registrator(&self) -> fn(&mut ComponentsRegistrator) -> ComponentId {
+        match self {
+            Self::Relationship {
+                register_counterpart,
+                ..
+            }
+            | Self::RelationshipTarget {
+                register_counterpart,
+                ..
+            } => *register_counterpart,
+        }
+    }
 }
 
 impl core::fmt::Debug for RelationshipAccessorInitializer {
@@ -571,6 +537,7 @@ impl core::fmt::Debug for RelationshipAccessorInitializer {
                 linked_spawn,
                 allow_self_referential,
                 relationship_target_getter: _,
+                register_counterpart: _,
             } => f
                 .debug_struct("Relationship")
                 .field("entity_field_offset", entity_field_offset)
@@ -582,6 +549,8 @@ impl core::fmt::Debug for RelationshipAccessorInitializer {
                 linked_spawn,
                 allow_self_referential,
                 relationship_getter: _,
+                register_counterpart: _,
+                ops: _,
             } => f
                 .debug_struct("RelationshipTarget")
                 .field("iter", iter)
@@ -605,6 +574,18 @@ pub(crate) enum MaybeRelationshipAccessor {
 }
 
 impl MaybeRelationshipAccessor {
+    /// Returns the function registering the other component of this relationship, if it may not be registered yet.
+    pub(crate) fn counterpart_registrator(
+        &self,
+    ) -> Option<fn(&mut ComponentsRegistrator) -> ComponentId> {
+        match self {
+            MaybeRelationshipAccessor::Initializer(initializer) => {
+                Some(initializer.counterpart_registrator())
+            }
+            _ => None,
+        }
+    }
+
     /// Returns [`RelationshipAccessor`] if this component is a part of relationship and the accessor is initialized.
     pub fn accessor(&self) -> Option<&RelationshipAccessor> {
         match self {
@@ -641,6 +622,7 @@ impl MaybeRelationshipAccessor {
                 linked_spawn,
                 allow_self_referential,
                 ref relationship_target_getter,
+                register_counterpart: _,
             } => {
                 let relationship_target = mapper(relationship_target_getter.as_ref())?;
                 RelationshipAccessor::Relationship {
@@ -655,6 +637,8 @@ impl MaybeRelationshipAccessor {
                 linked_spawn,
                 allow_self_referential,
                 ref relationship_getter,
+                register_counterpart: _,
+                ops,
             } => {
                 let relationship = mapper(relationship_getter.as_ref())?;
                 RelationshipAccessor::RelationshipTarget {
@@ -662,6 +646,7 @@ impl MaybeRelationshipAccessor {
                     linked_spawn,
                     allow_self_referential,
                     relationship,
+                    ops,
                 }
             }
         })
@@ -707,6 +692,8 @@ pub enum RelationshipAccessor {
         allow_self_referential: bool,
         /// [`ComponentId`] of the [`Relationship`] counterpart.
         relationship: ComponentId,
+        /// Type-erased operations on this [`RelationshipTarget`].
+        ops: RelationshipTargetOps,
     },
 }
 
@@ -769,6 +756,9 @@ impl<C> ComponentRelationshipAccessor<C> {
                 linked_spawn: C::RelationshipTarget::LINKED_SPAWN,
                 allow_self_referential: C::ALLOW_SELF_REFERENTIAL,
                 relationship_target_getter: Arc::from(getter),
+                register_counterpart: |components| {
+                    components.register_component::<C::RelationshipTarget>()
+                },
             },
             phantom: Default::default(),
         }
@@ -789,6 +779,10 @@ impl<C> ComponentRelationshipAccessor<C> {
                 linked_spawn: C::LINKED_SPAWN,
                 allow_self_referential: C::Relationship::ALLOW_SELF_REFERENTIAL,
                 relationship_getter: Arc::from(getter),
+                register_counterpart: |components| {
+                    components.register_component::<C::Relationship>()
+                },
+                ops: RelationshipTargetOps::new::<C>(),
             },
             phantom: Default::default(),
         }
@@ -1159,6 +1153,7 @@ mod tests {
                 linked_spawn,
                 allow_self_referential,
                 relationship,
+                ..
             } => {
                 let liked_by = LikedBy(alloc::vec![
                     world.spawn_empty().id(),
@@ -1227,31 +1222,31 @@ mod tests {
         impl Rel {
             fn on_add(world: DeferredWorld, context: HookContext) {
                 let &Rel(target) = world.get(context.entity).unwrap();
-                assert!(!world.entity(target).contains::<RelTarget>());
+                assert_eq!(world.get::<RelTarget>(target).unwrap().0, context.entity);
                 ADD_CALLED.store(true, core::sync::atomic::Ordering::Relaxed);
             }
 
             fn on_insert(world: DeferredWorld, context: HookContext) {
                 let &Rel(target) = world.get(context.entity).unwrap();
-                assert!(!world.entity(target).contains::<RelTarget>());
+                assert_eq!(world.get::<RelTarget>(target).unwrap().0, context.entity);
                 INSERT_CALLED.store(true, core::sync::atomic::Ordering::Relaxed);
             }
 
             fn on_discard(world: DeferredWorld, context: HookContext) {
                 let &Rel(target) = world.get(context.entity).unwrap();
-                assert!(world.entity(target).contains::<RelTarget>());
+                assert_eq!(world.get::<RelTarget>(target).unwrap().0, context.entity);
                 DISCARD_CALLED.store(true, core::sync::atomic::Ordering::Relaxed);
             }
 
             fn on_remove(world: DeferredWorld, context: HookContext) {
                 let &Rel(target) = world.get(context.entity).unwrap();
-                assert!(world.entity(target).contains::<RelTarget>());
+                assert_eq!(world.get::<RelTarget>(target).unwrap().0, context.entity);
                 REMOVE_CALLED.store(true, core::sync::atomic::Ordering::Relaxed);
             }
 
             fn on_despawn(world: DeferredWorld, context: HookContext) {
                 let &Rel(target) = world.get(context.entity).unwrap();
-                assert!(world.entity(target).contains::<RelTarget>());
+                assert_eq!(world.get::<RelTarget>(target).unwrap().0, context.entity);
                 DESPAWN_CALLED.store(true, core::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -1263,6 +1258,7 @@ mod tests {
         assert!(ADD_CALLED.load(core::sync::atomic::Ordering::Relaxed));
         assert!(INSERT_CALLED.load(core::sync::atomic::Ordering::Relaxed));
         world.despawn(source);
+        assert!(!world.entity(target).contains::<RelTarget>());
         assert!(DISCARD_CALLED.load(core::sync::atomic::Ordering::Relaxed));
         assert!(REMOVE_CALLED.load(core::sync::atomic::Ordering::Relaxed));
         assert!(DESPAWN_CALLED.load(core::sync::atomic::Ordering::Relaxed));
