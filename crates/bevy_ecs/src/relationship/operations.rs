@@ -1,0 +1,354 @@
+//! Atomic operations on relationships.
+
+use alloc::{boxed::Box, vec::Vec};
+use thiserror::Error;
+
+use crate::{
+    change_detection::MaybeLocation,
+    entity::{hash_set::EntityHashSet, index_map::EntityIndexMap, Entity},
+    relationship::{
+        Relationship, RelationshipHookMode, RelationshipSourceCollection, RelationshipTarget,
+    },
+    world::{changeset::Changeset, World},
+};
+
+/// An error returned when a relationship operation cannot be applied.
+///
+/// Operations validate everything before changing anything, so a failed operation leaves the world unchanged.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipError {
+    /// An entity involved in the operation does not exist.
+    #[error("Entity {0} does not exist")]
+    MissingEntity(Entity),
+    /// The operation would relate an entity to itself, which this relationship does not allow.
+    ///
+    /// See [`Relationship::ALLOW_SELF_REFERENTIAL`].
+    #[error("Entity {0} cannot be related to itself by this relationship")]
+    SelfReferential(Entity),
+}
+
+type Collection<R> = <<R as Relationship>::RelationshipTarget as RelationshipTarget>::Collection;
+
+/// A change to the sources of one target, planned by [`World::edit_related`].
+pub(crate) struct RelatedEdit<'a, R: Relationship> {
+    /// Removes every existing source first.
+    pub clear: bool,
+    /// Sources to stop relating to the target.
+    pub remove: &'a [Entity],
+    /// Sources to relate to the target, in order.
+    pub add: &'a [Entity],
+    /// Rearranges the final collection of sources.
+    pub arrange: Option<Box<dyn FnOnce(&mut Collection<R>) + 'a>>,
+}
+
+impl<'a, R: Relationship> Default for RelatedEdit<'a, R> {
+    fn default() -> Self {
+        Self {
+            clear: false,
+            remove: &[],
+            add: &[],
+            arrange: None,
+        }
+    }
+}
+
+impl World {
+    /// Changes which sources relate to `target` through `R`, as a single atomic operation.
+    ///
+    /// Both sides of every affected relationship are updated before any lifecycle observer or hook runs.
+    /// Sources gaining the relationship keep any extra data in an existing `R`, and leave their previous target.
+    pub(crate) fn edit_related<R: Relationship>(
+        &mut self,
+        target: Entity,
+        mut edit: RelatedEdit<R>,
+        caller: MaybeLocation,
+    ) -> Result<(), RelationshipError> {
+        self.flush();
+        if self.entities().get_spawned(target).is_err() {
+            return Err(RelationshipError::MissingEntity(target));
+        }
+        for &entity in edit.remove.iter().chain(edit.add) {
+            if self.entities().get_spawned(entity).is_err() {
+                return Err(RelationshipError::MissingEntity(entity));
+            }
+        }
+        if !R::ALLOW_SELF_REFERENTIAL && edit.add.contains(&target) {
+            return Err(RelationshipError::SelfReferential(target));
+        }
+
+        let existing: Vec<Entity> = self
+            .get::<R::RelationshipTarget>(target)
+            .map(|sources| sources.iter().collect())
+            .unwrap_or_default();
+        let removed: EntityHashSet = edit.remove.iter().copied().collect();
+
+        // Simulate the edit to find the final sources, so collections with limited capacity
+        // (like one-to-one relationships) evict exactly as they would if edited directly.
+        let mut sources = Collection::<R>::with_capacity(existing.len() + edit.add.len());
+        if !edit.clear {
+            sources.extend_from_iter(
+                existing
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .filter(|e| !removed.contains(e)),
+            );
+        }
+        // Newly added sources, in order.
+        let mut present: EntityHashSet = sources.iter().collect();
+        let mut added = Vec::new();
+        for &source in edit.add {
+            if !present.insert(source) {
+                continue;
+            }
+            sources.add(source);
+            added.push(source);
+        }
+        if let Some(arrange) = edit.arrange.take() {
+            arrange(&mut sources);
+        }
+        let kept: EntityHashSet = sources.iter().collect();
+
+        let mut changes =
+            Changeset::new(caller).with_relationship_hook_mode(RelationshipHookMode::Skip);
+        let relationship = self.register_component::<R>();
+        let relationship_target = self.register_component::<R::RelationshipTarget>();
+        // Previous targets of sources that move to `target`, and the sources they lose.
+        let mut previous_targets: EntityIndexMap<Vec<Entity>> = EntityIndexMap::default();
+
+        // Existing sources that are no longer related.
+        for &source in &existing {
+            if !kept.contains(&source) {
+                changes.remove_by_id(source, relationship);
+            }
+        }
+
+        // Added sources: newly related ones gain `R`, evicted ones lose it.
+        for &source in &added {
+            let current = self.get::<R>(source).map(|r| r.get());
+            if let Some(previous) = current
+                && previous != target
+            {
+                previous_targets.entry(previous).or_default().push(source);
+            }
+            if !kept.contains(&source) {
+                if current.is_some() {
+                    changes.remove_by_id(source, relationship);
+                }
+                continue;
+            }
+            match current {
+                Some(previous) if previous == target => {}
+                Some(_) => changes.edit(source, Some(relationship), move |mut entity| {
+                    // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
+                    if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
+                        r.set_risky(target);
+                    }
+                }),
+                None => changes.insert(self, source, <R as Relationship>::from(target)),
+            }
+        }
+
+        // The target's own collection.
+        if sources.is_empty() {
+            if !existing.is_empty() || self.entity(target).contains::<R::RelationshipTarget>() {
+                changes.remove_by_id(target, relationship_target);
+            }
+        } else if self.entity(target).contains::<R::RelationshipTarget>() {
+            changes.edit(target, None, move |mut entity| {
+                if let Some(mut relationship_target) = entity.get_mut::<R::RelationshipTarget>() {
+                    *relationship_target.collection_mut_risky() = sources;
+                }
+            });
+        } else {
+            changes.insert(
+                self,
+                target,
+                R::RelationshipTarget::from_collection_risky(sources),
+            );
+        }
+
+        // Previous targets lose the sources that moved away.
+        for (previous, lost) in previous_targets {
+            let Some(previous_sources) = self.get::<R::RelationshipTarget>(previous) else {
+                continue;
+            };
+            let remaining = previous_sources
+                .iter()
+                .filter(|source| !lost.contains(source))
+                .count();
+            if remaining == 0 {
+                changes.remove_by_id(previous, relationship_target);
+            } else {
+                changes.edit(previous, None, move |mut entity| {
+                    if let Some(mut relationship_target) = entity.get_mut::<R::RelationshipTarget>()
+                    {
+                        let collection = relationship_target.collection_mut_risky();
+                        for source in lost {
+                            collection.remove(source);
+                        }
+                    }
+                });
+            }
+        }
+
+        if !changes.is_empty() {
+            // Every entity was validated above, and nothing has run since.
+            changes.apply(self).expect("entities were validated");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{sync::Arc, vec, vec::Vec};
+    use std::sync::Mutex;
+
+    use super::{RelatedEdit, RelationshipError};
+    use crate::{
+        change_detection::MaybeLocation,
+        lifecycle::{Insert, Remove},
+        observer::On,
+        prelude::*,
+    };
+
+    type Log = Arc<Mutex<Vec<(Entity, Option<Entity>, bool)>>>;
+
+    /// Records, for each `$event`, whether the child and its parent's `Children` agree.
+    macro_rules! consistency_log {
+        ($world:expr, $event:ty) => {{
+            let log = Log::default();
+            let l = log.clone();
+            $world.add_observer(
+                move |on: On<$event>, child_of: Query<&ChildOf>, children: Query<&Children>| {
+                    let child = on.entity;
+                    let parent = child_of.get(child).ok().map(ChildOf::parent);
+                    let consistent = parent.is_some_and(|parent| {
+                        children
+                            .get(parent)
+                            .is_ok_and(|children| children.contains(&child))
+                    });
+                    l.lock().unwrap().push((child, parent, consistent));
+                },
+            );
+            log
+        }};
+    }
+
+    #[test]
+    fn insert_observers_see_both_sides() {
+        let mut world = World::new();
+        let log = consistency_log!(world, Insert<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+
+        world.entity_mut(parent).add_related::<ChildOf>(&[a, b]);
+        // Reparenting moves `a` out of `parent` in the same operation.
+        world.entity_mut(other).add_related::<ChildOf>(&[a]);
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (a, Some(parent), true),
+                (b, Some(parent), true),
+                (a, Some(other), true),
+            ]
+        );
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b]);
+    }
+
+    #[test]
+    fn remove_observers_see_the_old_relationship() {
+        let mut world = World::new();
+        let log = consistency_log!(world, Remove<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn(ChildOf(parent)).id();
+
+        world.entity_mut(parent).remove_related::<ChildOf>(&[a]);
+        world.entity_mut(parent).detach_all_related::<ChildOf>();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(a, Some(parent), true), (b, Some(parent), true)]
+        );
+        assert!(!world.entity(parent).contains::<Children>());
+    }
+
+    #[test]
+    fn replace_related_is_one_operation() {
+        let mut world = World::new();
+        let inserted = consistency_log!(world, Insert<ChildOf>);
+        let removed = consistency_log!(world, Remove<ChildOf>);
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn(ChildOf(parent)).id();
+        let c = world.spawn_empty().id();
+        inserted.lock().unwrap().clear();
+
+        world.entity_mut(parent).replace_related::<ChildOf>(&[c, b]);
+
+        assert_eq!(*removed.lock().unwrap(), vec![(a, Some(parent), true)]);
+        assert_eq!(*inserted.lock().unwrap(), vec![(c, Some(parent), true)]);
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[c, b]);
+    }
+
+    #[test]
+    fn one_to_one_evicts_the_previous_source() {
+        #[derive(Component)]
+        #[relationship(relationship_target = Owner)]
+        struct OwnedBy(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = OwnedBy)]
+        struct Owner(Entity);
+
+        let mut world = World::new();
+        let owner = world.spawn_empty().id();
+        let a = world.spawn(OwnedBy(owner)).id();
+        let b = world.spawn_empty().id();
+        let c = world.spawn_empty().id();
+
+        world.entity_mut(owner).add_related::<OwnedBy>(&[b, c]);
+
+        assert!(!world.entity(a).contains::<OwnedBy>());
+        assert!(!world.entity(b).contains::<OwnedBy>());
+        assert_eq!(world.entity(c).get::<OwnedBy>().unwrap().0, owner);
+        assert_eq!(world.entity(owner).get::<Owner>().unwrap().0, c);
+    }
+
+    #[test]
+    fn failed_operations_change_nothing() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let a = world.spawn_empty().id();
+        let dead = world.spawn_empty().id();
+        world.despawn(dead);
+
+        let result = world.edit_related::<ChildOf>(
+            parent,
+            RelatedEdit {
+                add: &[a, dead],
+                ..Default::default()
+            },
+            MaybeLocation::caller(),
+        );
+        assert_eq!(result, Err(RelationshipError::MissingEntity(dead)));
+
+        let result = world.edit_related::<ChildOf>(
+            parent,
+            RelatedEdit {
+                add: &[a, parent],
+                ..Default::default()
+            },
+            MaybeLocation::caller(),
+        );
+        assert_eq!(result, Err(RelationshipError::SelfReferential(parent)));
+
+        assert!(!world.entity(a).contains::<ChildOf>());
+        assert!(!world.entity(parent).contains::<Children>());
+    }
+}

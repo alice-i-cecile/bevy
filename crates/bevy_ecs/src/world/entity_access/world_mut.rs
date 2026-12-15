@@ -2408,10 +2408,6 @@ impl<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> DynamicBundle
 ///
 /// # Safety
 /// Same as [`insert_dynamic_bundle`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by relationship operations in a follow-up")
-)]
 pub(crate) unsafe fn write_dynamic_bundle<
     'a,
     I: Iterator<Item = OwningPtr<'a>>,

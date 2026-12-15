@@ -1,11 +1,6 @@
 //! Accumulate structural changes across many entities, then apply them as one operation.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by relationship operations in a follow-up")
-)]
-
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use bumpalo::Bump;
 use core::{alloc::Layout, ptr::NonNull};
 
@@ -19,7 +14,7 @@ use crate::{
     entity::{hash_map::EntityHashMap, Entity, EntityNotSpawnedError},
     event::GlobalTrigger,
     relationship::RelationshipHookMode,
-    world::{entity_access::write_dynamic_bundle, DeferredWorld, World},
+    world::{entity_access::write_dynamic_bundle, DeferredWorld, EntityMut, World},
 };
 
 /// A set of structural changes to many entities, applied by [`Changeset::apply`] as a single operation.
@@ -55,7 +50,16 @@ struct EntityChanges {
     entity: Entity,
     inserts: Vec<PendingValue>,
     removes: Vec<ComponentId>,
+    edits: Vec<Edit>,
     despawn: bool,
+}
+
+/// A non-structural change, run after the entity reaches its final archetype.
+struct Edit {
+    /// A component this edit replaces the value of, which triggers [`Discard`](crate::lifecycle::Discard)
+    /// and [`Insert`](crate::lifecycle::Insert) for it.
+    replaces: Option<ComponentId>,
+    run: Box<dyn FnOnce(EntityMut<'_>)>,
 }
 
 struct PendingValue {
@@ -103,12 +107,24 @@ impl Changeset {
         }
     }
 
+    /// Sets the [`RelationshipHookMode`] used when triggering lifecycle events.
+    pub(crate) fn with_relationship_hook_mode(mut self, mode: RelationshipHookMode) -> Self {
+        self.relationship_hook_mode = mode;
+        self
+    }
+
+    /// Returns true if no changes have been recorded.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn entry(&mut self, entity: Entity) -> &mut EntityChanges {
         let index = *self.indices.entry(entity).or_insert_with(|| {
             self.entries.push(EntityChanges {
                 entity,
                 inserts: Vec::new(),
                 removes: Vec::new(),
+                edits: Vec::new(),
                 despawn: false,
             });
             self.entries.len() - 1
@@ -172,11 +188,37 @@ impl Changeset {
         }
     }
 
+    /// Records a non-structural edit to `entity`, run once it has reached its final archetype.
+    ///
+    /// If `replaces` is set, the edit counts as replacing that component's value,
+    /// and triggers [`Discard`](crate::lifecycle::Discard) and [`Insert`](crate::lifecycle::Insert) for it.
+    /// Use this to modify immutable components.
+    pub(crate) fn edit(
+        &mut self,
+        entity: Entity,
+        replaces: Option<ComponentId>,
+        run: impl FnOnce(EntityMut<'_>) + 'static,
+    ) {
+        let changes = self.entry(entity);
+        if changes.despawn {
+            return;
+        }
+        changes.edits.push(Edit {
+            replaces,
+            run: Box::new(run),
+        });
+    }
+
     /// Records despawning `entity`. Discards any other changes recorded for it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by linked despawn in a follow-up")
+    )]
     pub(crate) fn despawn(&mut self, entity: Entity) {
         let changes = self.entry(entity);
         changes.despawn = true;
         changes.removes.clear();
+        changes.edits.clear();
         for value in changes.inserts.drain(..) {
             value.drop_value();
         }
@@ -228,6 +270,7 @@ impl Changeset {
                     .iter()
                     .map(|value| value.id)
                     .chain(changes.removes.iter().copied())
+                    .chain(changes.edits.iter().filter_map(|edit| edit.replaces))
                     .collect(),
             };
             if changes.despawn {
@@ -446,6 +489,10 @@ impl Changeset {
                 // SAFETY: `bundle_id` was initialized in `plan`.
                 *unsafe { world.bundles.get_storages_unchecked(bundle_id) } =
                     core::mem::take(&mut storage_types);
+            }
+
+            for edit in changes.edits.drain(..) {
+                (edit.run)(world.entity_mut(changes.entity).into());
             }
         }
         despawned

@@ -1,15 +1,17 @@
 use crate::{
     bundle::Bundle,
-    entity::{Entity, EntityIndexSet},
+    change_detection::MaybeLocation,
+    entity::Entity,
     prelude::Children,
-    relationship::{
-        Relationship, RelationshipHookMode, RelationshipSourceCollection, RelationshipTarget,
-    },
+    relationship::{RelatedEdit, Relationship, RelationshipSourceCollection, RelationshipTarget},
     system::{Commands, EntityCommands},
-    world::{DeferredWorld, EntityWorldMut, World},
+    world::{EntityWorldMut, World},
 };
+use alloc::format;
 use bevy_platform::prelude::{Box, Vec};
-use core::{marker::PhantomData, mem};
+use bevy_utils::prelude::DebugName;
+use core::marker::PhantomData;
+use log::warn;
 
 use super::OrderedRelationshipSourceCollection;
 
@@ -38,24 +40,21 @@ impl<'w> EntityWorldMut<'w> {
     /// Relates the given entities to this entity with the relation `R`.
     ///
     /// See [`add_one_related`](Self::add_one_related) if you want relate only one entity.
+    #[track_caller]
     pub fn add_related<R: Relationship>(&mut self, related: &[Entity]) -> &mut Self {
-        let id = self.id();
-        self.world_scope(|world| {
-            for related in related {
-                world
-                    .entity_mut(*related)
-                    .modify_or_insert_relation_with_relationship_hook_mode::<R>(
-                        id,
-                        RelationshipHookMode::Run,
-                    );
-            }
-        });
-        self
+        self.edit_related::<R>(RelatedEdit {
+            add: related,
+            ..Default::default()
+        })
     }
 
     /// Removes the relation `R` between this entity and all its related entities.
+    #[track_caller]
     pub fn detach_all_related<R: Relationship>(&mut self) -> &mut Self {
-        self.remove::<R::RelationshipTarget>()
+        self.edit_related::<R>(RelatedEdit {
+            clear: true,
+            ..Default::default()
+        })
     }
 
     /// Relates the given entities to this entity with the relation `R`, starting at this particular index.
@@ -84,116 +83,43 @@ impl<'w> EntityWorldMut<'w> {
     /// let relationship_source = main_entity.get::<Children>().unwrap().collection();
     /// assert_eq!(relationship_source, &[e1, e0, e3, e2, e4]);
     /// ```
+    #[track_caller]
     pub fn insert_related<R: Relationship>(&mut self, index: usize, related: &[Entity]) -> &mut Self
     where
         <R::RelationshipTarget as RelationshipTarget>::Collection:
             OrderedRelationshipSourceCollection,
     {
-        let id = self.id();
-        self.world_scope(|world| {
-            for (offset, related) in related.iter().enumerate() {
-                let index = index.saturating_add(offset);
-                if world
-                    .get::<R>(*related)
-                    .is_some_and(|relationship| relationship.get() == id)
-                {
-                    world
-                        .get_mut::<R::RelationshipTarget>(id)
-                        .expect("hooks should have added relationship target")
-                        .collection_mut_risky()
-                        .place(*related, index);
-                } else {
-                    world
-                        .entity_mut(*related)
-                        .modify_or_insert_relation_with_relationship_hook_mode::<R>(
-                            id,
-                            RelationshipHookMode::Run,
-                        );
-                    world
-                        .get_mut::<R::RelationshipTarget>(id)
-                        .expect("hooks should have added relationship target")
-                        .collection_mut_risky()
-                        .place_most_recent(index);
-                }
+        let arrange = |sources: &mut <R::RelationshipTarget as RelationshipTarget>::Collection| {
+            for (offset, &related) in related.iter().enumerate() {
+                sources.place(related, index.saturating_add(offset));
             }
-        });
-
-        self
+        };
+        self.edit_related::<R>(RelatedEdit {
+            add: related,
+            arrange: Some(Box::new(arrange)),
+            ..Default::default()
+        })
     }
 
     /// Removes the relation `R` between this entity and the given entities.
+    #[track_caller]
     pub fn remove_related<R: Relationship>(&mut self, related: &[Entity]) -> &mut Self {
-        let id = self.id();
-        self.world_scope(|world| {
-            for related in related {
-                if world
-                    .get::<R>(*related)
-                    .is_some_and(|relationship| relationship.get() == id)
-                {
-                    world.entity_mut(*related).remove::<R>();
-                }
-            }
-        });
-
-        self
+        self.edit_related::<R>(RelatedEdit {
+            remove: related,
+            ..Default::default()
+        })
     }
 
     /// Replaces all the related entities with a new set of entities.
     ///
     /// Duplicated entities are removed, leaving only their first occurrence.
+    #[track_caller]
     pub fn replace_related<R: Relationship>(&mut self, related: &[Entity]) -> &mut Self {
-        type Collection<R> =
-            <<R as Relationship>::RelationshipTarget as RelationshipTarget>::Collection;
-
-        if related.is_empty() {
-            self.remove::<R::RelationshipTarget>();
-
-            return self;
-        }
-
-        let Some(existing_relations) = self.get_mut::<R::RelationshipTarget>() else {
-            return self.add_related::<R>(related);
-        };
-
-        // We replace the component here with a dummy value so we can modify it without taking it (this would create archetype move).
-        // SAFETY: We eventually return the correctly initialized collection into the target.
-        let mut relations = mem::replace(
-            existing_relations.into_inner(),
-            <R as Relationship>::RelationshipTarget::from_collection_risky(
-                Collection::<R>::with_capacity(0),
-            ),
-        );
-
-        let collection = relations.collection_mut_risky();
-
-        let existing_relations = EntityIndexSet::from_iter(collection.iter());
-        let final_relations = EntityIndexSet::from_iter(related.iter().copied());
-
-        let id = self.id();
-        self.world_scope(|world| {
-            // Remove the existing relations that we won't keep
-            for &related in existing_relations.difference(&final_relations) {
-                world.entity_mut(related).remove::<R>();
-            }
-
-            // Add the final relations that don't exist yet.
-            for &related in final_relations.difference(&existing_relations) {
-                // SAFETY: We'll manually be adjusting the contents of the `RelationshipTarget` to fit the final state.
-                world
-                    .entity_mut(related)
-                    .modify_or_insert_relation_with_relationship_hook_mode::<R>(
-                        id,
-                        RelationshipHookMode::Skip,
-                    );
-            }
-        });
-
-        // SAFETY: The entities we're inserting will be the entities that were either already there or entities that we've just inserted.
-        collection.clear();
-        collection.extend_from_iter(final_relations);
-        self.insert(relations);
-
-        self
+        self.edit_related::<R>(RelatedEdit {
+            clear: true,
+            add: related,
+            ..Default::default()
+        })
     }
 
     /// Replaces all the related entities with a new set of entities.
@@ -216,6 +142,7 @@ impl<'w> EntityWorldMut<'w> {
     /// Panics when debug assertions are enabled and any invariants are broken.
     ///
     // TODO: Consider making these iterators so users aren't required to allocate a separate buffers for the different slices.
+    #[track_caller]
     pub fn replace_related_with_difference<R: Relationship>(
         &mut self,
         entities_to_unrelate: &[Entity],
@@ -258,38 +185,41 @@ impl<'w> EntityWorldMut<'w> {
             assert_eq!(newly_related_entities, entities_to_relate, "`entities_to_relate` ({entities_to_relate:?}) didn't contain all entities that would end up related");
         };
 
-        match self.get_mut::<R::RelationshipTarget>() {
-            None => {
-                self.add_related::<R>(entities_to_relate);
+        let _ = (entities_to_unrelate, newly_related_entities);
+        self.replace_related::<R>(entities_to_relate)
+    }
 
-                return self;
-            }
-            Some(mut target) => {
-                // SAFETY: The invariants expected by this function mean we'll only be inserting entities that are already related.
-                let collection = target.collection_mut_risky();
-                collection.clear();
-
-                collection.extend_from_iter(entities_to_relate.iter().copied());
-            }
-        }
-
-        let this = self.id();
-        self.world_scope(|world| {
-            for unrelate in entities_to_unrelate {
-                world.entity_mut(*unrelate).remove::<R>();
-            }
-
-            for new_relation in newly_related_entities {
-                // We changed the target collection manually so don't run the insert hook
-                world
-                    .entity_mut(*new_relation)
-                    .modify_or_insert_relation_with_relationship_hook_mode::<R>(
-                        this,
-                        RelationshipHookMode::Skip,
-                    );
+    /// Applies `edit` to this entity's `R` relationships.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any related entity does not exist.
+    #[track_caller]
+    fn edit_related<R: Relationship>(&mut self, edit: RelatedEdit<R>) -> &mut Self {
+        let target = self.id();
+        let caller = MaybeLocation::caller();
+        let result = self.world_scope(|world| {
+            if !R::ALLOW_SELF_REFERENTIAL && edit.add.contains(&target) {
+                warn!(
+                    "{}The {} relationship cannot relate entity {target} to itself. It has been skipped.\nIf this is intended behavior self-referential relations can be enabled with the allow_self_referential attribute: #[relationship(allow_self_referential)]",
+                    caller.map(|location| format!("{location}: ")).unwrap_or_default(),
+                    DebugName::type_name::<R>(),
+                );
+                let add: Vec<Entity> = edit.add.iter().copied().filter(|&e| e != target).collect();
+                let edit = RelatedEdit {
+                    clear: edit.clear,
+                    remove: edit.remove,
+                    add: &add,
+                    arrange: edit.arrange,
+                };
+                world.edit_related::<R>(target, edit, caller)
+            } else {
+                world.edit_related::<R>(target, edit, caller)
             }
         });
-
+        if let Err(error) = result {
+            panic!("{error}");
+        }
         self
     }
 
@@ -374,40 +304,6 @@ impl<'w> EntityWorldMut<'w> {
         }
 
         self
-    }
-
-    fn modify_or_insert_relation_with_relationship_hook_mode<R: Relationship>(
-        &mut self,
-        entity: Entity,
-        relationship_hook_mode: RelationshipHookMode,
-    ) {
-        // Check if the relation edge holds additional data
-        if size_of::<R>() > size_of::<Entity>() {
-            self.assert_not_despawned();
-
-            let this = self.id();
-
-            let modified = self.world_scope(|world| {
-                let modified = DeferredWorld::from(&mut *world)
-                    .modify_component_with_relationship_hook_mode::<R, _>(
-                        this,
-                        relationship_hook_mode,
-                        |r| r.set_risky(entity),
-                    )
-                    .expect("entity access must be valid")
-                    .is_some();
-
-                world.flush();
-
-                modified
-            });
-
-            if modified {
-                return;
-            }
-        }
-
-        self.insert_with_relationship_hook_mode(R::from(entity), relationship_hook_mode);
     }
 }
 
