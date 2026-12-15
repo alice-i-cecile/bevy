@@ -137,7 +137,7 @@ impl<'w> BundleRemover<'w> {
         (true, ())
     }
 
-    /// Performs the removal.
+    /// Performs the removal, running all lifecycle hooks and observers.
     ///
     /// `pre_remove` should return a bool for if the components still need to be dropped.
     ///
@@ -157,7 +157,17 @@ impl<'w> BundleRemover<'w> {
             &[ComponentId],
         ) -> (bool, T),
     ) -> (EntityLocation, T) {
-        // Hooks
+        self.trigger_before_remove(entity, caller);
+        // SAFETY: preconditions forwarded from the caller
+        unsafe { self.write(entity, location, pre_remove) }
+    }
+
+    /// Triggers [`Discard`](crate::lifecycle::Discard) and [`Remove`](crate::lifecycle::Remove)
+    /// for the components of this bundle present on `entity`.
+    ///
+    /// Must be called before [`Self::write`] when the world should observe the removal.
+    #[inline]
+    pub(crate) fn trigger_before_remove(&self, entity: Entity, caller: MaybeLocation) {
         // SAFETY: all bundle components exist in World
         unsafe {
             // SAFETY: We only keep access to archetype/bundle data.
@@ -184,7 +194,25 @@ impl<'w> BundleRemover<'w> {
                 caller,
             );
         }
+    }
 
+    /// Moves `entity` to the target archetype, dropping or handing off the removed components,
+    /// without running any lifecycle hooks or observers.
+    ///
+    /// # Safety
+    /// Same as [`Self::remove`].
+    #[inline]
+    pub(crate) unsafe fn write<T: 'static>(
+        &mut self,
+        entity: Entity,
+        location: EntityLocation,
+        pre_remove: impl FnOnce(
+            &mut SparseSets,
+            Option<&mut Table>,
+            &Components,
+            &[ComponentId],
+        ) -> (bool, T),
+    ) -> (EntityLocation, T) {
         // SAFETY: We still have the cell, so this is unique, it doesn't conflict with other references, and we drop it shortly.
         // We will not use it to invalidate the bundle_info or archetype pointers.
         let world = unsafe { self.world.world_mut() };
