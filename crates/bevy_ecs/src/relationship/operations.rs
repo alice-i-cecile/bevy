@@ -575,4 +575,64 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![(a, 2), (b, 2)]);
         assert!(!world.entity(parent).contains::<Children>());
     }
+
+    #[test]
+    fn required_relationships_are_kept_in_sync() {
+        #[derive(Component)]
+        #[require(ChildOf(Entity::PLACEHOLDER))]
+        struct Orphan;
+
+        #[derive(Component)]
+        struct Adopted;
+
+        let mut world = World::new();
+        let e = world.spawn(Orphan).id();
+        // The required relationship points to a missing entity, so it is not inserted.
+        assert!(!world.entity(e).contains::<ChildOf>());
+
+        let parent = world.spawn_empty().id();
+        world.register_required_components_with::<Adopted, ChildOf>(move || ChildOf(parent));
+        let a = world.spawn(Adopted).id();
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[a]);
+    }
+
+    #[test]
+    fn take_drops_other_removed_components() {
+        #[derive(Component)]
+        #[relationship(relationship_target = LikedBy, allow_self_referential)]
+        struct Likes(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct LikedBy(Vec<Entity>);
+
+        let mut world = World::new();
+        let e = world.spawn_empty().id();
+        world.entity_mut(e).insert(Likes(e));
+
+        // Taking the target detaches its only source, which is the entity itself.
+        let taken = world.entity_mut(e).take::<LikedBy>().unwrap();
+        assert_eq!(taken.0, vec![e]);
+        assert!(!world.entity(e).contains::<Likes>());
+    }
+
+    #[test]
+    fn one_to_one_target_evicts_within_a_batch() {
+        #[derive(Component)]
+        #[relationship(relationship_target = Owner)]
+        struct OwnedBy(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = OwnedBy)]
+        struct Owner(Entity);
+
+        let mut world = World::new();
+        let owner = world.spawn_empty().id();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        world.insert_batch([(a, OwnedBy(owner)), (b, OwnedBy(owner))]);
+
+        assert!(!world.entity(a).contains::<OwnedBy>());
+        assert_eq!(world.entity(owner).get::<Owner>().unwrap().0, b);
+    }
 }

@@ -767,23 +767,19 @@ impl Changeset {
                         change_tick,
                     )
                 };
-                // SAFETY:
-                // - every pointer holds an owned value of its component, in the bundle's order
-                // - ownership moves into the world here; `inserts` is cleared right after
+                // Ownership of the values moves into the world: if writing panics, they leak instead of being dropped twice.
+                let values = core::mem::take(&mut changes.inserts);
+                // SAFETY: every pointer holds an owned value of its component, in the bundle's order.
                 unsafe {
                     write_dynamic_bundle(
                         &mut inserter,
                         changes.entity,
                         location,
-                        changes
-                            .inserts
-                            .iter()
-                            .map(|value| OwningPtr::new(value.ptr)),
+                        values.iter().map(|value| OwningPtr::new(value.ptr)),
                         storage_types.iter().copied(),
                         self.caller,
                     );
                 }
-                changes.inserts.clear();
                 // SAFETY: `bundle_id` was initialized in `plan`.
                 *unsafe { world.bundles.get_storages_unchecked(bundle_id) } =
                     core::mem::take(&mut storage_types);
@@ -1162,5 +1158,33 @@ mod tests {
 
         world.clear_entities();
         assert_eq!(drops.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn panicking_writes_never_drop_twice() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Component)]
+        struct Bomb(bool);
+
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                if self.0 {
+                    panic!("boom");
+                }
+                DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mut world = World::new();
+        let e = world.spawn(Bomb(true)).id();
+        let mut changes = Changeset::new(MaybeLocation::caller());
+        changes.insert(&mut world, e, Bomb(false));
+        let _ = catch_unwind(AssertUnwindSafe(|| changes.apply(&mut world)));
+        core::mem::forget(world);
+
+        assert!(DROPS.load(Ordering::Relaxed) <= 1);
     }
 }

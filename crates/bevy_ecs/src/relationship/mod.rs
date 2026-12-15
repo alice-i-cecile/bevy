@@ -268,7 +268,38 @@ fn plan_sources<T: RelationshipTarget>(
 ) -> Vec<Entity> {
     use crate::entity::EntityHashSet;
 
+    // Registered whenever its relationship is.
+    let id = world.component_id::<T>().unwrap();
     let current = world.get::<T>(target);
+
+    // Common case: sources are only added to or removed from a collection that can hold all of them.
+    // Every removed source is in the collection, and no added source is, so the final size is known.
+    // A collection is known to hold many sources if it already does; otherwise only one may be added.
+    if let Some(current) = current
+        && current.collection().source_to_remove_before_add().is_none()
+        && (adds.len() <= 1 || current.len() > 1)
+    {
+        if current.len() + adds.len() == removes.len() {
+            changes.remove_by_id(target, id);
+        } else {
+            let (removes, adds) = (removes.to_vec(), adds.to_vec());
+            changes.edit(target, None, move |mut entity| {
+                if let Some(mut relationship_target) = entity.get_mut::<T>() {
+                    let collection = relationship_target.collection_mut_risky();
+                    for source in removes {
+                        collection.remove(source);
+                    }
+                    for source in adds {
+                        collection.add(source);
+                    }
+                }
+            });
+        }
+        return Vec::new();
+    }
+
+    // Otherwise, simulate the edit so that collections with limited capacity
+    // (like one-to-one relationships) evict exactly as they would if edited directly.
     let existing: Vec<Entity> = current.map(|t| t.iter().collect()).unwrap_or_default();
     let removed: EntityHashSet = removes.iter().copied().collect();
 
@@ -295,8 +326,6 @@ fn plan_sources<T: RelationshipTarget>(
         }
     }
 
-    // Registered whenever its relationship is.
-    let id = world.component_id::<T>().unwrap();
     if sources.is_empty() {
         if current.is_some() {
             changes.remove_by_id(target, id);

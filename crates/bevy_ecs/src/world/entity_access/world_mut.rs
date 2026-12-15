@@ -1409,13 +1409,14 @@ impl<'w> EntityWorldMut<'w> {
             }
             changes.take_removed(
                 entity,
-                Box::new(move |sets, table, components, removed, location| {
-                    debug_assert_eq!(removed, ids.as_slice());
+                Box::new(move |sets, mut table, components, removed, location| {
+                    // `T`'s components come first; keeping relationships consistent may remove others.
+                    debug_assert_eq!(&removed[..ids.len()], ids.as_slice());
                     let mut removed = removed.iter().copied();
                     // SAFETY: every component in `removed` is being removed from `location`,
                     // and the remover does not drop them since we return `false`.
                     let value = unsafe {
-                        T::from_components(&mut (sets, table), &mut |(sets, table)| {
+                        T::from_components(&mut (&mut *sets, &mut table), &mut |(sets, table)| {
                             let component_id = removed.next().unwrap();
                             match components.get_info_unchecked(component_id).storage_type() {
                                 StorageType::Table => table
@@ -1428,6 +1429,24 @@ impl<'w> EntityWorldMut<'w> {
                             }
                         })
                     };
+                    for component_id in removed {
+                        // SAFETY: as above; these values are owned and dropped here.
+                        unsafe {
+                            let info = components.get_info_unchecked(component_id);
+                            let component = match info.storage_type() {
+                                StorageType::Table => table
+                                    .as_mut()
+                                    .unwrap_unchecked()
+                                    .take_component(component_id, location.table_row),
+                                StorageType::SparseSet => {
+                                    sets.get_mut(component_id).unwrap().take(entity).unwrap()
+                                }
+                            };
+                            if let Some(drop) = info.drop() {
+                                drop(component);
+                            }
+                        }
+                    }
                     *output.borrow_mut() = Some(value);
                     false
                 }),

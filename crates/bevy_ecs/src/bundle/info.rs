@@ -75,7 +75,7 @@ pub struct BundleInfo {
     /// The list of constructors for all required components indirectly contributed by this bundle.
     pub(super) required_component_constructors: Box<[RequiredComponentConstructor]>,
 
-    /// Whether any explicit component is part of a relationship, which must be kept in sync when inserted or removed.
+    /// Whether any contributed component is part of a relationship, which must be kept in sync when inserted or removed.
     pub(crate) has_relationships: bool,
 }
 
@@ -120,13 +120,6 @@ impl BundleInfo {
             panic!("Bundle {bundle_type_name} has duplicate components: {names:?}");
         }
 
-        let has_relationships = component_ids.iter().any(|&id| {
-            // SAFETY: caller has verified that all ids are valid
-            unsafe { components.get_info_unchecked(id) }
-                .relationship_accessor()
-                .is_some()
-        });
-
         let mut depth_first_components = IndexMap::<_, _, FixedHasher>::default();
         for &component_id in &component_ids {
             // SAFETY: caller has verified that all ids are valid
@@ -153,6 +146,13 @@ impl BundleInfo {
             })
             .map(|(_, required_component)| required_component.constructor)
             .collect::<Box<_>>();
+
+        let has_relationships = component_ids.iter().any(|&id| {
+            // SAFETY: These ids are valid, as checked above.
+            unsafe { components.get_info_unchecked(id) }
+                .relationship_accessor()
+                .is_some()
+        });
 
         // SAFETY: The caller ensures that component_ids:
         // - is valid for the associated world
