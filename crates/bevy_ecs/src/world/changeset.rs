@@ -16,7 +16,9 @@ use crate::{
     bundle::{BundleId, BundleInserter, BundleRemover},
     change_detection::MaybeLocation,
     component::{Component, ComponentId, Components},
-    entity::{hash_map::EntityHashMap, Entity, EntityLocation, EntityNotSpawnedError},
+    entity::{
+        hash_map::EntityHashMap, Entity, EntityHashSet, EntityLocation, EntityNotSpawnedError,
+    },
     event::GlobalTrigger,
     relationship::{RelationshipAccessor, RelationshipTargetOps},
     storage::{SparseSets, Table},
@@ -395,7 +397,16 @@ impl Changeset {
                         unreachable!("relationship accessors are registered in pairs");
                     };
                     // SAFETY: `ptr` holds the component `id`, which `iter` was registered for.
-                    let listed: Vec<Entity> = unsafe { iter(Ptr::new(ptr)) }.collect();
+                    let mut listed: Vec<Entity> = unsafe { iter(Ptr::new(ptr)) }.collect();
+                    // Each source is listed once; extra entries are rejected below.
+                    let mut seen = EntityHashSet::default();
+                    let mut duplicates = Vec::new();
+                    listed.retain(|&listed_source| {
+                        seen.insert(listed_source) || {
+                            duplicates.push(listed_source);
+                            false
+                        }
+                    });
                     let existing: Vec<Entity> = match world.get_by_id(source, id) {
                         // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
                         Some(ptr) if !changes.spawned => unsafe { iter(ptr) }.collect(),
@@ -408,7 +419,7 @@ impl Changeset {
                             .map(|&s| (s, relationship, source)),
                     );
                     let mut attach = Vec::new();
-                    let mut reject = Vec::new();
+                    let mut reject = duplicates;
                     for &listed_source in listed.iter().filter(|s| !existing.contains(s)) {
                         // Sources that do not exist yet, such as clones spawned later, relate themselves.
                         if world.entities().get_spawned(listed_source).is_err() {
@@ -432,6 +443,11 @@ impl Changeset {
                             current_target(listed_source, relationship, entity_field_offset);
                         if staged == Some(source) || (staged.is_none() && previous == Some(source))
                         {
+                            continue;
+                        }
+                        // A relationship inserted in the same operation wins over the target's list.
+                        if staged.is_some() {
+                            reject.push(listed_source);
                             continue;
                         }
                         if let Some(previous) = previous

@@ -1,6 +1,9 @@
 //! Atomic operations on relationships.
 
+use alloc::format;
 use alloc::{boxed::Box, vec::Vec};
+use bevy_utils::prelude::DebugName;
+use log::warn;
 use thiserror::Error;
 
 use crate::{
@@ -208,17 +211,19 @@ impl World {
         from: Entity,
         to: Entity,
     ) -> Result<(), RelationshipError> {
-        self.retarget_related_with::<R>(from, to, None, MaybeLocation::caller())
+        self.retarget_related_with::<R>(from, to, None, false, MaybeLocation::caller())
     }
 
     /// Like [`World::retarget_related`], inserting `value` on `to` if it has no sources yet.
     ///
     /// `value`'s collection is replaced by the moved sources.
+    /// If `detach_to` is set and `to` is itself a source of `from`, it loses its relationship instead of failing.
     pub(crate) fn retarget_related_with<R: Relationship>(
         &mut self,
         from: Entity,
         to: Entity,
         value: Option<R::RelationshipTarget>,
+        detach_to: bool,
         caller: MaybeLocation,
     ) -> Result<(), RelationshipError> {
         self.flush();
@@ -230,25 +235,64 @@ impl World {
         if from == to {
             return Ok(());
         }
-        let sources: Vec<Entity> = self
+        let mut moving: Vec<Entity> = self
             .get::<R::RelationshipTarget>(from)
             .map(|sources| sources.iter().collect())
             .unwrap_or_default();
-        if !R::ALLOW_SELF_REFERENTIAL && sources.contains(&to) {
-            return Err(RelationshipError::SelfReferential(to));
+        let to_is_source = !R::ALLOW_SELF_REFERENTIAL && moving.contains(&to);
+        if to_is_source {
+            if !detach_to {
+                return Err(RelationshipError::SelfReferential(to));
+            }
+            warn!(
+                "{}Entity {to} cannot be related to itself by {}. It has lost its relationship to {from} instead.",
+                caller.map(|location| format!("{location}: ")).unwrap_or_default(),
+                DebugName::type_name::<R>(),
+            );
+            moving.retain(|&source| source != to);
         }
+
+        // Simulate adding the moved sources, so collections with limited capacity
+        // (like one-to-one relationships) evict exactly as they would if edited directly.
+        let existing: Vec<Entity> = self
+            .get::<R::RelationshipTarget>(to)
+            .map(|sources| sources.iter().collect())
+            .unwrap_or_default();
+        let mut sources = Collection::<R>::with_capacity(existing.len() + moving.len());
+        sources.extend_from_iter(existing.as_slice().iter().copied());
+        let mut present: EntityHashSet = existing.as_slice().iter().copied().collect();
+        for &source in &moving {
+            if present.insert(source) {
+                sources.add(source);
+            }
+        }
+        let kept: EntityHashSet = sources.iter().collect();
 
         let relationship = self.register_component::<R>();
         let relationship_target = self.register_component::<R::RelationshipTarget>();
         // Both sides are written here, so no further planning is needed.
         let mut changes = Changeset::new(caller);
-        for &source in &sources {
-            changes.edit(source, Some(relationship), move |mut entity| {
-                // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
-                if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
-                    r.set_risky(to);
-                }
-            });
+        for &source in &moving {
+            if kept.contains(&source) {
+                changes.edit(source, Some(relationship), move |mut entity| {
+                    // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
+                    if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
+                        r.set_risky(to);
+                    }
+                });
+            } else {
+                changes.remove_by_id(source, relationship);
+            }
+        }
+        for &source in existing
+            .as_slice()
+            .iter()
+            .filter(|&source| !kept.contains(source))
+        {
+            changes.remove_by_id(source, relationship);
+        }
+        if to_is_source {
+            changes.remove_by_id(to, relationship);
         }
         if self.entity(from).contains::<R::RelationshipTarget>() {
             changes.remove_by_id(from, relationship_target);
@@ -256,21 +300,14 @@ impl World {
         if self.entity(to).contains::<R::RelationshipTarget>() {
             changes.edit(to, None, move |mut entity| {
                 if let Some(mut relationship_target) = entity.get_mut::<R::RelationshipTarget>() {
-                    let collection = relationship_target.collection_mut_risky();
-                    for source in sources {
-                        collection.add(source);
-                    }
+                    *relationship_target.collection_mut_risky() = sources;
                 }
             });
-        } else if !sources.is_empty() || value.is_some() {
+        } else if !sources.is_empty() {
             let mut value = value.unwrap_or_else(|| {
-                R::RelationshipTarget::from_collection_risky(Collection::<R>::with_capacity(
-                    sources.len(),
-                ))
+                R::RelationshipTarget::from_collection_risky(Collection::<R>::new())
             });
-            let collection = value.collection_mut_risky();
-            collection.clear();
-            collection.extend_from_iter(sources);
+            *value.collection_mut_risky() = sources;
             changes.insert_with_id(self, to, relationship_target, value);
         }
         if !changes.is_empty() {
@@ -866,5 +903,91 @@ mod tests {
         assert!(!world.entity(a).contains::<ChildOf>());
         assert_eq!(world.entity(b).get::<ChildOf>().unwrap().parent(), parent);
         assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b]);
+    }
+
+    // Cloneable, so the entity cloner can move them.
+    #[derive(Component, Clone)]
+    #[relationship(relationship_target = Owned)]
+    struct OwnedBy(Entity);
+
+    #[derive(Component, Clone)]
+    #[relationship_target(relationship = OwnedBy)]
+    struct Owned(Entity);
+
+    #[test]
+    fn retargeting_onto_a_one_to_one_target_evicts() {
+        let mut world = World::new();
+        let from = world.spawn_empty().id();
+        let to = world.spawn_empty().id();
+        let a = world.spawn(OwnedBy(from)).id();
+        let b = world.spawn(OwnedBy(to)).id();
+
+        world.retarget_related::<OwnedBy>(from, to).unwrap();
+        assert_eq!(world.entity(to).get::<Owned>().unwrap().0, a);
+        assert!(!world.entity(b).contains::<OwnedBy>());
+
+        // The same through the cloner.
+        let other = world.spawn_empty().id();
+        let c = world.spawn(OwnedBy(other)).id();
+        world.entity_mut(to).move_components::<Owned>(other);
+        assert_eq!(world.entity(other).get::<Owned>().unwrap().0, a);
+        assert!(!world.entity(c).contains::<OwnedBy>());
+        assert_eq!(world.entity(a).get::<OwnedBy>().unwrap().0, other);
+    }
+
+    #[test]
+    fn inserted_relationships_win_over_inserted_targets() {
+        #[derive(Component)]
+        #[relationship(relationship_target = LikedBy)]
+        struct Likes(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct LikedBy(Vec<Entity>);
+
+        let mut world = World::new();
+        let x = world.spawn_empty().id();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        world.insert_batch([
+            (a, (Likes(x), LikedBy(vec![b]))),
+            (b, (Likes(x), LikedBy(vec![]))),
+        ]);
+
+        assert_eq!(world.entity(b).get::<Likes>().unwrap().0, x);
+        assert!(
+            !world.entity(a).contains::<LikedBy>()
+                || world.entity(a).get::<LikedBy>().unwrap().0.is_empty()
+        );
+        assert_eq!(world.entity(x).get::<LikedBy>().unwrap().0, vec![a, b]);
+    }
+
+    #[test]
+    fn inserted_targets_are_deduplicated() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let a = world.spawn_empty().id();
+
+        world
+            .entity_mut(parent)
+            .insert(Children::from_collection_risky(vec![a, a]));
+
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[a]);
+        assert_eq!(world.entity(a).get::<ChildOf>().unwrap().parent(), parent);
+    }
+
+    #[test]
+    fn moving_a_target_onto_its_own_source_keeps_the_others() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn(ChildOf(parent)).id();
+
+        world.entity_mut(parent).move_components::<Children>(a);
+
+        assert!(!world.entity(parent).contains::<Children>());
+        assert!(!world.entity(a).contains::<ChildOf>());
+        assert_eq!(world.entity(b).get::<ChildOf>().unwrap().parent(), a);
+        assert_eq!(&**world.entity(a).get::<Children>().unwrap(), &[b]);
     }
 }

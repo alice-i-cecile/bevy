@@ -414,6 +414,7 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
                 source,
                 target,
                 Some(cloned),
+                true,
                 MaybeLocation::caller(),
             );
         });
