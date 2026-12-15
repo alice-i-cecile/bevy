@@ -151,7 +151,7 @@ impl DynamicWorld {
                         component.as_partial_reflect(),
                         type_registry,
                         mapper,
-                        RelationshipHookMode::Skip,
+                        RelationshipHookMode::Run,
                     );
                 });
             }
@@ -195,7 +195,7 @@ impl DynamicWorld {
                     resource.as_partial_reflect(),
                     type_registry,
                     mapper,
-                    RelationshipHookMode::Skip,
+                    RelationshipHookMode::Run,
                 );
             });
         }

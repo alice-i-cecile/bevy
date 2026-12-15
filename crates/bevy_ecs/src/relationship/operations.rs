@@ -212,6 +212,7 @@ mod tests {
         observer::On,
         prelude::*,
     };
+    use crate::{relationship::RelationshipTarget, world::changeset::Changeset};
 
     type Log = Arc<Mutex<Vec<(Entity, Option<Entity>, bool)>>>;
 
@@ -653,5 +654,65 @@ mod tests {
             parent
         );
         assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[child]);
+    }
+
+    #[test]
+    fn inserting_a_target_sets_its_sources() {
+        #[derive(Component)]
+        #[relationship(relationship_target = LikedBy)]
+        struct Likes(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct LikedBy(Vec<Entity>);
+
+        let mut world = World::new();
+        let target = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let kept = world.spawn(Likes(target)).id();
+        let dropped = world.spawn(Likes(target)).id();
+        let moved = world.spawn(Likes(other)).id();
+        let fresh = world.spawn_empty().id();
+
+        world
+            .entity_mut(target)
+            .insert(LikedBy(vec![fresh, moved, kept]));
+
+        assert_eq!(
+            world.entity(target).get::<LikedBy>().unwrap().0,
+            vec![fresh, moved, kept]
+        );
+        assert!(!world.entity(dropped).contains::<Likes>());
+        for source in [fresh, moved, kept] {
+            assert_eq!(world.entity(source).get::<Likes>().unwrap().0, target);
+        }
+        assert!(!world.entity(other).contains::<LikedBy>());
+    }
+
+    #[test]
+    fn inserting_a_target_merges_with_inserted_relationships() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+
+        world.insert_batch([(b, ChildOf(parent)), (a, ChildOf(parent))]);
+        // A new source and the reordered target, in one operation.
+        let mut changes = Changeset::new(MaybeLocation::caller());
+        let c = world.spawn_empty().id();
+        changes.insert(&mut world, c, ChildOf(parent));
+        changes.insert(
+            &mut world,
+            parent,
+            Children::from_collection_risky(vec![a, b]),
+        );
+        changes.plan_relationships(&world);
+        changes.apply(&mut world).unwrap();
+
+        assert_eq!(
+            &**world.entity(parent).get::<Children>().unwrap(),
+            &[a, b, c]
+        );
+        assert_eq!(world.entity(b).get::<ChildOf>().unwrap().parent(), parent);
     }
 }

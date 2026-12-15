@@ -273,13 +273,14 @@ fn plan_sources<T: RelationshipTarget>(
     let current = world.get::<T>(target);
 
     // Common case: sources are only added to or removed from a collection that can hold all of them.
-    // Every removed source is in the collection, and no added source is, so the final size is known.
+    // Every removed source is in the collection, and added sources are only added once, so the final size
+    // is at least the size of the collection after removals.
     // A collection is known to hold many sources if it already does; otherwise only one may be added.
     if let Some(current) = current
         && current.collection().source_to_remove_before_add().is_none()
         && (adds.len() <= 1 || current.len() > 1)
     {
-        if current.len() + adds.len() == removes.len() {
+        if adds.is_empty() && current.len() == removes.len() {
             changes.remove_by_id(target, id);
         } else {
             let (removes, adds) = (removes.to_vec(), adds.to_vec());
@@ -289,8 +290,11 @@ fn plan_sources<T: RelationshipTarget>(
                     for source in removes {
                         collection.remove(source);
                     }
+                    // A target inserted directly may already list sources that relate to it later.
                     for source in adds {
-                        collection.add(source);
+                        if !collection.iter().any(|listed| listed == source) {
+                            collection.add(source);
+                        }
                     }
                 }
             });
@@ -340,6 +344,46 @@ fn plan_sources<T: RelationshipTarget>(
         changes.insert_with_id(world, target, id, T::from_collection_risky(sources));
     }
     evicted
+}
+
+fn attach_sources<T: RelationshipTarget>(
+    world: &World,
+    changes: &mut Changeset,
+    target: Entity,
+    sources: &[Entity],
+) {
+    // Registered whenever its relationship target is.
+    let id = world.component_id::<T::Relationship>().unwrap();
+    for &source in sources {
+        changes.insert_with_id(
+            world,
+            source,
+            id,
+            <T::Relationship as Relationship>::from(target),
+        );
+    }
+}
+
+fn edit_inserted<T: RelationshipTarget>(
+    changes: &mut Changeset,
+    target: Entity,
+    removes: Vec<Entity>,
+    adds: Vec<Entity>,
+) {
+    changes.edit(target, None, move |mut entity| {
+        if let Some(mut relationship_target) = entity.get_mut::<T>() {
+            let collection = relationship_target.collection_mut_risky();
+            for source in removes {
+                collection.remove(source);
+            }
+            let present: crate::entity::EntityHashSet = collection.iter().collect();
+            for source in adds {
+                if !present.contains(&source) {
+                    collection.add(source);
+                }
+            }
+        }
+    });
 }
 
 /// The "clone behavior" for [`RelationshipTarget`]. The [`RelationshipTarget`] will be populated with the proper components
@@ -553,6 +597,10 @@ pub struct RelationshipTargetOps {
     /// Returns the sources that must lose their relationship, such as sources evicted from a one-to-one relationship.
     pub(crate) plan_sources:
         fn(&World, &mut Changeset, Entity, &[Entity], &[Entity]) -> Vec<Entity>,
+    /// Relates each source to the target, inserting a new relationship component on it.
+    pub(crate) attach_sources: fn(&World, &mut Changeset, Entity, &[Entity]),
+    /// Edits a target whose new value is being inserted: removes and then adds sources.
+    pub(crate) edit_inserted: fn(&mut Changeset, Entity, Vec<Entity>, Vec<Entity>),
 }
 
 impl RelationshipTargetOps {
@@ -560,6 +608,8 @@ impl RelationshipTargetOps {
     pub fn new<T: RelationshipTarget>() -> Self {
         Self {
             plan_sources: plan_sources::<T>,
+            attach_sources: attach_sources::<T>,
+            edit_inserted: edit_inserted::<T>,
         }
     }
 }

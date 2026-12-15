@@ -194,7 +194,7 @@ impl WorldAsset {
                             component.as_partial_reflect(),
                             &type_registry,
                             mapper,
-                            RelationshipHookMode::Skip,
+                            RelationshipHookMode::Run,
                         );
                     });
                 }

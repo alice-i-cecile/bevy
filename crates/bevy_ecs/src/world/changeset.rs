@@ -4,7 +4,7 @@ use alloc::{boxed::Box, vec::Vec};
 use bumpalo::Bump;
 use core::{alloc::Layout, ptr::NonNull};
 
-use bevy_ptr::OwningPtr;
+use bevy_ptr::{OwningPtr, Ptr};
 
 use alloc::format;
 use bevy_platform::hash::FixedHasher;
@@ -289,6 +289,15 @@ impl Changeset {
             IndexMap::default();
         let mut invalid: Vec<(Entity, ComponentId)> = Vec::new();
         let mut detached: Vec<(Entity, ComponentId)> = Vec::new();
+        // Targets whose new value is being inserted, with the sources to relate to them
+        // and the listed sources that cannot be related.
+        struct InsertedTarget {
+            ops: RelationshipTargetOps,
+            attach: Vec<Entity>,
+            reject: Vec<Entity>,
+        }
+        let mut inserted_targets: IndexMap<(Entity, ComponentId), InsertedTarget, FixedHasher> =
+            IndexMap::default();
 
         let components = world.components();
         let current_target = |entity: Entity, id: ComponentId, offset: usize| {
@@ -378,14 +387,95 @@ impl Changeset {
                     .collect()
             };
             for (id, ptr) in written {
+                let accessor = components
+                    .get_info(id)
+                    .and_then(|info| info.relationship_accessor());
+                // An inserted target sets its sources.
+                if let Some(&RelationshipAccessor::RelationshipTarget {
+                    iter,
+                    relationship,
+                    allow_self_referential,
+                    ops,
+                    ..
+                }) = accessor
+                {
+                    if skip_linked {
+                        continue;
+                    }
+                    let Some(&RelationshipAccessor::Relationship {
+                        entity_field_offset,
+                        ..
+                    }) = components
+                        .get_info(relationship)
+                        .and_then(|info| info.relationship_accessor())
+                    else {
+                        unreachable!("relationship accessors are registered in pairs");
+                    };
+                    // SAFETY: `ptr` holds the component `id`, which `iter` was registered for.
+                    let listed: Vec<Entity> = unsafe { iter(Ptr::new(ptr)) }.collect();
+                    let existing: Vec<Entity> = match world.get_by_id(source, id) {
+                        // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
+                        Some(ptr) if !changes.spawned => unsafe { iter(ptr) }.collect(),
+                        _ => Vec::new(),
+                    };
+                    detached.extend(
+                        existing
+                            .iter()
+                            .filter(|s| !listed.contains(s))
+                            .map(|&s| (s, relationship)),
+                    );
+                    let mut attach = Vec::new();
+                    let mut reject = Vec::new();
+                    for &listed_source in listed.iter().filter(|s| !existing.contains(s)) {
+                        // Sources that do not exist yet, such as clones spawned later, relate themselves.
+                        if world.entities().get_spawned(listed_source).is_err() {
+                            continue;
+                        }
+                        if !allow_self_referential && listed_source == source {
+                            reject.push(listed_source);
+                            continue;
+                        }
+                        let staged = self.indices.get(&listed_source).and_then(|&index| {
+                            self.entries[index]
+                                .inserts
+                                .iter()
+                                .find(|value| value.id == relationship)
+                                // SAFETY: the value is the relationship, with its `Entity` at `entity_field_offset`.
+                                .map(|value| unsafe {
+                                    *value.ptr.as_ptr().add(entity_field_offset).cast::<Entity>()
+                                })
+                        });
+                        let previous =
+                            current_target(listed_source, relationship, entity_field_offset);
+                        if staged == Some(source) || (staged.is_none() && previous == Some(source))
+                        {
+                            continue;
+                        }
+                        if let Some(previous) = previous
+                            && previous != source
+                        {
+                            delta(&mut deltas, target_ops, previous, relationship, id)
+                                .removes
+                                .push(listed_source);
+                        }
+                        attach.push(listed_source);
+                    }
+                    inserted_targets.insert(
+                        (source, id),
+                        InsertedTarget {
+                            ops,
+                            attach,
+                            reject,
+                        },
+                    );
+                    continue;
+                }
                 let Some(&RelationshipAccessor::Relationship {
                     entity_field_offset,
                     allow_self_referential,
                     relationship_target,
                     linked_spawn,
-                }) = components
-                    .get_info(id)
-                    .and_then(|info| info.relationship_accessor())
+                }) = accessor
                 else {
                     continue;
                 };
@@ -481,7 +571,7 @@ impl Changeset {
                 self.remove_by_id(source, relationship);
             }
         }
-        for ((target, relationship_target), delta) in deltas {
+        for ((target, relationship_target), mut delta) in deltas {
             let target_removed = self.indices.get(&target).is_some_and(|&index| {
                 let changes = &self.entries[index];
                 changes.despawn || changes.removes.contains(&relationship_target)
@@ -489,10 +579,22 @@ impl Changeset {
             if target_removed || world.entities().get_spawned(target).is_err() {
                 continue;
             }
+            // A target whose value is being inserted already lists its sources; merge into it instead.
+            if let Some(inserted) = inserted_targets.get_mut(&(target, relationship_target)) {
+                delta.removes.append(&mut inserted.reject);
+                (delta.ops.edit_inserted)(self, target, delta.removes, delta.adds);
+                continue;
+            }
             let evicted =
                 (delta.ops.plan_sources)(world, self, target, &delta.removes, &delta.adds);
             for source in evicted {
                 self.remove_by_id(source, delta.relationship);
+            }
+        }
+        for ((target, _), inserted) in inserted_targets {
+            (inserted.ops.attach_sources)(world, self, target, &inserted.attach);
+            if !inserted.reject.is_empty() {
+                (inserted.ops.edit_inserted)(self, target, inserted.reject, Vec::new());
             }
         }
     }
