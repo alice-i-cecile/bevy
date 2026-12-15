@@ -94,6 +94,8 @@ impl<'w> BundleSpawner<'w> {
         table.reserve(additional);
     }
 
+    /// Spawns `entity` with the bundle, running all lifecycle hooks and observers.
+    ///
     /// # Safety
     /// - `entity` must be allocated (but non-existent),
     /// - `T` must match this [`BundleSpawner`]'s type
@@ -111,51 +113,73 @@ impl<'w> BundleSpawner<'w> {
         bundle: MovingPtr<'_, T>,
         caller: MaybeLocation,
     ) -> EntityLocation {
+        // SAFETY: preconditions forwarded from the caller
+        let location = unsafe { self.write(entity, bundle, caller) };
+        self.trigger_after_spawn(entity, caller);
+        location
+    }
+
+    /// Spawns `entity` with the bundle, without running any lifecycle hooks or observers.
+    ///
+    /// # Safety
+    /// Same as [`Self::spawn_at`].
+    #[inline]
+    pub(crate) unsafe fn write<T: DynamicBundle>(
+        &mut self,
+        entity: Entity,
+        bundle: MovingPtr<'_, T>,
+        caller: MaybeLocation,
+    ) -> EntityLocation {
         // SAFETY: We do not make any structural changes to the archetype graph through self.world so these pointers always remain valid
         let bundle_info = unsafe { self.bundle_info.as_ref() };
-        let location = {
-            // SAFETY: exclusive world access; reference does not outlife this block
-            let table = unsafe { self.table.as_mut() };
-            // SAFETY: exclusive world access; reference does not outlife this block
-            let archetype = unsafe { self.archetype.as_mut() };
+        // SAFETY: exclusive world access; reference does not outlife this block
+        let table = unsafe { self.table.as_mut() };
+        // SAFETY: exclusive world access; reference does not outlife this block
+        let archetype = unsafe { self.archetype.as_mut() };
 
-            let (sparse_sets, entities) = {
-                // SAFETY: has read+write perms, not used to access tables or archetypes, will be dropped after this block
-                let world = unsafe { self.world.world_mut() };
-                (&mut world.storages.sparse_sets, &mut world.entities)
-            };
-            // SAFETY: Component data will be written
-            let table_row = unsafe { table.allocate(entity) };
-            // SAFETY: row was just allocated & component data will be written
-            let location = unsafe { archetype.allocate(entity, table_row) };
-            // SAFETY:
-            // - bundle component status is always added, as entity previously didn't exist per precondition
-            // - `apply_effect` called if needed per precondition
-            // - table_row was just allocated, bundle matches
-            unsafe {
-                bundle_info.write_components(
-                    table,
-                    sparse_sets,
-                    &SpawnBundleStatus,
-                    bundle_info.required_component_constructors.iter(),
-                    entity,
-                    table_row,
-                    self.change_tick,
-                    bundle,
-                    InsertMode::Replace,
-                    caller,
-                );
-            }
-            // SAFETY: Entity was just spawned at this location
-            unsafe {
-                entities.set_location(entity.index(), Some(location));
-                entities.mark_spawned_or_despawned(entity.index(), caller, self.change_tick);
-            }
-
-            location
+        let (sparse_sets, entities) = {
+            // SAFETY: has read+write perms, not used to access tables or archetypes, will be dropped after this block
+            let world = unsafe { self.world.world_mut() };
+            (&mut world.storages.sparse_sets, &mut world.entities)
         };
+        // SAFETY: Component data will be written
+        let table_row = unsafe { table.allocate(entity) };
+        // SAFETY: row was just allocated & component data will be written
+        let location = unsafe { archetype.allocate(entity, table_row) };
+        // SAFETY:
+        // - bundle component status is always added, as entity previously didn't exist per precondition
+        // - `apply_effect` called if needed per precondition
+        // - table_row was just allocated, bundle matches
+        unsafe {
+            bundle_info.write_components(
+                table,
+                sparse_sets,
+                &SpawnBundleStatus,
+                bundle_info.required_component_constructors.iter(),
+                entity,
+                table_row,
+                self.change_tick,
+                bundle,
+                InsertMode::Replace,
+                caller,
+            );
+        }
+        // SAFETY: Entity was just spawned at this location
+        unsafe {
+            entities.set_location(entity.index(), Some(location));
+            entities.mark_spawned_or_despawned(entity.index(), caller, self.change_tick);
+        }
 
-        // SAFETY: We have no outstanding mutable references to world as they were dropped
+        location
+    }
+
+    /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert)
+    /// for every component that [`Self::write`] spawned `entity` with.
+    #[inline]
+    pub(crate) fn trigger_after_spawn(&self, entity: Entity, caller: MaybeLocation) {
+        // SAFETY: We do not make any structural changes to the archetype graph through self.world so these pointers always remain valid
+        let bundle_info = unsafe { self.bundle_info.as_ref() };
+        // SAFETY: We have no outstanding mutable references to world.
         let mut deferred_world = unsafe { self.world.into_deferred() };
         // SAFETY: `DeferredWorld` cannot provide mutable access to `Archetypes`.
         let archetype = unsafe { self.archetype.as_ref() };
@@ -177,9 +201,7 @@ impl<'w> BundleSpawner<'w> {
                 caller,
                 RelationshipHookMode::Run,
             );
-        };
-
-        location
+        }
     }
 
     /// # Safety

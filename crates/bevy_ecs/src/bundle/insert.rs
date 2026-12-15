@@ -129,6 +129,55 @@ impl<'w> BundleInserter<'w> {
         inserter
     }
 
+    /// Triggers [`Discard`](crate::lifecycle::Discard) for the components that inserting this bundle
+    /// with `insert_mode` will overwrite on `entity`.
+    ///
+    /// Must be called before [`Self::write`] when the world should observe the insertion.
+    ///
+    /// # Safety
+    /// - `entity` must currently exist in the source archetype for this inserter.
+    #[inline]
+    pub(crate) unsafe fn trigger_before_insert(
+        &self,
+        entity: Entity,
+        insert_mode: InsertMode,
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+    ) {
+        if insert_mode != InsertMode::Replace {
+            return;
+        }
+        // SAFETY: Points to valid data; the reference doesn't escape this function.
+        let archetype_after_insert = unsafe { self.archetype_after_insert.as_ref() };
+        // SAFETY: Hooks and observers can only access archetypes immutably through `DeferredWorld`,
+        // and these references don't escape this function.
+        let (archetype, new_archetype) = unsafe {
+            let archetype = self.archetype.as_ref();
+            let new_archetype = match &self.archetype_move_type {
+                ArchetypeMoveType::SameArchetype => archetype,
+                ArchetypeMoveType::NewArchetypeSameTable { new_archetype }
+                | ArchetypeMoveType::NewArchetypeNewTable { new_archetype } => {
+                    new_archetype.as_ref()
+                }
+            };
+            (archetype, new_archetype)
+        };
+        // SAFETY:
+        // - All components in the bundle are guaranteed to exist in the World
+        //   as they must be initialized before creating the BundleInfo.
+        // - We hold no mutable references into the world.
+        unsafe {
+            self.world.into_deferred().trigger_on_discard(
+                archetype,
+                Some(new_archetype),
+                entity,
+                &mut archetype_after_insert.existing(),
+                caller,
+                relationship_hook_mode,
+            );
+        }
+    }
+
     // A non-generic prelude to insert used to minimize duplicated monomorphized code.
     // In combination with after_insert, this can reduce compile time of bevy by 10%.
     // We inline in release to avoid a minor perf loss.
@@ -136,49 +185,13 @@ impl<'w> BundleInserter<'w> {
     unsafe fn before_insert<'a>(
         entity: Entity,
         location: EntityLocation,
-        insert_mode: InsertMode,
-        caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
         mut archetype: NonNull<Archetype>,
-        archetype_after_insert: &ArchetypeAfterBundleInsert,
         world: &'a UnsafeWorldCell<'w>,
         archetype_move_type: &'a mut ArchetypeMoveType,
         change_tick: Tick,
-    ) -> (
-        &'a Archetype,
-        EntityLocation,
-        &'a mut SparseSets,
-        &'a mut Table,
-    ) {
-        // SAFETY: All components in the bundle are guaranteed to exist in the World
-        // as they must be initialized before creating the BundleInfo.
-        unsafe {
-            // SAFETY: Mutable references do not alias and will be dropped after this block
-            let mut deferred_world = world.into_deferred();
-
-            if insert_mode == InsertMode::Replace {
-                let archetype = archetype.as_ref();
-                let new_archetype = match archetype_move_type {
-                    ArchetypeMoveType::SameArchetype => archetype,
-                    ArchetypeMoveType::NewArchetypeSameTable { new_archetype }
-                    | ArchetypeMoveType::NewArchetypeNewTable { new_archetype, .. } => {
-                        new_archetype.as_ref()
-                    }
-                };
-                deferred_world.trigger_on_discard(
-                    archetype,
-                    Some(new_archetype),
-                    entity,
-                    &mut archetype_after_insert.existing(),
-                    caller,
-                    relationship_hook_mode,
-                );
-            }
-        }
-
-        // SAFETY: Archetype gets borrowed when running the on_discard observers above,
-        // so this reference can only be promoted from shared to &mut down here, after they have been ran.
-        // The created reference doesn't escape `BundleInserter::insert`
+    ) -> (EntityLocation, &'a mut SparseSets, &'a mut Table) {
+        // SAFETY: No hooks or observers run while this reference is live,
+        // and it doesn't escape `BundleInserter::write`.
         let archetype = unsafe { archetype.as_mut() };
 
         match archetype_move_type {
@@ -192,7 +205,7 @@ impl<'w> BundleInserter<'w> {
                     )
                 };
 
-                (&*archetype, location, sparse_sets, table)
+                (location, sparse_sets, table)
             }
             ArchetypeMoveType::NewArchetypeSameTable { new_archetype } => {
                 // SAFETY: Points to valid archetype, doesn't conflict with other references, will not outlive `BundleInserter::insert`
@@ -231,7 +244,7 @@ impl<'w> BundleInserter<'w> {
                 // SAFETY: Entity and therefore index already exists, location was just allocated
                 unsafe { entities.update_existing_location(entity.index(), Some(new_location)) };
 
-                (&*new_archetype, new_location, sparse_sets, table)
+                (new_location, sparse_sets, table)
             }
             ArchetypeMoveType::NewArchetypeNewTable { new_archetype } => {
                 // SAFETY: Points to valid archetype, doesn't conflict with other references, will not outlive `BundleInserter::insert`
@@ -328,16 +341,13 @@ impl<'w> BundleInserter<'w> {
                     }
                 }
 
-                (
-                    &*new_archetype,
-                    new_location,
-                    sparse_sets,
-                    move_result.new_table,
-                )
+                (new_location, sparse_sets, move_result.new_table)
             }
         }
     }
 
+    /// Inserts the bundle on `entity`, running all lifecycle hooks and observers.
+    ///
     /// # Safety
     /// - `entity` must currently exist in the source archetype for this inserter.
     /// - `location` must be `entity`'s location in the archetype.
@@ -358,58 +368,98 @@ impl<'w> BundleInserter<'w> {
         caller: MaybeLocation,
         relationship_hook_mode: RelationshipHookMode,
     ) -> EntityLocation {
+        // SAFETY: `entity` is in the source archetype per precondition
+        unsafe { self.trigger_before_insert(entity, insert_mode, caller, relationship_hook_mode) };
+        // SAFETY: preconditions forwarded from the caller
+        let new_location = unsafe { self.write(entity, location, bundle, insert_mode, caller) };
+        self.trigger_after_insert(entity, insert_mode, caller, relationship_hook_mode);
+        new_location
+    }
+
+    /// Moves `entity` to the target archetype and writes the bundle, without running any lifecycle hooks or observers.
+    ///
+    /// Pair with [`Self::trigger_before_insert`] and [`Self::trigger_after_insert`],
+    /// or fire the equivalent triggers some other way.
+    ///
+    /// # Safety
+    /// Same as [`Self::insert`].
+    #[inline]
+    pub(crate) unsafe fn write<T: DynamicBundle>(
+        &mut self,
+        entity: Entity,
+        location: EntityLocation,
+        bundle: MovingPtr<'_, T>,
+        insert_mode: InsertMode,
+        caller: MaybeLocation,
+    ) -> EntityLocation {
         // SAFETY: Points to valid data; the reference doesn't escape this function.
         // This points to data in the world, but
         // - We have exclusive ownership of the world
         // - we do not construct any other references into world.archetype.edges
-        // - we run hooks, which can immutably access `Archetypes`, but cannot get a reference to edges through that
         let archetype_after_insert = unsafe { self.archetype_after_insert.as_ref() };
 
-        let (new_archetype, new_location) = {
-            // Non-generic prelude extracted to improve compile time by minimizing monomorphized code.
-            // SAFETY: before_insert is functionally part of this function
-            let (new_archetype, new_location, sparse_sets, table) = unsafe {
-                Self::before_insert(
-                    entity,
-                    location,
-                    insert_mode,
-                    caller,
-                    relationship_hook_mode,
-                    self.archetype,
-                    archetype_after_insert,
-                    &self.world,
-                    &mut self.archetype_move_type,
-                    self.change_tick,
-                )
-            };
-
-            // SAFETY:
-            // - bundle component status determined in `insert_bundle_into_archetype`
-            // - `apply_effect` called if needed per precondition
-            // - table_row & bundle match
-            unsafe {
-                self.bundle_info.as_ref().write_components(
-                    table,
-                    sparse_sets,
-                    archetype_after_insert,
-                    archetype_after_insert.required_components.iter(),
-                    entity,
-                    new_location.table_row,
-                    self.change_tick,
-                    bundle,
-                    insert_mode,
-                    caller,
-                );
-            }
-
-            (new_archetype, new_location)
+        // Non-generic prelude extracted to improve compile time by minimizing monomorphized code.
+        // SAFETY: before_insert is functionally part of this function
+        let (new_location, sparse_sets, table) = unsafe {
+            Self::before_insert(
+                entity,
+                location,
+                self.archetype,
+                &self.world,
+                &mut self.archetype_move_type,
+                self.change_tick,
+            )
         };
 
-        // SAFETY: We have no outstanding mutable references to world as they were dropped
-        let deferred_world = unsafe { self.world.into_deferred() };
+        // SAFETY:
+        // - bundle component status determined in `insert_bundle_into_archetype`
+        // - `apply_effect` called if needed per precondition
+        // - table_row & bundle match
+        unsafe {
+            self.bundle_info.as_ref().write_components(
+                table,
+                sparse_sets,
+                archetype_after_insert,
+                archetype_after_insert.required_components.iter(),
+                entity,
+                new_location.table_row,
+                self.change_tick,
+                bundle,
+                insert_mode,
+                caller,
+            );
+        }
 
-        // SAFETY: No existing mutable references to archetypes or world
-        let old_archetype = unsafe { self.archetype.as_ref() };
+        new_location
+    }
+
+    /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert)
+    /// for the components that [`Self::write`] added to `entity`.
+    #[inline]
+    pub(crate) fn trigger_after_insert(
+        &self,
+        entity: Entity,
+        insert_mode: InsertMode,
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+    ) {
+        // SAFETY: Points to valid data; the reference doesn't escape this function.
+        let archetype_after_insert = unsafe { self.archetype_after_insert.as_ref() };
+        // SAFETY: Hooks and observers can only access archetypes immutably through `DeferredWorld`,
+        // and these references don't escape this function.
+        let (old_archetype, new_archetype) = unsafe {
+            let old_archetype = self.archetype.as_ref();
+            let new_archetype = match &self.archetype_move_type {
+                ArchetypeMoveType::SameArchetype => old_archetype,
+                ArchetypeMoveType::NewArchetypeSameTable { new_archetype }
+                | ArchetypeMoveType::NewArchetypeNewTable { new_archetype } => {
+                    new_archetype.as_ref()
+                }
+            };
+            (old_archetype, new_archetype)
+        };
+        // SAFETY: We have no outstanding mutable references to world.
+        let deferred_world = unsafe { self.world.into_deferred() };
 
         // Non-generic postlude extracted to improve compile time by minimizing monomorphized code.
         Self::after_insert(
@@ -422,8 +472,6 @@ impl<'w> BundleInserter<'w> {
             new_archetype,
             deferred_world,
         );
-
-        new_location
     }
 
     // A non-generic postlude to insert used to minimize duplicated monomorphized code.
