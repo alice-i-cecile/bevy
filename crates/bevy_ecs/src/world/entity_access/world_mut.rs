@@ -1714,9 +1714,16 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     pub(crate) fn despawn_no_free_no_flush_with_caller(&mut self, caller: MaybeLocation) {
-        // setup
+        self.trigger_before_despawn(caller);
+        self.despawn_no_free_no_flush_untriggered(caller);
+    }
+
+    /// Triggers [`Despawn`](crate::lifecycle::Despawn), [`Discard`](crate::lifecycle::Discard)
+    /// and [`Remove`](crate::lifecycle::Remove) for every component on this entity.
+    ///
+    /// Must be called before [`Self::despawn_no_free_no_flush_untriggered`] when the world should observe the despawn.
+    pub(crate) fn trigger_before_despawn(&mut self, caller: MaybeLocation) {
         let Some(location) = self.location else {
-            // If there is no location, we are already despawned
             return;
         };
         let archetype = &self.world.archetypes[location.archetype_id];
@@ -1747,10 +1754,17 @@ impl<'w> EntityWorldMut<'w> {
                 caller,
             );
         }
+    }
 
+    /// Despawns this entity without running any lifecycle hooks or observers, and without freeing it.
+    pub(crate) fn despawn_no_free_no_flush_untriggered(&mut self, caller: MaybeLocation) {
+        let Some(location) = self.location else {
+            // If there is no location, we are already despawned
+            return;
+        };
         // do the despawn
         let change_tick = self.world.change_tick();
-        for component_id in archetype.components() {
+        for component_id in self.world.archetypes[location.archetype_id].components() {
             self.world
                 .removed_components
                 .write(*component_id, self.entity);
