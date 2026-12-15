@@ -6,9 +6,7 @@ use thiserror::Error;
 use crate::{
     change_detection::MaybeLocation,
     entity::{hash_set::EntityHashSet, index_map::EntityIndexMap, Entity},
-    relationship::{
-        Relationship, RelationshipHookMode, RelationshipSourceCollection, RelationshipTarget,
-    },
+    relationship::{Relationship, RelationshipSourceCollection, RelationshipTarget},
     world::{changeset::Changeset, World},
 };
 
@@ -109,8 +107,7 @@ impl World {
         }
         let kept: EntityHashSet = sources.iter().collect();
 
-        let mut changes =
-            Changeset::new(caller).with_relationship_hook_mode(RelationshipHookMode::Skip);
+        let mut changes = Changeset::new(caller);
         let relationship = self.register_component::<R>();
         let relationship_target = self.register_component::<R::RelationshipTarget>();
         // Previous targets of sources that move to `target`, and the sources they lose.
@@ -194,6 +191,90 @@ impl World {
 
         if !changes.is_empty() {
             // Every entity was validated above, and nothing has run since.
+            changes.apply(self).expect("entities were validated");
+        }
+        Ok(())
+    }
+}
+
+impl World {
+    /// Moves every source of `from` to `to` through the relationship `R`, as a single atomic operation.
+    ///
+    /// Sources keep any extra data stored in `R`. If `to` already has sources, the moved sources are added after them.
+    /// The [`RelationshipTarget`] component of `from` is removed.
+    #[track_caller]
+    pub fn retarget_related<R: Relationship>(
+        &mut self,
+        from: Entity,
+        to: Entity,
+    ) -> Result<(), RelationshipError> {
+        self.retarget_related_with::<R>(from, to, None, MaybeLocation::caller())
+    }
+
+    /// Like [`World::retarget_related`], inserting `value` on `to` if it has no sources yet.
+    ///
+    /// `value`'s collection is replaced by the moved sources.
+    pub(crate) fn retarget_related_with<R: Relationship>(
+        &mut self,
+        from: Entity,
+        to: Entity,
+        value: Option<R::RelationshipTarget>,
+        caller: MaybeLocation,
+    ) -> Result<(), RelationshipError> {
+        self.flush();
+        for entity in [from, to] {
+            if self.entities().get_spawned(entity).is_err() {
+                return Err(RelationshipError::MissingEntity(entity));
+            }
+        }
+        if from == to {
+            return Ok(());
+        }
+        let sources: Vec<Entity> = self
+            .get::<R::RelationshipTarget>(from)
+            .map(|sources| sources.iter().collect())
+            .unwrap_or_default();
+        if !R::ALLOW_SELF_REFERENTIAL && sources.contains(&to) {
+            return Err(RelationshipError::SelfReferential(to));
+        }
+
+        let relationship = self.register_component::<R>();
+        let relationship_target = self.register_component::<R::RelationshipTarget>();
+        // Both sides are written here, so no further planning is needed.
+        let mut changes = Changeset::new(caller);
+        for &source in &sources {
+            changes.edit(source, Some(relationship), move |mut entity| {
+                // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
+                if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
+                    r.set_risky(to);
+                }
+            });
+        }
+        if self.entity(from).contains::<R::RelationshipTarget>() {
+            changes.remove_by_id(from, relationship_target);
+        }
+        if self.entity(to).contains::<R::RelationshipTarget>() {
+            changes.edit(to, None, move |mut entity| {
+                if let Some(mut relationship_target) = entity.get_mut::<R::RelationshipTarget>() {
+                    let collection = relationship_target.collection_mut_risky();
+                    for source in sources {
+                        collection.add(source);
+                    }
+                }
+            });
+        } else if !sources.is_empty() || value.is_some() {
+            let mut value = value.unwrap_or_else(|| {
+                R::RelationshipTarget::from_collection_risky(Collection::<R>::with_capacity(
+                    sources.len(),
+                ))
+            });
+            let collection = value.collection_mut_risky();
+            collection.clear();
+            collection.extend_from_iter(sources);
+            changes.insert_with_id(self, to, relationship_target, value);
+        }
+        if !changes.is_empty() {
+            // Both entities were validated above, and nothing has run since.
             changes.apply(self).expect("entities were validated");
         }
         Ok(())
@@ -714,5 +795,76 @@ mod tests {
             &[a, b, c]
         );
         assert_eq!(world.entity(b).get::<ChildOf>().unwrap().parent(), parent);
+    }
+
+    #[test]
+    fn retarget_related_keeps_data_and_is_one_operation() {
+        #[derive(Component)]
+        #[relationship(relationship_target = Targeted)]
+        struct Targets {
+            #[relationship]
+            target: Entity,
+            data: u8,
+        }
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Targets)]
+        struct Targeted(Vec<Entity>);
+
+        let mut world = World::new();
+        let from = world.spawn_empty().id();
+        let to = world.spawn_empty().id();
+        let existing = world
+            .spawn(Targets {
+                target: to,
+                data: 0,
+            })
+            .id();
+        let a = world
+            .spawn(Targets {
+                target: from,
+                data: 1,
+            })
+            .id();
+        let b = world
+            .spawn(Targets {
+                target: from,
+                data: 2,
+            })
+            .id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        world.add_observer(
+            move |on: On<Insert<Targets>>, targets: Query<&Targets>, targeted: Query<&Targeted>| {
+                let target = targets.get(on.entity).unwrap().target;
+                let listed = targeted.get(target).is_ok_and(|t| t.0.contains(&on.entity));
+                s.lock().unwrap().push((on.entity, listed));
+            },
+        );
+
+        world.retarget_related::<Targets>(from, to).unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), vec![(a, true), (b, true)]);
+        assert_eq!(
+            world.entity(to).get::<Targeted>().unwrap().0,
+            vec![existing, a, b]
+        );
+        assert!(!world.entity(from).contains::<Targeted>());
+        assert_eq!(world.entity(a).get::<Targets>().unwrap().data, 1);
+        assert_eq!(world.entity(b).get::<Targets>().unwrap().data, 2);
+    }
+
+    #[test]
+    fn moving_a_linked_relationship_keeps_both_sides_in_sync() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn_empty().id();
+
+        world.entity_mut(a).move_components::<ChildOf>(b);
+
+        assert!(!world.entity(a).contains::<ChildOf>());
+        assert_eq!(world.entity(b).get::<ChildOf>().unwrap().parent(), parent);
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b]);
     }
 }

@@ -12,7 +12,6 @@ use crate::{
         has_conflicts, QueryAccessError, ReadOnlyQueryData, ReleaseStateQueryData,
         SingleEntityQueryData,
     },
-    relationship::RelationshipHookMode,
     resource::{Resource, ResourceEntities},
     storage::{SparseSets, Table},
     system::EntityCommands,
@@ -1014,41 +1013,7 @@ impl<'w> EntityWorldMut<'w> {
     #[track_caller]
     pub fn insert<T: Bundle>(&mut self, bundle: T) -> &mut Self {
         move_as_ptr!(bundle);
-        self.insert_with_caller(
-            bundle,
-            InsertMode::Replace,
-            MaybeLocation::caller(),
-            RelationshipHookMode::Run,
-        )
-    }
-
-    /// Adds a [`Bundle`] of components to the entity.
-    /// [`Relationship`](crate::relationship::Relationship) components in the bundle will follow the configuration
-    /// in `relationship_hook_mode`.
-    ///
-    /// This will overwrite any previous value(s) of the same component type.
-    ///
-    /// # Warning
-    ///
-    /// This can easily break the integrity of relationships. This is intended to be used for cloning and spawning code internals,
-    /// not most user-facing scenarios.
-    ///
-    /// # Panics
-    ///
-    /// If the entity has been despawned while this `EntityWorldMut` is still alive.
-    #[track_caller]
-    pub fn insert_with_relationship_hook_mode<T: Bundle>(
-        &mut self,
-        bundle: T,
-        relationship_hook_mode: RelationshipHookMode,
-    ) -> &mut Self {
-        move_as_ptr!(bundle);
-        self.insert_with_caller(
-            bundle,
-            InsertMode::Replace,
-            MaybeLocation::caller(),
-            relationship_hook_mode,
-        )
+        self.insert_with_caller(bundle, InsertMode::Replace, MaybeLocation::caller())
     }
 
     /// Adds a [`Bundle`] of components to the entity without overwriting.
@@ -1062,12 +1027,7 @@ impl<'w> EntityWorldMut<'w> {
     #[track_caller]
     pub fn insert_if_new<T: Bundle>(&mut self, bundle: T) -> &mut Self {
         move_as_ptr!(bundle);
-        self.insert_with_caller(
-            bundle,
-            InsertMode::Keep,
-            MaybeLocation::caller(),
-            RelationshipHookMode::Run,
-        )
+        self.insert_with_caller(bundle, InsertMode::Keep, MaybeLocation::caller())
     }
 
     /// Adds a [`Bundle`] of components to the entity.
@@ -1077,20 +1037,16 @@ impl<'w> EntityWorldMut<'w> {
         bundle: MovingPtr<'_, T>,
         mode: InsertMode,
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
     ) -> &mut Self {
         let location = self.location();
         let bundle_id = self.world.register_bundle_info::<T>();
         // SAFETY: `bundle_id` was just registered.
         let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
-        if bundle_info.has_relationships
-            && !matches!(relationship_hook_mode, RelationshipHookMode::Skip)
-        {
+        if bundle_info.has_relationships {
             let ids: Vec<ComponentId> = bundle_info.explicit_components().to_vec();
             let entity = self.entity;
             let world: &World = self.world;
-            let mut changes =
-                Changeset::new(caller).with_relationship_hook_mode(relationship_hook_mode);
+            let mut changes = Changeset::new(caller);
             let (bundle, ()) = bundle.partial_move(|bundle| {
                 let mut ids = ids.iter();
                 // SAFETY:
@@ -1135,14 +1091,7 @@ impl<'w> EntityWorldMut<'w> {
         //   and the caller ensures that the value is not accessed or dropped after this function
         //   returns.
         let (bundle, location) = bundle.partial_move(|bundle| unsafe {
-            bundle_inserter.insert(
-                self.entity,
-                location,
-                bundle,
-                mode,
-                caller,
-                relationship_hook_mode,
-            )
+            bundle_inserter.insert(self.entity, location, bundle, mode, caller)
         });
         self.location = Some(location);
         self.world.flush();
@@ -1181,7 +1130,6 @@ impl<'w> EntityWorldMut<'w> {
                 component,
                 InsertMode::Replace,
                 MaybeLocation::caller(),
-                RelationshipHookMode::Run,
             )
         }
     }
@@ -1195,11 +1143,8 @@ impl<'w> EntityWorldMut<'w> {
         component: OwningPtr<'_>,
         mode: InsertMode,
         caller: MaybeLocation,
-        relationship_hook_insert_mode: RelationshipHookMode,
     ) -> &mut Self {
-        if self.is_relationship(component_id)
-            && !matches!(relationship_hook_insert_mode, RelationshipHookMode::Skip)
-        {
+        if self.is_relationship(component_id) {
             if mode == InsertMode::Keep && self.contains_id(component_id) {
                 // SAFETY: `component_id` is valid, and `component` is a value of it per precondition.
                 if let Some(drop) =
@@ -1211,12 +1156,7 @@ impl<'w> EntityWorldMut<'w> {
             }
             // SAFETY: `component` is a value of `component_id` per precondition.
             unsafe {
-                self.insert_relationships(
-                    &[component_id],
-                    Some(component).into_iter(),
-                    caller,
-                    relationship_hook_insert_mode,
-                );
+                self.insert_relationships(&[component_id], Some(component).into_iter(), caller);
             }
             return self;
         }
@@ -1250,7 +1190,6 @@ impl<'w> EntityWorldMut<'w> {
                 Some(storage_type).iter().cloned(),
                 mode,
                 caller,
-                relationship_hook_insert_mode,
             )
         });
         self.world.flush();
@@ -1276,10 +1215,8 @@ impl<'w> EntityWorldMut<'w> {
         component_ids: &[ComponentId],
         components: impl Iterator<Item = OwningPtr<'a>>,
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
     ) {
-        let mut changes =
-            Changeset::new(caller).with_relationship_hook_mode(relationship_hook_mode);
+        let mut changes = Changeset::new(caller);
         for (&id, component) in component_ids.iter().zip(components) {
             // SAFETY: forwarded from the caller.
             unsafe { changes.insert_by_id(self.world, self.entity, id, component) };
@@ -1314,9 +1251,7 @@ impl<'w> EntityWorldMut<'w> {
     ) -> &mut Self {
         // SAFETY:
         // same preconditions
-        unsafe {
-            self.insert_by_ids_internal(component_ids, iter_components, RelationshipHookMode::Run)
-        }
+        unsafe { self.insert_by_ids_internal(component_ids, iter_components) }
     }
 
     /// # Safety
@@ -1326,19 +1261,11 @@ impl<'w> EntityWorldMut<'w> {
         &mut self,
         component_ids: &[ComponentId],
         iter_components: I,
-        relationship_hook_insert_mode: RelationshipHookMode,
     ) -> &mut Self {
-        if !matches!(relationship_hook_insert_mode, RelationshipHookMode::Skip)
-            && component_ids.iter().any(|&id| self.is_relationship(id))
-        {
+        if component_ids.iter().any(|&id| self.is_relationship(id)) {
             // SAFETY: forwarded from the caller.
             unsafe {
-                self.insert_relationships(
-                    component_ids,
-                    iter_components,
-                    MaybeLocation::caller(),
-                    relationship_hook_insert_mode,
-                );
+                self.insert_relationships(component_ids, iter_components, MaybeLocation::caller());
             }
             return self;
         }
@@ -1374,7 +1301,6 @@ impl<'w> EntityWorldMut<'w> {
                 (*storage_types).iter().cloned(),
                 InsertMode::Replace,
                 MaybeLocation::caller(),
-                relationship_hook_insert_mode,
             )
         });
         // SAFETY:
@@ -1513,20 +1439,10 @@ impl<'w> EntityWorldMut<'w> {
     /// keeping both sides of every relationship consistent.
     ///
     /// Returns `false`, doing nothing, if no relationship is affected.
-    fn remove_relationships(
+    pub(crate) fn remove_relationships(
         &mut self,
         component_ids: &[ComponentId],
         caller: MaybeLocation,
-    ) -> bool {
-        self.remove_relationships_with_hook_mode(component_ids, caller, RelationshipHookMode::Run)
-    }
-
-    /// Like [`Self::remove_relationships`], honoring the given [`RelationshipHookMode`].
-    pub(crate) fn remove_relationships_with_hook_mode(
-        &mut self,
-        component_ids: &[ComponentId],
-        caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
     ) -> bool {
         let archetype = self.archetype();
         let components = self.world.components();
@@ -1536,11 +1452,10 @@ impl<'w> EntityWorldMut<'w> {
                 .get_info(id)
                 .is_some_and(|info| info.relationship_accessor().is_some())
         });
-        if !affects_relationships || matches!(relationship_hook_mode, RelationshipHookMode::Skip) {
+        if !affects_relationships {
             return false;
         }
-        let mut changes =
-            Changeset::new(caller).with_relationship_hook_mode(relationship_hook_mode);
+        let mut changes = Changeset::new(caller);
         for &id in component_ids.iter().filter(present) {
             changes.remove_by_id(self.entity, id);
         }
@@ -1805,7 +1720,6 @@ impl<'w> EntityWorldMut<'w> {
         self.remove_by_ids_with_caller(
             component_ids,
             MaybeLocation::caller(),
-            RelationshipHookMode::Run,
             BundleRemover::empty_pre_remove,
         )
     }
@@ -1815,7 +1729,6 @@ impl<'w> EntityWorldMut<'w> {
         &mut self,
         component_ids: &[ComponentId],
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
         pre_remove: impl FnOnce(
             &mut SparseSets,
             Option<&mut Table>,
@@ -1845,7 +1758,6 @@ impl<'w> EntityWorldMut<'w> {
         }) else {
             return self;
         };
-        remover.relationship_hook_mode = relationship_hook_mode;
         // SAFETY:
         // - The remover archetype came from the passed location and the removal can not fail.
         // - `location` was obtained from a valid `Self`.
@@ -2018,7 +1930,6 @@ impl<'w> EntityWorldMut<'w> {
                 self.entity,
                 &mut archetype.components(),
                 caller,
-                RelationshipHookMode::Run,
             );
             deferred_world.trigger_on_remove(
                 archetype,
@@ -2733,7 +2644,6 @@ unsafe fn insert_dynamic_bundle<
     storage_types: S,
     mode: InsertMode,
     caller: MaybeLocation,
-    relationship_hook_insert_mode: RelationshipHookMode,
 ) -> EntityLocation {
     let bundle = DynamicInsertBundle {
         components: storage_types.zip(components),
@@ -2747,14 +2657,5 @@ unsafe fn insert_dynamic_bundle<
     // - The caller must ensure that the iterators and storage types match up with the `BundleInserter`
     // - `DynamicInsertBundle::Effect: NoBundleEffect`
     // - `bundle` is not used or dropped after this point.
-    unsafe {
-        bundle_inserter.insert(
-            entity,
-            location,
-            bundle,
-            mode,
-            caller,
-            relationship_hook_insert_mode,
-        )
-    }
+    unsafe { bundle_inserter.insert(entity, location, bundle, mode, caller) }
 }

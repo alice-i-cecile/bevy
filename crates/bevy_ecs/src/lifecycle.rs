@@ -59,7 +59,6 @@ use crate::{
     message::{
         Message, MessageCursor, MessageId, MessageIterator, MessageIteratorWithId, Messages,
     },
-    relationship::RelationshipHookMode,
     storage::SparseSet,
     system::{
         Local, ReadOnlySystemParam, SystemAccess, SystemMeta, SystemParam,
@@ -92,8 +91,6 @@ pub struct HookContext {
     pub component_id: ComponentId,
     /// The caller location is `Some` if the `track_caller` feature is enabled.
     pub caller: MaybeLocation,
-    /// Configures how relationship hooks will run
-    pub relationship_hook_mode: RelationshipHookMode,
 }
 
 /// [`World`]-mutating functions that run as part of lifecycle events of a [`Component`].

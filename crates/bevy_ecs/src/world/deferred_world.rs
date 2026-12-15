@@ -17,7 +17,7 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::TriggerContext,
     prelude::Component,
-    relationship::{RelationshipAccessor, RelationshipHookMode},
+    relationship::RelationshipAccessor,
     resource::Resource,
     system::Commands,
     world::{error::EntityMutableFetchError, EntityFetcher, WorldEntityFetch},
@@ -108,10 +108,9 @@ impl<'w> DeferredWorld<'w> {
     /// is mutable, prefer using [`get_mut`](DeferredWorld::get_mut).
     #[inline]
     #[track_caller]
-    pub(crate) fn modify_component_with_relationship_hook_mode<T: Component, R>(
+    pub(crate) fn modify_component<T: Component, R>(
         &mut self,
         entity: Entity,
-        relationship_hook_mode: RelationshipHookMode,
         f: impl FnOnce(&mut T) -> R,
     ) -> Result<Option<R>, EntityMutableFetchError> {
         // If the component is not registered, then it doesn't exist on this entity, so no action required.
@@ -119,17 +118,12 @@ impl<'w> DeferredWorld<'w> {
             return Ok(None);
         };
 
-        self.modify_component_by_id_with_relationship_hook_mode(
-            entity,
-            component_id,
-            relationship_hook_mode,
-            move |component| {
-                // SAFETY: component matches the component_id collected in the above line
-                let mut component = unsafe { component.with_type::<T>() };
+        self.modify_component_by_id(entity, component_id, move |component| {
+            // SAFETY: component matches the component_id collected in the above line
+            let mut component = unsafe { component.with_type::<T>() };
 
-                f(&mut component)
-            },
-        )
+            f(&mut component)
+        })
     }
 
     /// Temporarily removes a [`Component`] identified by the provided
@@ -147,22 +141,20 @@ impl<'w> DeferredWorld<'w> {
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut_by_id`](DeferredWorld::get_mut_by_id).
     ///
-    /// You should prefer the typed [`modify_component_with_relationship_hook_mode`](DeferredWorld::modify_component_with_relationship_hook_mode)
+    /// You should prefer the typed [`modify_component`](DeferredWorld::modify_component)
     /// whenever possible.
     #[inline]
     #[track_caller]
-    pub(crate) fn modify_component_by_id_with_relationship_hook_mode<R>(
+    pub(crate) fn modify_component_by_id<R>(
         &mut self,
         entity: Entity,
         component_id: ComponentId,
-        relationship_hook_mode: RelationshipHookMode,
         f: impl for<'a> FnOnce(MutUntyped<'a>) -> R,
     ) -> Result<Option<R>, EntityMutableFetchError> {
         // Modifying a relationship in place would leave its target out of sync.
-        if !matches!(relationship_hook_mode, RelationshipHookMode::Skip)
-            && self
-                .get_entity(entity)
-                .is_ok_and(|entity| entity.contains_id(component_id))
+        if self
+            .get_entity(entity)
+            .is_ok_and(|entity| entity.contains_id(component_id))
             && let Some(RelationshipAccessor::Relationship { .. }) = self
                 .components()
                 .get_info(component_id)
@@ -196,7 +188,6 @@ impl<'w> DeferredWorld<'w> {
                 entity,
                 &mut CachedIterator::from_factory(|| [component_id].into_iter()),
                 MaybeLocation::caller(),
-                relationship_hook_mode,
             );
         }
 
@@ -228,7 +219,6 @@ impl<'w> DeferredWorld<'w> {
                 entity,
                 &[component_id],
                 MaybeLocation::caller(),
-                relationship_hook_mode,
             );
         }
 
@@ -609,7 +599,6 @@ impl<'w> DeferredWorld<'w> {
                             entity,
                             component_id,
                             caller,
-                            relationship_hook_mode: RelationshipHookMode::Run,
                         },
                     );
                 }
@@ -644,7 +633,6 @@ impl<'w> DeferredWorld<'w> {
         entity: Entity,
         targets: &[ComponentId],
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
     ) {
         if new_archetype.has_insert_hook() {
             for &component_id in targets.iter() {
@@ -657,7 +645,6 @@ impl<'w> DeferredWorld<'w> {
                             entity,
                             component_id,
                             caller,
-                            relationship_hook_mode,
                         },
                     );
                 }
@@ -692,7 +679,6 @@ impl<'w> DeferredWorld<'w> {
         entity: Entity,
         targets: &mut impl AsSliceOrIterator<ComponentId>,
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
     ) {
         if old_archetype.has_discard_observer() {
             let targets = targets.make_slice();
@@ -721,7 +707,6 @@ impl<'w> DeferredWorld<'w> {
                             entity,
                             component_id,
                             caller,
-                            relationship_hook_mode,
                         },
                     );
                 }
@@ -769,7 +754,6 @@ impl<'w> DeferredWorld<'w> {
                             entity,
                             component_id,
                             caller,
-                            relationship_hook_mode: RelationshipHookMode::Run,
                         },
                     );
                 }
@@ -814,7 +798,6 @@ impl<'w> DeferredWorld<'w> {
                             entity,
                             component_id,
                             caller,
-                            relationship_hook_mode: RelationshipHookMode::Run,
                         },
                     );
                 }

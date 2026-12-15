@@ -52,7 +52,6 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
-    relationship::RelationshipHookMode,
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
@@ -1453,11 +1452,7 @@ impl World {
     ) -> Result<Option<R>, EntityMutableFetchError> {
         let mut world = DeferredWorld::from(&mut *self);
 
-        let result = world.modify_component_with_relationship_hook_mode(
-            entity,
-            RelationshipHookMode::Run,
-            f,
-        )?;
+        let result = world.modify_component(entity, f)?;
 
         self.flush();
         Ok(result)
@@ -1490,12 +1485,7 @@ impl World {
     ) -> Result<Option<R>, EntityMutableFetchError> {
         let mut world = DeferredWorld::from(&mut *self);
 
-        let result = world.modify_component_by_id_with_relationship_hook_mode(
-            entity,
-            component_id,
-            RelationshipHookMode::Run,
-            f,
-        )?;
+        let result = world.modify_component_by_id(entity, component_id, f)?;
 
         self.flush();
         Ok(result)
@@ -1539,11 +1529,7 @@ impl World {
         let component_id = self.register_component::<R>();
         if let Some(entity) = self.resource_entities.get(component_id) {
             let mut world = DeferredWorld::from(&mut *self);
-            let result = world.modify_component_with_relationship_hook_mode(
-                entity,
-                RelationshipHookMode::Run,
-                f,
-            )?;
+            let result = world.modify_component(entity, f)?;
 
             self.flush();
             Ok(result)
@@ -1576,12 +1562,7 @@ impl World {
         if let Some(entity) = self.resource_entities.get(component_id) {
             let mut world = DeferredWorld::from(&mut *self);
 
-            let result = world.modify_component_by_id_with_relationship_hook_mode(
-                entity,
-                component_id,
-                RelationshipHookMode::Run,
-                f,
-            )?;
+            let result = world.modify_component_by_id(entity, component_id, f)?;
 
             self.flush();
             Ok(result)
@@ -2068,12 +2049,8 @@ impl World {
             if !entity_ref.contains_id(resource_id) {
                 let resource = func(self);
                 move_as_ptr!(resource);
-                self.entity_mut(entity).insert_with_caller(
-                    resource,
-                    InsertMode::Replace,
-                    caller,
-                    RelationshipHookMode::Run,
-                );
+                self.entity_mut(entity)
+                    .insert_with_caller(resource, InsertMode::Replace, caller);
             }
             return (resource_id, self.entity_mut(entity));
         }
@@ -2733,7 +2710,6 @@ impl World {
                             first_bundle,
                             insert_mode,
                             caller,
-                            RelationshipHookMode::Run,
                         )
                     };
 
@@ -2763,7 +2739,6 @@ impl World {
                                         bundle,
                                         insert_mode,
                                         caller,
-                                        RelationshipHookMode::Run,
                                     )
                                 };
                             }
@@ -2902,7 +2877,6 @@ impl World {
                             first_bundle,
                             insert_mode,
                             caller,
-                            RelationshipHookMode::Run,
                         )
                     };
                     break Some(cache);
@@ -2938,14 +2912,9 @@ impl World {
                     // - `B::Effect: NoBundleEffect`
                     // - `bundle` is not be accessed or dropped after this.
                     unsafe {
-                        cache.inserter.insert(
-                            entity,
-                            location,
-                            bundle,
-                            insert_mode,
-                            caller,
-                            RelationshipHookMode::Run,
-                        )
+                        cache
+                            .inserter
+                            .insert(entity, location, bundle, insert_mode, caller)
                     };
                 } else {
                     invalid_entities.push(entity);
@@ -3107,7 +3076,6 @@ impl World {
                             bundle,
                             InsertMode::Replace,
                             changed_by,
-                            RelationshipHookMode::Run,
                         )
                     });
                     entity_mut.update_location();
@@ -3208,13 +3176,7 @@ impl World {
         };
         // SAFETY: pointer valid for this component id per precondition
         unsafe {
-            entity_mut.insert_by_id_with_caller(
-                component_id,
-                value,
-                InsertMode::Replace,
-                caller,
-                RelationshipHookMode::Run,
-            )
+            entity_mut.insert_by_id_with_caller(component_id, value, InsertMode::Replace, caller)
         };
     }
 

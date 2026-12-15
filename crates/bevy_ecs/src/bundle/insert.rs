@@ -13,7 +13,6 @@ use crate::{
     entity::{Entities, Entity, EntityLocation},
     event::GlobalTrigger,
     observer::Observers,
-    relationship::RelationshipHookMode,
     storage::{SparseSets, Storages, Table},
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
@@ -142,7 +141,6 @@ impl<'w> BundleInserter<'w> {
         entity: Entity,
         insert_mode: InsertMode,
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
     ) {
         if insert_mode != InsertMode::Replace {
             return;
@@ -173,7 +171,6 @@ impl<'w> BundleInserter<'w> {
                 entity,
                 &mut archetype_after_insert.existing(),
                 caller,
-                relationship_hook_mode,
             );
         }
     }
@@ -366,13 +363,12 @@ impl<'w> BundleInserter<'w> {
         bundle: MovingPtr<'_, T>,
         insert_mode: InsertMode,
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
     ) -> EntityLocation {
         // SAFETY: `entity` is in the source archetype per precondition
-        unsafe { self.trigger_before_insert(entity, insert_mode, caller, relationship_hook_mode) };
+        unsafe { self.trigger_before_insert(entity, insert_mode, caller) };
         // SAFETY: preconditions forwarded from the caller
         let new_location = unsafe { self.write(entity, location, bundle, insert_mode, caller) };
-        self.trigger_after_insert(entity, insert_mode, caller, relationship_hook_mode);
+        self.trigger_after_insert(entity, insert_mode, caller);
         new_location
     }
 
@@ -441,7 +437,6 @@ impl<'w> BundleInserter<'w> {
         entity: Entity,
         insert_mode: InsertMode,
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
     ) {
         // SAFETY: Points to valid data; the reference doesn't escape this function.
         let archetype_after_insert = unsafe { self.archetype_after_insert.as_ref() };
@@ -466,7 +461,6 @@ impl<'w> BundleInserter<'w> {
             entity,
             insert_mode,
             caller,
-            relationship_hook_mode,
             archetype_after_insert,
             old_archetype,
             new_archetype,
@@ -482,7 +476,6 @@ impl<'w> BundleInserter<'w> {
         entity: Entity,
         insert_mode: InsertMode,
         caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
         archetype_after_insert: &ArchetypeAfterBundleInsert,
         old_archetype: &Archetype,
         new_archetype: &Archetype,
@@ -507,7 +500,6 @@ impl<'w> BundleInserter<'w> {
                         entity,
                         archetype_after_insert.inserted(),
                         caller,
-                        relationship_hook_mode,
                     );
                 }
                 InsertMode::Keep => {
@@ -519,7 +511,6 @@ impl<'w> BundleInserter<'w> {
                         entity,
                         archetype_after_insert.added(),
                         caller,
-                        relationship_hook_mode,
                     );
                 }
             }

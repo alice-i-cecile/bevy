@@ -18,7 +18,6 @@ use crate::{
     error::EntityCommandOutput,
     name::Name,
     observer::IntoEntityObserver,
-    relationship::RelationshipHookMode,
     system::Command,
     world::{error::EntityMutableFetchError, EntityWorldMut, FromWorld, World},
 };
@@ -147,7 +146,7 @@ pub fn insert(bundle: impl Bundle, mode: InsertMode) -> impl EntityCommand {
     let caller = MaybeLocation::caller();
     move |mut entity: EntityWorldMut| {
         move_as_ptr!(bundle);
-        entity.insert_with_caller(bundle, mode, caller, RelationshipHookMode::Run);
+        entity.insert_with_caller(bundle, mode, caller);
     }
 }
 
@@ -169,13 +168,7 @@ pub unsafe fn insert_by_id<T: Send + 'static>(
         // - `component_id` safety is ensured by the caller
         // - `ptr` is valid within the `make` block
         OwningPtr::make(value, |ptr| unsafe {
-            entity.insert_by_id_with_caller(
-                component_id,
-                ptr,
-                mode,
-                caller,
-                RelationshipHookMode::Run,
-            );
+            entity.insert_by_id_with_caller(component_id, ptr, mode, caller);
         });
     }
 }
@@ -193,7 +186,7 @@ pub fn insert_from_world<T: Component + FromWorld>(mode: InsertMode) -> impl Ent
         if !(mode == InsertMode::Keep && entity.contains::<T>()) {
             let value = entity.world_scope(|world| T::from_world(world));
             move_as_ptr!(value);
-            entity.insert_with_caller(value, mode, caller, RelationshipHookMode::Run);
+            entity.insert_with_caller(value, mode, caller);
         }
     }
 }
@@ -214,7 +207,7 @@ where
         if !(mode == InsertMode::Keep && entity.contains::<T>()) {
             let bundle = component_fn();
             move_as_ptr!(bundle);
-            entity.insert_with_caller(bundle, mode, caller, RelationshipHookMode::Run);
+            entity.insert_with_caller(bundle, mode, caller);
         }
     }
 }

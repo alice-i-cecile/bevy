@@ -63,7 +63,6 @@ use crate::{
     component::{ComponentId, ComponentMutability},
     entity::{Entity, EntityMapper},
     prelude::Component,
-    relationship::RelationshipHookMode,
     world::{
         unsafe_world_cell::UnsafeEntityCell, EntityMut, EntityWorldMut, FilteredEntityMut,
         FilteredEntityRef, World,
@@ -107,13 +106,8 @@ pub struct ReflectComponentFns {
     /// Function pointer implementing [`ReflectComponent::apply()`].
     pub apply: fn(EntityMut, &dyn PartialReflect),
     /// Function pointer implementing [`ReflectComponent::apply_or_insert_mapped()`].
-    pub apply_or_insert_mapped: fn(
-        &mut EntityWorldMut,
-        &dyn PartialReflect,
-        &TypeRegistry,
-        &mut dyn EntityMapper,
-        RelationshipHookMode,
-    ),
+    pub apply_or_insert_mapped:
+        fn(&mut EntityWorldMut, &dyn PartialReflect, &TypeRegistry, &mut dyn EntityMapper),
     /// Function pointer implementing [`ReflectComponent::remove()`].
     pub remove: fn(&mut EntityWorldMut),
     /// Function pointer implementing [`ReflectComponent::take()`].
@@ -181,9 +175,8 @@ impl ReflectComponent {
         component: &dyn PartialReflect,
         registry: &TypeRegistry,
         map: &mut dyn EntityMapper,
-        relationship_hook_mode: RelationshipHookMode,
     ) {
-        (self.0.apply_or_insert_mapped)(entity, component, registry, map, relationship_hook_mode);
+        (self.0.apply_or_insert_mapped)(entity, component, registry, map);
     }
 
     /// Removes this [`Component`] type from the entity. Does nothing if it doesn't exist.
@@ -328,11 +321,7 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 let mut component = unsafe { entity.get_mut_assume_mutable::<C>() }.unwrap();
                 component.apply(reflected_component);
             },
-            apply_or_insert_mapped: |entity,
-                                     reflected_component,
-                                     registry,
-                                     mut mapper,
-                                     relationship_hook_mode| {
+            apply_or_insert_mapped: |entity, reflected_component, registry, mut mapper| {
                 if C::Mutability::MUTABLE {
                     // SAFETY: guard ensures `C` is a mutable component
                     if let Some(mut component) = unsafe { entity.get_mut_assume_mutable::<C>() } {
@@ -343,15 +332,14 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                             from_reflect_with_fallback::<C>(reflected_component, world, registry)
                         });
                         C::map_entities(&mut component, &mut mapper);
-                        entity
-                            .insert_with_relationship_hook_mode(component, relationship_hook_mode);
+                        entity.insert(component);
                     }
                 } else {
                     let mut component = entity.world_scope(|world| {
                         from_reflect_with_fallback::<C>(reflected_component, world, registry)
                     });
                     C::map_entities(&mut component, &mut mapper);
-                    entity.insert_with_relationship_hook_mode(component, relationship_hook_mode);
+                    entity.insert(component);
                 }
             },
             remove: |entity| {

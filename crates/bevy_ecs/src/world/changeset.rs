@@ -18,7 +18,7 @@ use crate::{
     component::{Component, ComponentId, Components},
     entity::{hash_map::EntityHashMap, Entity, EntityLocation, EntityNotSpawnedError},
     event::GlobalTrigger,
-    relationship::{RelationshipAccessor, RelationshipHookMode, RelationshipTargetOps},
+    relationship::{RelationshipAccessor, RelationshipTargetOps},
     storage::{SparseSets, Table},
     world::{entity_access::write_dynamic_bundle, DeferredWorld, EntityMut, World},
 };
@@ -49,7 +49,6 @@ pub(crate) struct Changeset {
     /// Backing storage for pending component values.
     alloc: Bump,
     caller: MaybeLocation,
-    relationship_hook_mode: RelationshipHookMode,
 }
 
 struct EntityChanges {
@@ -125,14 +124,7 @@ impl Changeset {
             indices: EntityHashMap::default(),
             alloc: Bump::new(),
             caller,
-            relationship_hook_mode: RelationshipHookMode::Run,
         }
-    }
-
-    /// Sets the [`RelationshipHookMode`] used when triggering lifecycle events.
-    pub(crate) fn with_relationship_hook_mode(mut self, mode: RelationshipHookMode) -> Self {
-        self.relationship_hook_mode = mode;
-        self
     }
 
     /// Returns true if no changes have been recorded.
@@ -288,7 +280,8 @@ impl Changeset {
         let mut deltas: IndexMap<(Entity, ComponentId), TargetDelta, FixedHasher> =
             IndexMap::default();
         let mut invalid: Vec<(Entity, ComponentId)> = Vec::new();
-        let mut detached: Vec<(Entity, ComponentId)> = Vec::new();
+        // Sources losing their relationship because the target `.2` loses its relationship target.
+        let mut detached: Vec<(Entity, ComponentId, Entity)> = Vec::new();
         // Targets whose new value is being inserted, with the sources to relate to them
         // and the listed sources that cannot be related.
         struct InsertedTarget {
@@ -330,12 +323,6 @@ impl Changeset {
                 })
         }
 
-        let skip_linked = match self.relationship_hook_mode {
-            RelationshipHookMode::Run => false,
-            RelationshipHookMode::RunIfNotLinked => true,
-            RelationshipHookMode::Skip => return,
-        };
-
         for changes in self.entries.iter().filter(|changes| changes.despawn) {
             let source = changes.entity;
             let location = world.entities().get_spawned(source).unwrap();
@@ -347,9 +334,8 @@ impl Changeset {
                     Some(&RelationshipAccessor::Relationship {
                         entity_field_offset,
                         relationship_target,
-                        linked_spawn,
                         ..
-                    }) if !(skip_linked && linked_spawn) => {
+                    }) => {
                         if let Some(previous) = current_target(source, id, entity_field_offset) {
                             delta(&mut deltas, target_ops, previous, id, relationship_target)
                                 .removes
@@ -361,7 +347,7 @@ impl Changeset {
                     }) => {
                         let ptr = world.get_by_id(source, id).unwrap();
                         // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                        detached.extend(unsafe { iter(ptr) }.map(|s| (s, relationship)));
+                        detached.extend(unsafe { iter(ptr) }.map(|s| (s, relationship, source)));
                     }
                     _ => {}
                 }
@@ -399,9 +385,6 @@ impl Changeset {
                     ..
                 }) = accessor
                 {
-                    if skip_linked {
-                        continue;
-                    }
                     let Some(&RelationshipAccessor::Relationship {
                         entity_field_offset,
                         ..
@@ -422,7 +405,7 @@ impl Changeset {
                         existing
                             .iter()
                             .filter(|s| !listed.contains(s))
-                            .map(|&s| (s, relationship)),
+                            .map(|&s| (s, relationship, source)),
                     );
                     let mut attach = Vec::new();
                     let mut reject = Vec::new();
@@ -474,14 +457,11 @@ impl Changeset {
                     entity_field_offset,
                     allow_self_referential,
                     relationship_target,
-                    linked_spawn,
+                    ..
                 }) = accessor
                 else {
                     continue;
                 };
-                if skip_linked && linked_spawn {
-                    continue;
-                }
                 // SAFETY: `ptr` holds the component `id`, whose `Entity` field is at `entity_field_offset`.
                 let target = unsafe { *ptr.as_ptr().add(entity_field_offset).cast::<Entity>() };
                 let previous = if changes.spawned {
@@ -528,22 +508,21 @@ impl Changeset {
                     Some(&RelationshipAccessor::Relationship {
                         entity_field_offset,
                         relationship_target,
-                        linked_spawn,
                         ..
-                    }) if !(skip_linked && linked_spawn) => {
+                    }) => {
                         if let Some(previous) = current_target(source, id, entity_field_offset) {
                             delta(&mut deltas, target_ops, previous, id, relationship_target)
                                 .removes
                                 .push(source);
                         }
                     }
-                    // Moving a target to another entity keeps its sources, which are retargeted separately.
                     Some(&RelationshipAccessor::RelationshipTarget {
                         iter, relationship, ..
-                    }) if !skip_linked => {
+                    }) => {
                         if let Some(ptr) = world.get_by_id(source, id) {
                             // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                            detached.extend(unsafe { iter(ptr) }.map(|s| (s, relationship)));
+                            detached
+                                .extend(unsafe { iter(ptr) }.map(|s| (s, relationship, source)));
                         }
                     }
                     _ => {}
@@ -560,14 +539,27 @@ impl Changeset {
                 changes.removes.retain(|&removed| removed != id);
             }
         }
-        for (source, relationship) in detached {
+        for (source, relationship, target) in detached {
             let replaced = self.indices.get(&source).is_some_and(|&index| {
-                self.entries[index]
-                    .inserts
-                    .iter()
-                    .any(|value| value.id == relationship)
+                let changes = &self.entries[index];
+                changes.inserts.iter().any(|value| value.id == relationship)
+                    || changes
+                        .edits
+                        .iter()
+                        .any(|edit| edit.replaces == Some(relationship))
             });
-            if !replaced {
+            let Some(&RelationshipAccessor::Relationship {
+                entity_field_offset,
+                ..
+            }) = components
+                .get_info(relationship)
+                .and_then(|info| info.relationship_accessor())
+            else {
+                unreachable!("relationship accessors are registered in pairs");
+            };
+            let still_related =
+                current_target(source, relationship, entity_field_offset) == Some(target);
+            if still_related && !replaced {
                 self.remove_by_id(source, relationship);
             }
         }
@@ -794,7 +786,6 @@ impl Changeset {
                     changes.entity,
                     &mut ids.as_slice(),
                     self.caller,
-                    self.relationship_hook_mode,
                 );
             }
         }
@@ -962,7 +953,6 @@ impl Changeset {
                     changes.entity,
                     ids,
                     self.caller,
-                    self.relationship_hook_mode,
                 );
             }
         }

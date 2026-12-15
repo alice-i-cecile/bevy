@@ -17,11 +17,12 @@ pub use relationship_query::*;
 pub use relationship_source_collection::*;
 
 use crate::{
+    change_detection::MaybeLocation,
     component::{
         Component, ComponentCloneBehavior, ComponentId, Components, ComponentsRegistrator, Mutable,
     },
     entity::{ComponentCloneCtx, Entity},
-    world::{changeset::Changeset, DeferredWorld, World},
+    world::{changeset::Changeset, World},
 };
 use alloc::vec::Vec;
 
@@ -394,7 +395,7 @@ fn edit_inserted<T: RelationshipTarget>(
 /// to spawn recursively.
 pub fn clone_relationship_target<T: RelationshipTarget>(
     component: &T,
-    cloned: &mut T,
+    mut cloned: T,
     context: &mut ComponentCloneCtx,
 ) {
     if context.linked_cloning() && T::LINKED_SPAWN {
@@ -403,33 +404,22 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
             collection.add(entity);
             context.queue_entity_clone(entity);
         }
+        context.write_target_component(cloned);
     } else if context.moving() {
-        let target = context.target();
-        let collection = cloned.collection_mut_risky();
-        for entity in component.iter() {
-            collection.add(entity);
-            context.queue_deferred(move |world, _mapper| {
-                // We don't want relationships hooks to run because we are manually constructing the collection here
-                _ = DeferredWorld::from(world)
-                    .modify_component_with_relationship_hook_mode::<T::Relationship, ()>(
-                        entity,
-                        RelationshipHookMode::Skip,
-                        |r| r.set_risky(target),
-                    );
-            });
-        }
+        // Moving a target moves its sources with it, as one operation once the entity is otherwise cloned.
+        let (source, target) = (context.source(), context.target());
+        context.queue_deferred(move |world, _mapper| {
+            // Both entities exist while cloning.
+            _ = world.retarget_related_with::<T::Relationship>(
+                source,
+                target,
+                Some(cloned),
+                MaybeLocation::caller(),
+            );
+        });
+    } else {
+        context.write_target_component(cloned);
     }
-}
-
-/// Configures the conditions under which the Relationship insert/discard hooks will be run.
-#[derive(Copy, Clone, Debug)]
-pub enum RelationshipHookMode {
-    /// Relationship insert/discard hooks will always run
-    Run,
-    /// Relationship insert/discard hooks will run if [`RelationshipTarget::LINKED_SPAWN`] is false
-    RunIfNotLinked,
-    /// Relationship insert/discard hooks will always be skipped
-    Skip,
 }
 
 /// Wrapper for components clone specialization using autoderef.
@@ -500,8 +490,7 @@ impl<C: RelationshipTarget + bevy_reflect::Reflect + bevy_reflect::TypePath>
                 && let Ok(mut cloned) = component.reflect_clone_and_take::<C>()
             {
                 cloned.collection_mut_risky().clear();
-                clone_relationship_target(component, &mut cloned, context);
-                context.write_target_component(cloned);
+                clone_relationship_target(component, cloned, context);
             }
         })
     }
@@ -521,8 +510,7 @@ impl<C: RelationshipTarget + Clone> RelationshipTargetCloneBehaviorViaClone
             if let Some(component) = source.read::<C>() {
                 let mut cloned = component.clone();
                 cloned.collection_mut_risky().clear();
-                clone_relationship_target(component, &mut cloned, context);
-                context.write_target_component(cloned);
+                clone_relationship_target(component, cloned, context);
             }
         })
     }
@@ -540,9 +528,8 @@ impl RelationshipTargetCloneBehaviorHierarchy
     fn default_clone_behavior(&self) -> ComponentCloneBehavior {
         ComponentCloneBehavior::Custom(|source, context| {
             if let Some(component) = source.read::<crate::hierarchy::Children>() {
-                let mut cloned = crate::hierarchy::Children::with_capacity(component.len());
-                clone_relationship_target(component, &mut cloned, context);
-                context.write_target_component(cloned);
+                let cloned = crate::hierarchy::Children::with_capacity(component.len());
+                clone_relationship_target(component, cloned, context);
             }
         })
     }

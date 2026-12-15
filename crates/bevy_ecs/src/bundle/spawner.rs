@@ -8,7 +8,6 @@ use crate::{
     change_detection::{MaybeLocation, Tick},
     entity::{Entity, EntityAllocator, EntityLocation},
     event::GlobalTrigger,
-    relationship::RelationshipHookMode,
     storage::Table,
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
@@ -206,7 +205,6 @@ impl<'w> BundleSpawner<'w> {
                 entity,
                 bundle_info.contributed_components(),
                 caller,
-                RelationshipHookMode::Run,
             );
         }
     }

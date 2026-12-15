@@ -5,7 +5,7 @@ use crate::{
     bundle::{Bundle, DynamicBundle, InsertMode, NoBundleEffect},
     change_detection::MaybeLocation,
     entity::Entity,
-    relationship::{RelatedSpawner, Relationship, RelationshipHookMode, RelationshipTarget},
+    relationship::{RelatedSpawner, Relationship, RelationshipTarget},
     world::{EntityWorldMut, World},
 };
 use alloc::vec::Vec;
@@ -84,12 +84,7 @@ impl<R: Relationship, B: Bundle> SpawnableList<R> for Spawn<B> {
             move_as_ptr!(r);
             let mut entity = world.spawn_with_caller(r, caller);
 
-            entity.insert_with_caller(
-                bundle,
-                InsertMode::Replace,
-                caller,
-                RelationshipHookMode::Run,
-            );
+            entity.insert_with_caller(bundle, InsertMode::Replace, caller);
         }
 
         spawn::<B, R>(this, world, entity);

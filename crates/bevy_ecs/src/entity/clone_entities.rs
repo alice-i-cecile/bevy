@@ -4,7 +4,6 @@ use crate::{
     change_detection::MaybeLocation,
     component::{Component, ComponentCloneBehavior, ComponentCloneFn, ComponentId, ComponentInfo},
     entity::{hash_map::EntityHashMap, Entity, EntityAllocator, EntityMapper},
-    relationship::RelationshipHookMode,
     world::World,
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
@@ -428,12 +427,7 @@ impl<'a> BundleScratchSpace<'a> {
     /// # Safety
     /// All [`ComponentId`] values in this instance must come from `world`.
     #[track_caller]
-    pub(crate) unsafe fn write(
-        self,
-        world: &mut World,
-        entity: Entity,
-        relationship_hook_insert_mode: RelationshipHookMode,
-    ) {
+    pub(crate) unsafe fn write(self, world: &mut World, entity: Entity) {
         // SAFETY:
         // - All `component_ids` are from the same world as `entity`
         // - All `component_data_ptrs` are valid types represented by `component_ids`
@@ -441,7 +435,6 @@ impl<'a> BundleScratchSpace<'a> {
             world.entity_mut(entity).insert_by_ids_internal(
                 &self.component_ids,
                 self.component_ptrs.into_iter().map(|ptr| ptr.promote()),
-                relationship_hook_insert_mode,
             );
         }
     }
@@ -527,37 +520,20 @@ impl EntityCloner {
         source: Entity,
         mapper: &mut dyn EntityMapper,
     ) -> Entity {
-        // All relationships on the root should have their hooks run
-        let target = Self::clone_entity_internal(
-            state,
-            filter,
-            world,
-            source,
-            mapper,
-            RelationshipHookMode::Run,
-        );
-        let child_hook_insert_mode = if state.linked_cloning {
-            // When spawning "linked relationships", we want to ignore hooks for relationships we are spawning, while
-            // still registering with original relationship targets that are "not linked" to the current recursive spawn.
-            RelationshipHookMode::RunIfNotLinked
-        } else {
-            // If we are not cloning "linked relationships" recursively, then we want any cloned relationship components to
-            // register themselves with their original relationship target.
-            RelationshipHookMode::Run
-        };
-        loop {
-            let queued = state.clone_queue.pop_front();
-            if let Some(queued) = queued {
-                Self::clone_entity_internal(
-                    state,
-                    filter,
-                    world,
-                    queued,
-                    mapper,
-                    child_hook_insert_mode,
+        let target = Self::clone_entity_internal(state, filter, world, source, mapper);
+        while let Some(queued) = state.clone_queue.pop_front() {
+            Self::clone_entity_internal(state, filter, world, queued, mapper);
+        }
+        for (source, components) in core::mem::take(&mut state.pending_removals) {
+            let Ok(mut source_entity) = world.get_entity_mut(source) else {
+                continue;
+            };
+            if !source_entity.remove_relationships(&components, MaybeLocation::caller()) {
+                source_entity.remove_by_ids_with_caller(
+                    &components,
+                    MaybeLocation::caller(),
+                    BundleRemover::empty_pre_remove,
                 );
-            } else {
-                break;
             }
         }
         target
@@ -571,7 +547,6 @@ impl EntityCloner {
         world: &mut World,
         source: Entity,
         mapper: &mut dyn EntityMapper,
-        relationship_hook_insert_mode: RelationshipHookMode,
     ) -> Entity {
         let target = mapper.get_mapped(source);
         // The target may need to be constructed if it hasn't been already.
@@ -702,18 +677,10 @@ impl EntityCloner {
                 deferred_cloned_component_ids.extend(&bundle_scratch.component_ids);
                 &deferred_cloned_component_ids
             };
-            if !source_entity.remove_relationships_with_hook_mode(
-                cloned_components,
-                MaybeLocation::caller(),
-                RelationshipHookMode::RunIfNotLinked,
-            ) {
-                source_entity.remove_by_ids_with_caller(
-                    cloned_components,
-                    MaybeLocation::caller(),
-                    RelationshipHookMode::RunIfNotLinked,
-                    BundleRemover::empty_pre_remove,
-                );
-            }
+            // Removed once every linked entity has been cloned, so that relationships between them are still intact.
+            state
+                .pending_removals
+                .push((source, cloned_components.clone()));
 
             let table_row = source_entity.location().table_row;
 
@@ -721,7 +688,6 @@ impl EntityCloner {
             source_entity.remove_by_ids_with_caller(
                 &moved_components,
                 MaybeLocation::caller(),
-                RelationshipHookMode::RunIfNotLinked,
                 |sparse_sets, mut table, components, bundle| {
                     for &component_id in bundle {
                         let Some(component_ptr) = sparse_sets
@@ -765,7 +731,7 @@ impl EntityCloner {
         // SAFETY:
         // - All `component_ids` are from the same world as `target` entity
         // - All `component_data_ptrs` are valid types represented by `component_ids`
-        unsafe { bundle_scratch.write(world, target, relationship_hook_insert_mode) };
+        unsafe { bundle_scratch.write(world, target) };
         target
     }
 }
@@ -773,6 +739,8 @@ impl EntityCloner {
 /// Part of the [`EntityCloner`], see there for more information.
 struct EntityClonerState {
     clone_behavior_overrides: HashMap<ComponentId, ComponentCloneBehavior>,
+    /// Cloned components to remove from their source entities once cloning is done, when moving.
+    pending_removals: Vec<(Entity, Vec<ComponentId>)>,
     move_components: bool,
     linked_cloning: bool,
     default_clone_fn: ComponentCloneFn,
@@ -787,6 +755,7 @@ impl Default for EntityClonerState {
             linked_cloning: false,
             default_clone_fn: ComponentCloneBehavior::global_default_fn(),
             clone_behavior_overrides: Default::default(),
+            pending_removals: Vec::new(),
             clone_queue: Default::default(),
             deferred_commands: Default::default(),
         }

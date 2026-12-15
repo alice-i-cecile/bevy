@@ -10,7 +10,6 @@ use crate::{
     entity::{Entity, EntityLocation},
     event::GlobalTrigger,
     observer::Observers,
-    relationship::RelationshipHookMode,
     storage::{SparseSets, Storages, Table, TableId},
     world::{deferred_world::CachedIterator, unsafe_world_cell::UnsafeWorldCell, World},
 };
@@ -24,7 +23,6 @@ pub(crate) struct BundleRemover<'w> {
     old_and_new_table: Option<(TableId, TableId)>,
     old_archetype: NonNull<Archetype>,
     new_archetype: NonNull<Archetype>,
-    pub(crate) relationship_hook_mode: RelationshipHookMode,
     /// The current change tick of the executing system.
     change_tick: Tick,
 }
@@ -103,7 +101,6 @@ impl<'w> BundleRemover<'w> {
             old_archetype: old_archetype.into(),
             old_and_new_table: tables,
             world: world.as_unsafe_world_cell(),
-            relationship_hook_mode: RelationshipHookMode::Run,
             change_tick,
         };
         if is_new_created {
@@ -184,7 +181,6 @@ impl<'w> BundleRemover<'w> {
                 entity,
                 &mut cached_bundle_components_in_archetype,
                 caller,
-                self.relationship_hook_mode,
             );
             deferred_world.trigger_on_remove(
                 self.old_archetype.as_ref(),
