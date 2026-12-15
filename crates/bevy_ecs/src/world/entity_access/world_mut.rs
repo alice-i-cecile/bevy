@@ -2386,6 +2386,54 @@ impl<'a> From<&'a mut EntityWorldMut<'_>> for FilteredEntityMut<'a, 'static> {
     }
 }
 
+struct DynamicInsertBundle<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> {
+    components: I,
+}
+
+impl<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> DynamicBundle
+    for DynamicInsertBundle<'a, I>
+{
+    type Effect = ();
+    unsafe fn get_components(
+        mut ptr: MovingPtr<'_, Self>,
+        func: &mut impl FnMut(StorageType, OwningPtr<'_>),
+    ) {
+        (&mut ptr.components).for_each(|(t, ptr)| func(t, ptr));
+    }
+
+    unsafe fn apply_effect(_ptr: MovingPtr<'_, MaybeUninit<Self>>, _entity: &mut EntityWorldMut) {}
+}
+
+/// Writes a dynamic bundle like [`insert_dynamic_bundle`], without running any lifecycle hooks or observers.
+///
+/// # Safety
+/// Same as [`insert_dynamic_bundle`].
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by relationship operations in a follow-up")
+)]
+pub(crate) unsafe fn write_dynamic_bundle<
+    'a,
+    I: Iterator<Item = OwningPtr<'a>>,
+    S: Iterator<Item = StorageType>,
+>(
+    bundle_inserter: &mut BundleInserter<'_>,
+    entity: Entity,
+    location: EntityLocation,
+    components: I,
+    storage_types: S,
+    caller: MaybeLocation,
+) -> EntityLocation {
+    let bundle = DynamicInsertBundle {
+        components: storage_types.zip(components),
+    };
+
+    move_as_ptr!(bundle);
+
+    // SAFETY: Same as `insert_dynamic_bundle`.
+    unsafe { bundle_inserter.write(entity, location, bundle, InsertMode::Replace, caller) }
+}
+
 /// Inserts a dynamic [`Bundle`] into the entity.
 ///
 /// # Safety
@@ -2407,28 +2455,6 @@ unsafe fn insert_dynamic_bundle<
     caller: MaybeLocation,
     relationship_hook_insert_mode: RelationshipHookMode,
 ) -> EntityLocation {
-    struct DynamicInsertBundle<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> {
-        components: I,
-    }
-
-    impl<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> DynamicBundle
-        for DynamicInsertBundle<'a, I>
-    {
-        type Effect = ();
-        unsafe fn get_components(
-            mut ptr: MovingPtr<'_, Self>,
-            func: &mut impl FnMut(StorageType, OwningPtr<'_>),
-        ) {
-            (&mut ptr.components).for_each(|(t, ptr)| func(t, ptr));
-        }
-
-        unsafe fn apply_effect(
-            _ptr: MovingPtr<'_, MaybeUninit<Self>>,
-            _entity: &mut EntityWorldMut,
-        ) {
-        }
-    }
-
     let bundle = DynamicInsertBundle {
         components: storage_types.zip(components),
     };

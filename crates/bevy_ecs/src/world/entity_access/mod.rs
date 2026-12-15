@@ -12,6 +12,7 @@ pub use entity_ref::*;
 pub use entry::*;
 pub use except::*;
 pub use filtered::*;
+pub(crate) use world_mut::write_dynamic_bundle;
 pub use world_mut::*;
 
 #[cfg(test)]

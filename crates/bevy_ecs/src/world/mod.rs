@@ -1,5 +1,6 @@
 //! Defines the [`World`] and APIs for accessing it directly.
 
+pub(crate) mod changeset;
 pub(crate) mod command_queue;
 pub(crate) mod deferred_world;
 mod entity_access;
