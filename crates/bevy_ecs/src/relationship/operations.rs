@@ -208,7 +208,7 @@ mod tests {
     use super::{RelatedEdit, RelationshipError};
     use crate::{
         change_detection::MaybeLocation,
-        lifecycle::{Add, Discard, Insert, Remove},
+        lifecycle::{Add, Despawn, Discard, Insert, Remove},
         observer::On,
         prelude::*,
     };
@@ -379,7 +379,10 @@ mod tests {
 
         world.entity_mut(child).insert(ChildOf(other));
 
-        assert_eq!(*discarded.lock().unwrap(), vec![(child, Some(parent), true)]);
+        assert_eq!(
+            *discarded.lock().unwrap(),
+            vec![(child, Some(parent), true)]
+        );
         assert_eq!(*inserted.lock().unwrap(), vec![(child, Some(other), true)]);
         assert!(!world.entity(parent).contains::<Children>());
     }
@@ -429,7 +432,10 @@ mod tests {
         assert!(!world.entity(orphan).contains::<ChildOf>());
         // The invalid relationship is dropped; the existing one is kept.
         assert!(world.entity(child).contains::<Marker>());
-        assert_eq!(world.entity(child).get::<ChildOf>().unwrap().parent(), parent);
+        assert_eq!(
+            world.entity(child).get::<ChildOf>().unwrap().parent(),
+            parent
+        );
         assert_eq!(*added.lock().unwrap(), vec![(child, Some(parent), true)]);
         assert!(removed.lock().unwrap().is_empty());
     }
@@ -449,7 +455,10 @@ mod tests {
             .collect();
 
         assert_eq!(*seen.lock().unwrap(), vec![3, 3, 3]);
-        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &spawned[..]);
+        assert_eq!(
+            &**world.entity(parent).get::<Children>().unwrap(),
+            &spawned[..]
+        );
     }
 
     #[test]
@@ -491,6 +500,79 @@ mod tests {
         let taken = world.entity_mut(child).take::<ChildOf>();
 
         assert_eq!(taken.map(|c| c.parent()), Some(parent));
+        assert!(!world.entity(parent).contains::<Children>());
+    }
+
+    #[test]
+    fn linked_despawn_observers_see_the_whole_tree() {
+        let mut world = World::new();
+        let log = consistency_log!(world, Despawn<ChildOf>);
+        let before = world.entities().count_spawned();
+        let root = world.spawn_empty().id();
+        let parent = world.spawn(ChildOf(root)).id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn(ChildOf(parent)).id();
+
+        world.despawn(root);
+
+        // Parents first, and every child still sees its parent's `Children`.
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (parent, Some(root), true),
+                (a, Some(parent), true),
+                (b, Some(parent), true),
+            ]
+        );
+        for entity in [root, parent, a, b] {
+            assert!(world.get_entity(entity).is_err());
+        }
+        assert_eq!(world.entities().count_spawned(), before);
+    }
+
+    #[test]
+    fn linked_despawn_cleans_up_relationships_from_outside() {
+        #[derive(Component)]
+        #[relationship(relationship_target = LikedBy)]
+        struct Likes(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct LikedBy(Vec<Entity>);
+
+        let mut world = World::new();
+        let root = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(root)).id();
+        let fan = world.spawn(Likes(child)).id();
+        let other_parent = world.spawn_empty().id();
+        // The child also likes something outside the tree.
+        world.entity_mut(child).insert(Likes(other_parent));
+
+        world.despawn(root);
+
+        assert!(!world.entity(fan).contains::<Likes>());
+        assert!(!world.entity(other_parent).contains::<LikedBy>());
+    }
+
+    #[test]
+    fn despawn_related_is_one_operation() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn(ChildOf(parent)).id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        world.add_observer(
+            move |on: On<Despawn<ChildOf>>, children: Query<&Children>| {
+                s.lock()
+                    .unwrap()
+                    .push((on.entity, children.get(parent).unwrap().len()));
+            },
+        );
+
+        world.entity_mut(parent).despawn_related::<Children>();
+
+        assert_eq!(*seen.lock().unwrap(), vec![(a, 2), (b, 2)]);
         assert!(!world.entity(parent).contains::<Children>());
     }
 }

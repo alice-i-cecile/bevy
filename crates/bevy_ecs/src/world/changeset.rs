@@ -347,12 +347,8 @@ impl Changeset {
                                 .push(source);
                         }
                     }
-                    // Linked sources are despawned by the target's despawn hook.
                     Some(&RelationshipAccessor::RelationshipTarget {
-                        iter,
-                        relationship,
-                        linked_spawn: false,
-                        ..
+                        iter, relationship, ..
                     }) => {
                         let ptr = world.get_by_id(source, id).unwrap();
                         // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.

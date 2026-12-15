@@ -21,7 +21,6 @@ use crate::{
         Component, ComponentCloneBehavior, ComponentId, Components, ComponentsRegistrator, Mutable,
     },
     entity::{ComponentCloneCtx, Entity},
-    lifecycle::HookContext,
     world::{changeset::Changeset, DeferredWorld, World},
 };
 use alloc::vec::Vec;
@@ -34,12 +33,12 @@ use alloc::vec::Vec;
 ///
 /// The [`Relationship`] component is the "source of truth" and the [`RelationshipTarget`] component reflects that source of truth. When a [`Relationship`]
 /// component is inserted on an [`Entity`], the corresponding [`RelationshipTarget`] component is immediately inserted on the target component if it does
-/// not already exist, and the "source" entity is automatically added to the [`RelationshipTarget`] collection (this is done via "component hooks").
+/// not already exist, and the "source" entity is automatically added to the [`RelationshipTarget`] collection.
 ///
 /// A common example of a [`Relationship`] is the parent / child relationship. Bevy ECS includes a canonical form of this via the [`ChildOf`](crate::hierarchy::ChildOf)
 /// [`Relationship`] and the [`Children`](crate::hierarchy::Children) [`RelationshipTarget`].
 ///
-/// [`Relationship`] and [`RelationshipTarget`] should always be derived via the [`Component`] trait to ensure the hooks are set up properly.
+/// [`Relationship`] and [`RelationshipTarget`] should always be derived via the [`Component`] trait to ensure they are kept in sync.
 ///
 /// ## Derive
 ///
@@ -139,10 +138,8 @@ pub trait Relationship: Component + Sized {
     ///
     /// # Warning
     ///
-    /// This should generally not be called by user code, as modifying the related entity could invalidate the
-    /// relationship. If this method is used, then the hooks [`on_discard`](Relationship::on_discard) have to
-    /// run before and [`on_insert`](Relationship::on_insert) after it.
-    /// This happens automatically when this method is called with [`EntityWorldMut::modify_component`].
+    /// This should generally not be called by user code: the [`RelationshipTarget`] of the previous
+    /// and new related entities are not updated.
     ///
     /// Prefer to use regular means of insertions when possible.
     fn set_risky(&mut self, entity: Entity);
@@ -190,17 +187,6 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
     /// The collection should not contain duplicates.
     fn from_collection_risky(collection: Self::Collection) -> Self;
 
-    /// The `on_despawn` component hook that despawns entities stored in an entity's [`RelationshipTarget`] when
-    /// that entity is despawned.
-    // note: think of this as "on_drop"
-    fn on_despawn(mut world: DeferredWorld, HookContext { entity, .. }: HookContext) {
-        let (entities, mut commands) = world.entities_and_commands();
-        let relationship_target = entities.get(entity).unwrap().get::<Self>().unwrap();
-        for source_entity in relationship_target.iter() {
-            commands.entity(source_entity).try_despawn();
-        }
-    }
-
     /// Creates this [`RelationshipTarget`] with the given pre-allocated entity capacity.
     fn with_capacity(capacity: usize) -> Self {
         let collection =
@@ -224,6 +210,49 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
     #[inline]
     fn is_empty(&self) -> bool {
         self.collection().is_empty()
+    }
+}
+
+impl World {
+    /// Returns `roots` and every entity linked to them through a [`RelationshipTarget`] with
+    /// [`LINKED_SPAWN`](RelationshipTarget::LINKED_SPAWN), breadth-first with roots first.
+    ///
+    /// Entities that do not exist are skipped.
+    pub(crate) fn linked_subtree(&self, roots: &[Entity]) -> Vec<Entity> {
+        let mut visited = crate::entity::EntityHashSet::default();
+        let mut subtree: Vec<Entity> = Vec::new();
+        let spawned = |entity: Entity| self.entities().get_spawned(entity).is_ok();
+        for &root in roots {
+            if spawned(root) && visited.insert(root) {
+                subtree.push(root);
+            }
+        }
+        let mut next = 0;
+        while let Some(&entity) = subtree.get(next) {
+            next += 1;
+            let location = self.entities().get_spawned(entity).unwrap();
+            for &id in self.archetypes()[location.archetype_id].components() {
+                let Some(&RelationshipAccessor::RelationshipTarget {
+                    iter,
+                    linked_spawn: true,
+                    ..
+                }) = self
+                    .components()
+                    .get_info(id)
+                    .and_then(|info| info.relationship_accessor())
+                else {
+                    continue;
+                };
+                let ptr = self.get_by_id(entity, id).unwrap();
+                // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
+                for source in unsafe { iter(ptr) } {
+                    if spawned(source) && visited.insert(source) {
+                        subtree.push(source);
+                    }
+                }
+            }
+        }
+        subtree
     }
 }
 

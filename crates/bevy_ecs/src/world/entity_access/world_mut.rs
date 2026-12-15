@@ -1939,15 +1939,28 @@ impl<'w> EntityWorldMut<'w> {
             .any(|&id| self.is_relationship(id));
         if has_relationships {
             let mut changes = Changeset::new(caller);
-            changes.despawn(self.entity);
+            for entity in self.world.linked_subtree(&[self.entity]) {
+                changes.despawn(entity);
+            }
             changes.plan_relationships(self.world);
-            // This entity exists, and other entities are only planned if they exist.
+            // Every despawned entity exists, and other entities are only planned if they exist.
             let despawned = changes
                 .apply_without_cleanup(self.world)
                 .expect("planned entities exist");
-            // Only this entity is despawned.
+            // This entity comes first; the caller decides whether to free it, but linked entities are always freed.
             self.entity = despawned[0];
             self.location = None;
+            let linked = despawned[1..].to_vec();
+            if !linked.is_empty() {
+                self.world.commands().queue(move |world: &mut World| {
+                    for entity in linked {
+                        // A command may have respawned the entity; only free it if it is still empty.
+                        if let Ok(None) = world.entities.get(entity) {
+                            world.entity_allocator.free(entity);
+                        }
+                    }
+                });
+            }
             return;
         }
         self.trigger_before_despawn(caller);

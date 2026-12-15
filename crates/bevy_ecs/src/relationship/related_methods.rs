@@ -5,7 +5,7 @@ use crate::{
     prelude::Children,
     relationship::{RelatedEdit, Relationship, RelationshipSourceCollection, RelationshipTarget},
     system::{Commands, EntityCommands},
-    world::{EntityWorldMut, World},
+    world::{changeset::Changeset, EntityWorldMut, World},
 };
 use alloc::format;
 use bevy_platform::prelude::{Box, Vec};
@@ -232,19 +232,22 @@ impl<'w> EntityWorldMut<'w> {
 
     /// Despawns entities that relate to this one via the given [`RelationshipTarget`].
     /// This entity will not be despawned.
+    #[track_caller]
     pub fn despawn_related<S: RelationshipTarget>(&mut self) -> &mut Self {
-        if let Some(sources) = self.get::<S>() {
-            // We have to collect here to defer removal, allowing observers and hooks to see this data
-            // before it is finally removed.
-            let sources = sources.iter().collect::<Vec<_>>();
-            self.world_scope(|world| {
-                for entity in sources {
-                    if let Ok(entity_mut) = world.get_entity_mut(entity) {
-                        entity_mut.despawn();
-                    };
-                }
-            });
-        }
+        let Some(sources) = self.get::<S>() else {
+            return self;
+        };
+        let sources = sources.iter().collect::<Vec<_>>();
+        let caller = MaybeLocation::caller();
+        self.world_scope(|world| {
+            let mut changes = Changeset::new(caller);
+            for entity in world.linked_subtree(&sources) {
+                changes.despawn(entity);
+            }
+            changes.plan_relationships(world);
+            // Every despawned entity exists, and other entities are only planned if they exist.
+            changes.apply(world).expect("planned entities exist");
+        });
         self
     }
 

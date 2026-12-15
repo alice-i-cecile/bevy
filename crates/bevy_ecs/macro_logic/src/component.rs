@@ -247,16 +247,8 @@ impl DeriveComponent {
         let on_discard_path =
             Vec::from_iter(self.on_discard.map(|path| path.to_token_stream(bevy_ecs)));
 
-        let mut on_despawn_path =
+        let on_despawn_path =
             Vec::from_iter(self.on_despawn.map(|path| path.to_token_stream(bevy_ecs)));
-
-        if let Some(target) = self.relationship_target {
-            if target.linked_spawn {
-                on_despawn_path.push(
-                    quote!(<Self as #bevy_ecs::relationship::RelationshipTarget>::on_despawn),
-                );
-            }
-        }
 
         let on_add = hook_register_function_call(bevy_ecs, quote! {on_add}, &on_add_path);
         let on_insert = hook_register_function_call(bevy_ecs, quote! {on_insert}, &on_insert_path);
