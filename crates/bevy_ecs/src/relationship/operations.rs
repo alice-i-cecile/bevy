@@ -635,4 +635,23 @@ mod tests {
         assert!(!world.entity(a).contains::<OwnedBy>());
         assert_eq!(world.entity(owner).get::<Owner>().unwrap().0, b);
     }
+
+    #[test]
+    fn relationships_cannot_be_modified_in_place() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(parent)).id();
+
+        let modified = world
+            .entity_mut(child)
+            .modify_component(|child_of: &mut ChildOf| *child_of = ChildOf(other));
+
+        assert!(modified.is_none());
+        assert_eq!(
+            world.entity(child).get::<ChildOf>().unwrap().parent(),
+            parent
+        );
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[child]);
+    }
 }

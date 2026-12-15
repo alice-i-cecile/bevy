@@ -1,7 +1,8 @@
 use core::ops::Deref;
 
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 use bevy_utils::prelude::DebugName;
+use log::warn;
 
 use crate::{
     archetype::Archetype,
@@ -16,7 +17,7 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::TriggerContext,
     prelude::Component,
-    relationship::RelationshipHookMode,
+    relationship::{RelationshipAccessor, RelationshipHookMode},
     resource::Resource,
     system::Commands,
     world::{error::EntityMutableFetchError, EntityFetcher, WorldEntityFetch},
@@ -100,6 +101,9 @@ impl<'w> DeferredWorld<'w> {
     /// This is most useful with immutable components, where removal and reinsertion
     /// is the only way to modify a value.
     ///
+    /// [`Relationship`](crate::relationship::Relationship) components cannot be modified in place:
+    /// this logs a warning and returns `None`. Insert a new value instead.
+    ///
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut`](DeferredWorld::get_mut).
     #[inline]
@@ -137,6 +141,9 @@ impl<'w> DeferredWorld<'w> {
     /// This is most useful with immutable components, where removal and reinsertion
     /// is the only way to modify a value.
     ///
+    /// [`Relationship`](crate::relationship::Relationship) components cannot be modified in place:
+    /// this logs a warning and returns `None`. Insert a new value instead.
+    ///
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut_by_id`](DeferredWorld::get_mut_by_id).
     ///
@@ -151,6 +158,24 @@ impl<'w> DeferredWorld<'w> {
         relationship_hook_mode: RelationshipHookMode,
         f: impl for<'a> FnOnce(MutUntyped<'a>) -> R,
     ) -> Result<Option<R>, EntityMutableFetchError> {
+        // Modifying a relationship in place would leave its target out of sync.
+        if !matches!(relationship_hook_mode, RelationshipHookMode::Skip)
+            && self
+                .get_entity(entity)
+                .is_ok_and(|entity| entity.contains_id(component_id))
+            && let Some(RelationshipAccessor::Relationship { .. }) = self
+                .components()
+                .get_info(component_id)
+                .and_then(|info| info.relationship_accessor())
+        {
+            warn!(
+                "{}Relationship components such as {} cannot be modified in place on entity {entity}. Insert a new value or use the related methods instead.",
+                MaybeLocation::caller().map(|location| format!("{location}: ")).unwrap_or_default(),
+                self.components().get_name(component_id).unwrap(),
+            );
+            return Ok(None);
+        }
+
         let entity_cell = self.get_entity_mut(entity)?;
 
         if !entity_cell.contains_id(component_id) {

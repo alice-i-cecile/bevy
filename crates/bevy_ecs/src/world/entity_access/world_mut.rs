@@ -536,6 +536,9 @@ impl<'w> EntityWorldMut<'w> {
     /// This is most useful with immutable components, where removal and reinsertion
     /// is the only way to modify a value.
     ///
+    /// [`Relationship`](crate::relationship::Relationship) components cannot be modified in place:
+    /// this logs a warning and returns `None`. Insert a new value instead.
+    ///
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut`](EntityWorldMut::get_mut).
     ///
@@ -588,6 +591,9 @@ impl<'w> EntityWorldMut<'w> {
     ///
     /// This is most useful with immutable components, where removal and reinsertion
     /// is the only way to modify a value.
+    ///
+    /// [`Relationship`](crate::relationship::Relationship) components cannot be modified in place:
+    /// this logs a warning and returns `None`. Insert a new value instead.
     ///
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut`](EntityWorldMut::get_mut).
