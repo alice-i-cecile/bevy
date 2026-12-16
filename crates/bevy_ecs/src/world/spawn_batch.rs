@@ -43,18 +43,20 @@ where
     pub(crate) fn new(world: &'w mut World, iter: I, caller: MaybeLocation) -> Self {
         let change_tick = world.change_tick();
         let bundle_id = world.register_bundle_info::<I::Item>();
+        let (lower, upper) = iter.size_hint();
+        let length = upper.unwrap_or(lower);
+
         // SAFETY: `bundle_id` was just registered.
         if unsafe { world.bundles.get_unchecked(bundle_id) }.syncs_relationships() {
+            // SAFETY: `bundle_id` was just registered.
+            unsafe { BundleSpawner::new_with_id(world, bundle_id, change_tick) }
+                .reserve_storage(length);
             return Self {
                 inner: iter,
                 spawning: Spawning::Relating(world),
                 caller,
             };
         }
-
-        let (lower, upper) = iter.size_hint();
-        let length = upper.unwrap_or(lower);
-
         // SAFETY: `bundle_id` was just registered.
         let mut spawner = unsafe { BundleSpawner::new_with_id(world, bundle_id, change_tick) };
         spawner.reserve_storage(length);
