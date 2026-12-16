@@ -399,6 +399,8 @@ pub struct Components {
     pub(super) indices: TypeIdHashMap<ComponentId>,
     // This is kept internal and local to verify that no deadlocks can occur.
     pub(super) queued: bevy_platform::sync::RwLock<QueuedComponents>,
+    /// Components that became part of a complete relationship since archetype flags were last refreshed.
+    pub(crate) completed_relationships: Vec<ComponentId>,
 }
 
 impl Components {

@@ -53,7 +53,7 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
-    relationship::{InPlaceEdits, RelationshipAccessor},
+    relationship::InPlaceEdits,
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
@@ -628,19 +628,7 @@ impl World {
         let id = self
             .components_registrator()
             .register_component_with_descriptor(descriptor);
-        // Completing a relationship makes its other side, which may already be in archetypes, part of a relationship.
-        if let Some(counterpart) = self
-            .components
-            .get_info(id)
-            .and_then(|info| info.relationship_accessor())
-            .map(RelationshipAccessor::counterpart_id)
-        {
-            let mut flags = ArchetypeFlags::empty();
-            if let Some(info) = self.components.get_info(counterpart) {
-                info.update_archetype_flags(&mut flags);
-            }
-            self.archetypes.update_flags(counterpart, flags, true);
-        }
+        self.refresh_relationship_flags();
         id
     }
 
@@ -3374,7 +3362,25 @@ impl World {
     #[track_caller]
     pub fn flush(&mut self) {
         self.flush_components();
+        self.refresh_relationship_flags();
         self.flush_commands();
+    }
+
+    /// Marks existing archetypes containing components that became part of a complete relationship.
+    ///
+    /// Relationships between typed components are complete as soon as either is registered,
+    /// but dynamic ones are only complete once both sides are registered.
+    pub(crate) fn refresh_relationship_flags(&mut self) {
+        if self.components.completed_relationships.is_empty() {
+            return;
+        }
+        for id in core::mem::take(&mut self.components.completed_relationships) {
+            let mut flags = ArchetypeFlags::empty();
+            if let Some(info) = self.components.get_info(id) {
+                info.update_archetype_flags(&mut flags);
+            }
+            self.archetypes.update_flags(id, flags, true);
+        }
     }
 
     /// Increments the world's current change tick and returns the old value.

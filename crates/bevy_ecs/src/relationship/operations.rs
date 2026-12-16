@@ -1193,4 +1193,111 @@ mod tests {
         assert!(!world.entity(target).contains::<Likers>());
         assert_eq!(world.entity(target).get::<Followers>().unwrap().0.len(), 2);
     }
+
+    #[test]
+    fn dynamic_relationships_completed_later_are_kept_in_sync() {
+        use crate::{
+            component::{Component, ComponentDescriptor, ComponentId},
+            relationship::RelationshipAccessorInitializer,
+        };
+        use bevy_platform::sync::Arc;
+        use core::{
+            alloc::Layout,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Component)]
+        #[relationship(relationship_target = LikedBy)]
+        struct Likes(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct LikedBy(Vec<Entity>);
+
+        /// Dynamic components, whose counterparts are found by id once registered.
+        fn descriptor<C: Component>(
+            name: &'static str,
+            counterpart: Arc<AtomicUsize>,
+        ) -> ComponentDescriptor {
+            let lookup = Arc::new(move |_: &crate::component::Components| {
+                let id = counterpart.load(Ordering::Relaxed);
+                (id != usize::MAX).then(|| ComponentId::new(id))
+            });
+            let accessor = match C::relationship_accessor().unwrap().initializer {
+                RelationshipAccessorInitializer::Relationship {
+                    entity_field_offset,
+                    linked_spawn,
+                    allow_self_referential,
+                    register_counterpart,
+                    ..
+                } => RelationshipAccessorInitializer::Relationship {
+                    entity_field_offset,
+                    linked_spawn,
+                    allow_self_referential,
+                    relationship_target_getter: lookup,
+                    register_counterpart,
+                },
+                RelationshipAccessorInitializer::RelationshipTarget {
+                    iter,
+                    linked_spawn,
+                    allow_self_referential,
+                    register_counterpart,
+                    ops,
+                    ..
+                } => RelationshipAccessorInitializer::RelationshipTarget {
+                    iter,
+                    linked_spawn,
+                    allow_self_referential,
+                    relationship_getter: lookup,
+                    register_counterpart,
+                    ops,
+                },
+            };
+            // SAFETY: the layout, drop function and accessor all describe `C`.
+            unsafe {
+                ComponentDescriptor::new_with_layout(
+                    name,
+                    C::STORAGE_TYPE,
+                    Layout::new::<C>(),
+                    Some(|ptr| ptr.drop_as::<C>()),
+                    true,
+                    false,
+                    crate::component::ComponentCloneBehavior::Ignore,
+                    Some(accessor),
+                )
+            }
+        }
+
+        let mut world = World::new();
+        let likes_id = Arc::new(AtomicUsize::new(usize::MAX));
+        let liked_by_id = Arc::new(AtomicUsize::new(usize::MAX));
+        let likes = world
+            .register_component_with_descriptor(descriptor::<Likes>("Likes", liked_by_id.clone()));
+        likes_id.store(likes.index(), Ordering::Relaxed);
+
+        // An archetype containing the relationship, created before the relationship is complete.
+        let early = world.spawn_empty().id();
+        let unrelated = world.spawn_empty().id();
+        crate::ptr::OwningPtr::make(Likes(unrelated), |ptr| unsafe {
+            world.entity_mut(early).insert_by_id(likes, ptr);
+        });
+
+        // Complete it through the registrator, bypassing `World::register_component_with_descriptor`.
+        let liked_by = world
+            .components_registrator()
+            .register_component_with_descriptor(descriptor::<LikedBy>("LikedBy", likes_id));
+        liked_by_id.store(liked_by.index(), Ordering::Relaxed);
+        world.flush();
+
+        let target = world.spawn_empty().id();
+        let source = world.spawn_empty().id();
+        crate::ptr::OwningPtr::make(Likes(target), |ptr| unsafe {
+            world.entity_mut(source).insert_by_id(likes, ptr);
+        });
+        assert!(world.entity(source).archetype().has_relationships());
+        assert!(world.entity(target).contains_id(liked_by));
+
+        world.despawn(source);
+        assert!(!world.entity(target).contains_id(liked_by));
+    }
 }

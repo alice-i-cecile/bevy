@@ -152,7 +152,8 @@ impl Changeset {
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.entries.reserve(additional);
         if self.entries.len() + additional > Self::INDEXED_LEN {
-            self.indices.reserve(additional);
+            let missing = self.entries.len() + additional - self.indices.len();
+            self.indices.reserve(missing);
         }
     }
 
@@ -226,7 +227,10 @@ impl Changeset {
         id: ComponentId,
         component: C,
     ) {
-        debug_assert_eq!(world.component_id::<C>(), Some(id));
+        // Dynamically registered components have no type id.
+        debug_assert!(world
+            .component_id::<C>()
+            .is_none_or(|registered| registered == id));
         OwningPtr::make(component, |ptr| {
             // SAFETY: `ptr` points to a `C`, which `id` was registered for in `world`.
             unsafe { self.insert_by_id(world, entity, id, ptr) };
@@ -430,8 +434,15 @@ impl Changeset {
                 group.sources.push(source);
             }
         }
-        for ((target, _), group) in groups {
-            let evicted = (group.ops.plan_sources)(world, self, target, Vec::new(), group.sources);
+        for ((target, relationship_target), group) in groups {
+            let evicted = (group.ops.plan_sources)(
+                world,
+                self,
+                target,
+                relationship_target,
+                Vec::new(),
+                group.sources,
+            );
             for source in evicted {
                 self.remove_by_id(source, group.relationship);
             }
@@ -605,6 +616,8 @@ impl Changeset {
         // and the listed sources that cannot be related.
         struct InsertedTarget {
             ops: RelationshipTargetOps,
+            /// The relationship's component id.
+            relationship: ComponentId,
             /// The listed sources, without duplicates.
             listed: Vec<Entity>,
             attach: Vec<Entity>,
@@ -807,6 +820,7 @@ impl Changeset {
                         (source, id),
                         InsertedTarget {
                             ops,
+                            relationship,
                             listed,
                             attach,
                             reject,
@@ -956,17 +970,36 @@ impl Changeset {
                     self.remove_by_id(target, relationship_target);
                 } else {
                     delta.removes.append(&mut inserted.duplicates);
-                    (delta.ops.edit_inserted)(self, target, delta.removes, delta.adds);
+                    (delta.ops.edit_inserted)(
+                        self,
+                        target,
+                        relationship_target,
+                        delta.removes,
+                        delta.adds,
+                    );
                 }
                 continue;
             }
-            let evicted = (delta.ops.plan_sources)(world, self, target, delta.removes, delta.adds);
+            let evicted = (delta.ops.plan_sources)(
+                world,
+                self,
+                target,
+                relationship_target,
+                delta.removes,
+                delta.adds,
+            );
             for source in evicted {
                 self.remove_by_id(source, delta.relationship);
             }
         }
         for ((target, relationship_target), inserted) in inserted_targets {
-            (inserted.ops.attach_sources)(world, self, target, &inserted.attach);
+            (inserted.ops.attach_sources)(
+                world,
+                self,
+                target,
+                inserted.relationship,
+                &inserted.attach,
+            );
             let remaining = inserted
                 .listed
                 .iter()
@@ -977,7 +1010,13 @@ impl Changeset {
             } else if !inserted.reject.is_empty() || !inserted.duplicates.is_empty() {
                 let mut removes = inserted.reject;
                 removes.extend(inserted.duplicates);
-                (inserted.ops.edit_inserted)(self, target, removes, Vec::new());
+                (inserted.ops.edit_inserted)(
+                    self,
+                    target,
+                    relationship_target,
+                    removes,
+                    Vec::new(),
+                );
             }
         }
     }

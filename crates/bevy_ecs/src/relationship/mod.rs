@@ -575,14 +575,17 @@ fn plan_sources<T: RelationshipTarget>(
     world: &World,
     changes: &mut Changeset,
     target: Entity,
+    id: ComponentId,
     removes: Vec<Entity>,
     adds: Vec<Entity>,
 ) -> Vec<Entity> {
     use crate::entity::EntityHashSet;
 
-    // Registered whenever its relationship is.
-    let id = world.component_id::<T>().unwrap();
-    let current = world.get::<T>(target);
+    // Looked up by id: dynamically registered relationships have no type id.
+    // SAFETY: `id` is the component `T`.
+    let current = world
+        .get_by_id(target, id)
+        .map(|ptr| unsafe { ptr.deref::<T>() });
 
     // Common case: sources are only added to or removed from a collection that can hold all of them.
     // Every removed source is in the collection, and added sources are only added once, so the final size
@@ -604,7 +607,9 @@ fn plan_sources<T: RelationshipTarget>(
                 }
             }
             changes.edit(target, None, move |mut entity| {
-                if let Some(mut relationship_target) = entity.get_mut::<T>() {
+                if let Ok(relationship_target) = entity.get_mut_by_id(id) {
+                    // SAFETY: `id` is the component `T`.
+                    let mut relationship_target = unsafe { relationship_target.with_type::<T>() };
                     let collection = relationship_target.collection_mut_risky();
                     for source in removes {
                         collection.remove(source);
@@ -671,7 +676,9 @@ fn plan_sources<T: RelationshipTarget>(
         }
     } else if current.is_some() {
         changes.edit(target, None, move |mut entity| {
-            if let Some(mut relationship_target) = entity.get_mut::<T>() {
+            if let Ok(relationship_target) = entity.get_mut_by_id(id) {
+                // SAFETY: `id` is the component `T`.
+                let mut relationship_target = unsafe { relationship_target.with_type::<T>() };
                 *relationship_target.collection_mut_risky() = sources;
             }
         });
@@ -685,10 +692,9 @@ fn attach_sources<T: RelationshipTarget>(
     world: &World,
     changes: &mut Changeset,
     target: Entity,
+    id: ComponentId,
     sources: &[Entity],
 ) {
-    // Registered whenever its relationship target is.
-    let id = world.component_id::<T::Relationship>().unwrap();
     for &source in sources {
         changes.insert_with_id(
             world,
@@ -702,11 +708,14 @@ fn attach_sources<T: RelationshipTarget>(
 fn edit_inserted<T: RelationshipTarget>(
     changes: &mut Changeset,
     target: Entity,
+    id: ComponentId,
     removes: Vec<Entity>,
     adds: Vec<Entity>,
 ) {
     changes.edit(target, None, move |mut entity| {
-        if let Some(mut relationship_target) = entity.get_mut::<T>() {
+        if let Ok(relationship_target) = entity.get_mut_by_id(id) {
+            // SAFETY: `id` is the component `T`.
+            let mut relationship_target = unsafe { relationship_target.with_type::<T>() };
             let collection = relationship_target.collection_mut_risky();
             for source in removes {
                 collection.remove(source);
@@ -921,11 +930,12 @@ pub struct RelationshipTargetOps {
     ///
     /// Returns the sources that must lose their relationship, such as sources evicted from a one-to-one relationship.
     pub(crate) plan_sources:
-        fn(&World, &mut Changeset, Entity, Vec<Entity>, Vec<Entity>) -> Vec<Entity>,
+        fn(&World, &mut Changeset, Entity, ComponentId, Vec<Entity>, Vec<Entity>) -> Vec<Entity>,
     /// Relates each source to the target, inserting a new relationship component on it.
-    pub(crate) attach_sources: fn(&World, &mut Changeset, Entity, &[Entity]),
+    /// Takes the relationship's component id.
+    pub(crate) attach_sources: fn(&World, &mut Changeset, Entity, ComponentId, &[Entity]),
     /// Edits a target whose new value is being inserted: removes and then adds sources.
-    pub(crate) edit_inserted: fn(&mut Changeset, Entity, Vec<Entity>, Vec<Entity>),
+    pub(crate) edit_inserted: fn(&mut Changeset, Entity, ComponentId, Vec<Entity>, Vec<Entity>),
     /// Whether `source` can be added to `target`'s existing collection in place:
     /// the collection holds many sources, and `source` cannot already be listed.
     ///
@@ -1076,6 +1086,8 @@ impl MaybeRelationshipAccessor {
             let counterpart_accessor = counterpart_slot.initializer_to_accessor(|_| Some(id))?;
             *counterpart_slot = MaybeRelationshipAccessor::Accessor(counterpart_accessor);
             *self = MaybeRelationshipAccessor::Accessor(accessor);
+            // Existing archetypes may contain the counterpart, and need their flags refreshed.
+            components.completed_relationships.push(counterpart_id);
             Some(())
         })();
     }
