@@ -70,7 +70,10 @@ impl Plan {
     /// Empties this, keeping its capacity.
     fn clear(&mut self) {
         self.deltas.clear();
-        self.delta_indices.clear();
+        // Clearing a hash map touches its whole capacity, even when empty.
+        if !self.delta_indices.is_empty() {
+            self.delta_indices.clear();
+        }
         self.last_removed = None;
         self.last_added = None;
         self.last_valid = None;
@@ -78,8 +81,12 @@ impl Plan {
         self.cancelled.clear();
         self.detached.clear();
         self.inserted_targets.clear();
-        self.inserted_indices.clear();
-        self.claims.clear();
+        if !self.inserted_indices.is_empty() {
+            self.inserted_indices.clear();
+        }
+        if !self.claims.is_empty() {
+            self.claims.clear();
+        }
     }
 
     fn delta(
@@ -739,9 +746,8 @@ impl Changeset {
         let mut evicted = Vec::new();
         for delta in &plan.deltas {
             let (target, relationship_target) = (delta.target, delta.relationship_target);
-            if self.loses(target, relationship_target)
-                || world.entities().get_spawned(target).is_err()
-            {
+            // Targets that do not exist are skipped by `plan_sources`.
+            if self.loses(target, relationship_target) {
                 continue;
             }
             // A target whose value is being inserted already lists its sources; merge into it instead.

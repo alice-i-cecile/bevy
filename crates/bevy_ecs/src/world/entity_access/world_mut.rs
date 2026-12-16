@@ -1464,35 +1464,32 @@ impl<'w> EntityWorldMut<'w> {
             return false;
         }
         let components = self.world.components();
-        let present = |id: &&ComponentId| archetype.contains(**id);
-        let affects_relationships = component_ids.iter().filter(present).any(|&id| {
-            components
-                .get_info(id)
-                .is_some_and(|info| info.relationship_accessor().is_some())
-        });
-        if !affects_relationships {
+        // Each present component, and whether it is part of a relationship.
+        let present: SmallVec<[(ComponentId, bool); 4]> = component_ids
+            .iter()
+            .filter(|&&id| archetype.contains(id))
+            .map(|&id| {
+                let related = components
+                    .get_info(id)
+                    .is_some_and(|info| info.relationship_accessor().is_some());
+                (id, related)
+            })
+            .collect();
+        if !present.iter().any(|&(_, related)| related) {
             return false;
         }
-        let (entity, archetype_id) = (self.entity, archetype.id());
+        let entity = self.entity;
         let mut changes = Changeset::new_in(self.world, caller);
-        let world: &World = self.world;
-        let archetype = &world.archetypes[archetype_id];
-        let is_relationship = |id: ComponentId| {
-            world
-                .components()
-                .get_info(id)
-                .is_some_and(|info| info.relationship_accessor().is_some())
-        };
-        let present = component_ids
-            .iter()
-            .copied()
-            .filter(|&id| archetype.contains(id));
         // Relationships alone are removed compactly; any other component makes this an ordinary record.
-        for id in present.clone().filter(|&id| is_relationship(id)) {
-            changes.remove_relationship(entity, id);
+        for &(id, related) in &present {
+            if related {
+                changes.remove_relationship(entity, id);
+            }
         }
-        for id in present.filter(|&id| !is_relationship(id)) {
-            changes.remove_by_id(entity, id);
+        for &(id, related) in &present {
+            if !related {
+                changes.remove_by_id(entity, id);
+            }
         }
         changes.plan_relationships(self.world);
         // This entity exists, and other entities are only planned if they exist.

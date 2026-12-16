@@ -102,6 +102,11 @@ pub(crate) struct RelationshipWrites {
 impl RelationshipWrites {
     const INDEXED_LEN: usize = 8;
 
+    /// Returns true if no target edit is staged.
+    pub(crate) fn target_edits_empty(&self) -> bool {
+        self.target_edits.is_empty()
+    }
+
     /// Returns true if no entity change is staged.
     pub(crate) fn is_staged_empty(&self) -> bool {
         self.staged.is_empty()
@@ -204,7 +209,10 @@ impl RelationshipWrites {
     /// Empties this, keeping its capacity. Every staged value must have been written or dropped.
     pub(crate) fn clear(&mut self) {
         self.staged.clear();
-        self.indices.clear();
+        // Clearing a hash map touches its whole capacity, even when empty.
+        if !self.indices.is_empty() {
+            self.indices.clear();
+        }
         self.target_edits.clear();
         self.sources.clear();
         self.created.clear();

@@ -294,10 +294,14 @@ fn plan_sources<T: RelationshipTarget>(
 ) {
     use crate::entity::EntityHashSet;
 
+    let Ok(target_ref) = world.get_entity(target) else {
+        return;
+    };
     // Looked up by id: dynamically registered relationships have no type id.
     // SAFETY: `id` is the component `T`.
-    let current = world
-        .get_by_id(target, id)
+    let current = target_ref
+        .get_by_id(id)
+        .ok()
         .map(|ptr| unsafe { ptr.deref::<T>() });
 
     // Common case: sources are only added to or removed from a collection that can hold all of them.

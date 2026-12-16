@@ -62,6 +62,8 @@ pub(crate) struct Changeset {
 pub(crate) struct ChangesetScratch {
     /// Backing storage for pending component values.
     alloc: Bump,
+    /// Whether `alloc` holds anything to reset.
+    allocated: bool,
     /// Relationship changes stored without a per-entity record. Their triggers come first in each phase.
     ///
     /// Any other change to one of their entities moves all of them into `entries`, first and in order.
@@ -341,6 +343,7 @@ impl Changeset {
         component: OwningPtr<'_>,
     ) -> PendingValue {
         let layout: Layout = info.layout();
+        self.scratch_mut().allocated = true;
         let ptr = self.scratch_mut().alloc.alloc_layout(layout);
         // SAFETY: `component` is valid for `layout`, and `ptr` was just allocated with it.
         unsafe { core::ptr::copy_nonoverlapping(component.as_ptr(), ptr.as_ptr(), layout.size()) };
@@ -558,7 +561,10 @@ impl Changeset {
             .iter()
             .all(|changes| changes.inserts.is_empty()));
         if let Some(mut buffers) = self.buffers.take() {
-            buffers.alloc.reset();
+            if buffers.allocated {
+                buffers.alloc.reset();
+                buffers.allocated = false;
+            }
             buffers.lane.clear();
             *world.changeset_scratch.get() = Some(buffers);
         }
@@ -626,7 +632,11 @@ impl Changeset {
         if entries {
             self.trigger_removed(world, &plans);
         }
-        let mut despawned = self.scratch_mut().lane.write(world, caller);
+        let mut despawned = if lane || !self.scratch().lane.target_edits_empty() {
+            self.scratch_mut().lane.write(world, caller)
+        } else {
+            SmallVec::new()
+        };
         if entries {
             despawned.extend(self.write(world, &plans));
         }
