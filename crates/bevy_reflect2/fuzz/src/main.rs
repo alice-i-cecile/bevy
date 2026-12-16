@@ -7,6 +7,7 @@
 //! Usage: `fuzz [--seed N] [--iters N] [--start N]`. Iteration `i` is deterministic, so a crash
 //! can be replayed with `--start i --iters 1` (the current iteration is written to `$FUZZ_TRACE`).
 
+mod corners;
 mod faults;
 mod faults_ser;
 mod maps;
@@ -37,28 +38,42 @@ use std::{
 };
 use faults::{Faults, Fd, Mode};
 use faults_ser::Fs;
-use maps::{Collections, StrMap, VecSet};
+use maps::{BoolMap, CharMap, Collections, Color, ColorMap, I128Map, OptionMap, PairMap, StrMap, U32Map, VecSet};
+use corners::*;
 use types::*;
 
 struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+static BYTES: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+fn add_bytes(size: usize) {
+    let now = BYTES.fetch_add(size as isize, Ordering::Relaxed) + size as isize;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
 
 // SAFETY: forwards to `System`, only counting allocations
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         LIVE.fetch_add(1, Ordering::Relaxed);
+        add_bytes(layout.size());
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         LIVE.fetch_add(1, Ordering::Relaxed);
+        add_bytes(layout.size());
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
+        BYTES.fetch_sub(layout.size() as isize, Ordering::Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let delta = new_size as isize - layout.size() as isize;
+        let now = BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
+        PEAK.fetch_max(now, Ordering::Relaxed);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -335,6 +350,16 @@ fn reflect_de<T: Reflect + Typed + Debug>(
     }
 }
 
+/// Runs `f`, and returns its result, how many more bytes it allocated at its peak, and how long it took.
+fn with_stats<R>(f: impl FnOnce() -> R) -> (R, isize, std::time::Duration) {
+    let start_bytes = BYTES.load(Ordering::Relaxed);
+    PEAK.store(start_bytes, Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    let result = f();
+    let elapsed = start.elapsed();
+    (result, PEAK.load(Ordering::Relaxed) - start_bytes, elapsed)
+}
+
 /// Runs `reflect_de`, and returns its result and how many allocations it leaked.
 fn measure<T: Reflect + Typed + Debug>(
     ctx: &Ctx,
@@ -359,8 +384,16 @@ where
     T: Reflect + Typed + DeserializeOwned + Debug,
 {
     ctx.checks += 1;
-    let derive = catch(|| derive_de::<T>(fmt, input));
-    let (reflect, mut delta) = measure::<T>(ctx, fmt, input, processed);
+    let (derive, derive_peak, derive_time) = with_stats(|| catch(|| derive_de::<T>(fmt, input)));
+    let ((reflect, mut delta), reflect_peak, reflect_time) = with_stats(|| measure::<T>(ctx, fmt, input, processed));
+    if !processed && reflect_peak > 3 * derive_peak + (256 << 10) {
+        let key = format!("{name}: MEMORY AMPLIFICATION {fmt:?}");
+        ctx.report(key, name, fmt, input, format!("reflect peaked at {reflect_peak} bytes, derive at {derive_peak}"));
+    }
+    if !processed && reflect_time > 20 * derive_time + std::time::Duration::from_millis(5) {
+        let key = format!("{name}: SLOW {fmt:?}");
+        ctx.report(key, name, fmt, input, format!("reflect took {reflect_time:?}, derive {derive_time:?}"));
+    }
     if delta > 0 {
         // Lazily created caches are only allocated once, so check that it leaks again
         delta = measure::<T>(ctx, fmt, input, processed).1;
@@ -1075,6 +1108,94 @@ fn depth_probe() {
     }
 }
 
+/// Cases without a serde derive to compare with: types that can't be built or deserialized.
+fn check_special(ctx: &mut Ctx) {
+    use std::convert::Infallible;
+    ctx.registry.register::<Option<Infallible>>();
+    ctx.registry.register::<Vec<Infallible>>();
+    ctx.registry.register::<[Infallible; 0]>();
+    ctx.registry.register::<Void>();
+    ctx.registry.register::<Option<Void>>();
+    ctx.registry.register::<Vec<Void>>();
+    ctx.registry.register::<StaticStr>();
+
+    // (type, json, whether it should deserialize)
+    let cases: Vec<(&'static bevy_reflect2::Type, &str, bool)> = vec![
+        (<Option<Infallible>>::TYPE, "null", true),
+        (<Option<Infallible>>::TYPE, "1", false),
+        (<Option<Infallible>>::TYPE, "[]", false),
+        (<Vec<Infallible>>::TYPE, "[]", true),
+        (<Vec<Infallible>>::TYPE, "[null]", false),
+        (<Vec<Infallible>>::TYPE, "[1,2]", false),
+        (<[Infallible; 0]>::TYPE, "[]", true),
+        (Void::TYPE, "\"A\"", false),
+        (Void::TYPE, "{\"A\":1}", false),
+        (Void::TYPE, "null", false),
+        (<Option<Void>>::TYPE, "null", true),
+        (<Option<Void>>::TYPE, "1", false),
+        (<Vec<Void>>::TYPE, "[]", true),
+        (<Vec<Void>>::TYPE, "[1]", false),
+        (<Vec<Void>>::TYPE, "[null]", false),
+        (StaticStr::TYPE, "{\"s\":\"x\",\"n\":1}", false),
+        (StaticStr::TYPE, "[\"x\",1]", false),
+    ];
+    for (ty, json, should_succeed) in cases {
+        ctx.checks += 1;
+        let name = ty.type_path().short().to_string();
+        let run = |ctx: &Ctx| {
+            let before = LIVE.load(Ordering::Relaxed);
+            let result = catch(|| {
+                let mut de = serde_json::Deserializer::from_str(json);
+                TypedReflectDeserializer::new(ty, &ctx.registry)
+                    .deserialize(&mut de)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            });
+            let kept = match &result {
+                Ok(Err(s)) | Err(s) => isize::from(s.capacity() > 0),
+                Ok(Ok(())) => 0,
+            };
+            (result, LIVE.load(Ordering::Relaxed) - before - kept)
+        };
+        let (mut result, mut delta) = run(ctx);
+        if delta > 0 {
+            (result, delta) = run(ctx);
+        }
+        if delta > 0 {
+            ctx.report(format!("{name}: SPECIAL LEAK on {json}"), &name, Fmt::Json, json.as_bytes(), format!("leaked {delta}"));
+        }
+        match result {
+            Err(message) => ctx.report(format!("{name}: SPECIAL PANIC on {json}"), &name, Fmt::Json, json.as_bytes(), message),
+            Ok(Ok(())) if !should_succeed => ctx.report(format!("{name}: SPECIAL accepts {json}"), &name, Fmt::Json, json.as_bytes(), String::new()),
+            Ok(Err(message)) if should_succeed => ctx.report(format!("{name}: SPECIAL rejects {json}"), &name, Fmt::Json, json.as_bytes(), message),
+            _ => {}
+        }
+    }
+
+    // Serializing the values that exist
+    let none: Option<Infallible> = None;
+    let nothing: Vec<Infallible> = Vec::new();
+    let nothing_void: Vec<Void> = Vec::new();
+    let none_void: Option<Void> = None;
+    let leaked: &'static str = Box::leak(String::from("static").into_boxed_str());
+    let static_str = StaticStr { s: leaked, n: 3 };
+    let values: Vec<(&dyn Reflect, &str)> = vec![
+        (&none, "null"),
+        (&nothing, "[]"),
+        (&nothing_void, "[]"),
+        (&none_void, "null"),
+        (&static_str, "{\"s\":\"static\",\"n\":3}"),
+    ];
+    for (value, expected) in values {
+        ctx.checks += 1;
+        let name = value.ty().type_path().short().to_string();
+        match catch(|| serde_json::to_string(&TypedReflectSerializer::new(value, &ctx.registry))) {
+            Ok(Ok(json)) if json == expected => {}
+            other => ctx.report(format!("{name}: SPECIAL serialization"), &name, Fmt::Json, b"", format!("{other:?}")),
+        }
+    }
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         if CATCH_DEPTH.with(|d| d.get()) == 0 {
@@ -1110,12 +1231,16 @@ fn main() {
         Unit, Newtype, Pair, Named, Shape, Nums, Zst, WithIgnored, WithIgnoredVariant, Tree, Boxed,
         Nested, EnumOfStructs, Wide, Shared, Phantom, BigTuple, Zsts, Generic<String>,
         Generic<Option<String>>, Holder, Checked, Raw, RawVariant, NewtypeIgnored, NewtypeIgnoredVariant, StrMap, VecSet,
-        Collections
+        Collections, U32Map, I128Map, CharMap, BoolMap, ColorMap, PairMap, OptionMap, Color, Aligned64, AlignedZst, PaddedC, ReprU8, ReprI8, ReprC, ReprU64, Niche, BoolNiche, MultiData,
+        NestedPointers, EmptyVariants, EmptyStructs, Uninhabited, Ünï, Ö, ConstGeneric<0>,
+        ConstGeneric<3>, ConstGeneric<32>, BigArrays, UsesLookalike, lookalike::Option<String>,
+        Generic3<String, Option<(u8, [String; 2])>, Vec<Option<Box<Shape>>>>, crate::wide::WideEnum
     );
     if concurrent > 0 {
         std::process::exit(if run_concurrent(&registry, concurrent, seed) { 0 } else { 1 });
     }
     let mut ctx = Ctx { in_sparse: false, registry, sparse: TypeRegistry::empty(), findings: BTreeMap::new(), checks: 0 };
+    check_special(&mut ctx);
     let trace = std::env::var("FUZZ_TRACE").ok();
 
     for i in start..start + iters {
@@ -1131,7 +1256,11 @@ fn main() {
             &mut ctx, &mut rng, Unit, Newtype, Pair, Named, Shape, Nums, Zst, WithIgnored,
             WithIgnoredVariant, Tree, Boxed, Nested, EnumOfStructs, Wide, Shared, Phantom, BigTuple,
             Zsts, Generic<String>, Generic<Option<String>>, Holder, Raw, RawVariant, NewtypeIgnored,
-            NewtypeIgnoredVariant, StrMap, VecSet, Collections
+            NewtypeIgnoredVariant, StrMap, VecSet, Collections, U32Map, I128Map, CharMap, BoolMap, ColorMap, PairMap, OptionMap,
+            Aligned64, AlignedZst, PaddedC, ReprU8, ReprI8, ReprC, ReprU64, Niche, BoolNiche, MultiData,
+        NestedPointers, EmptyVariants, EmptyStructs, Uninhabited, Ünï, Ö, ConstGeneric<0>,
+        ConstGeneric<3>, ConstGeneric<32>, BigArrays, UsesLookalike, lookalike::Option<String>,
+        Generic3<String, Option<(u8, [String; 2])>, Vec<Option<Box<Shape>>>>, crate::wide::WideEnum
         );
         fuzz_dynamic(&mut ctx, &mut rng);
     }
