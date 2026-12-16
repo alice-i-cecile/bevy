@@ -380,6 +380,13 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
 /// move handler for components that have [`ComponentCloneBehavior::Default`] clone behavior.
 ///
 /// Note that moving components still triggers `on_remove` hooks/observers on source entity and `on_insert`/`on_add` hooks/observers on the target entity.
+///
+/// TODO(ALICE): DOCUMENT RELATIONSHIPS WHEN MOVING:
+/// - MOVING A RELATIONSHIPTARGET RETARGETS ALL OF ITS SOURCES TO THE NEW ENTITY IN ONE OPERATION, KEEPING THEIR DATA
+///   (SEE `World::retarget_related`). MOVING A TARGET ONTO ONE OF ITS OWN SOURCES DETACHES THAT SOURCE WITH A WARNING.
+/// - CLONED (NON-BITWISE) COMPONENTS ARE REMOVED FROM THE SOURCE ENTITIES ONLY AFTER EVERY LINKED CLONE IS WRITTEN,
+///   SO OBSERVERS MAY SEE BOTH THE ORIGINAL AND THE CLONE RELATED DURING A MOVE.
+/// - LINKED CLONES WHOSE RELATIONSHIP IS FILTERED OUT ARE NOT LISTED BY THE CLONED TARGET.
 #[derive(Default)]
 pub struct EntityCloner {
     filter: EntityClonerFilter,

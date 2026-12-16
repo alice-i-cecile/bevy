@@ -32,9 +32,13 @@ use alloc::vec::Vec;
 ///
 /// A [`Relationship`] may only be one-to-many (or one-to-one): an [`Entity`] may point to at most one [`Entity`] through the [`Relationship`] component.
 ///
-/// The [`Relationship`] component is the "source of truth" and the [`RelationshipTarget`] component reflects that source of truth. When a [`Relationship`]
-/// component is inserted on an [`Entity`], the corresponding [`RelationshipTarget`] component is immediately inserted on the target component if it does
-/// not already exist, and the "source" entity is automatically added to the [`RelationshipTarget`] collection.
+/// TODO(ALICE): REWRITE THIS PARAGRAPH. BOTH SIDES ARE NOW KEPT IN SYNC AS ONE OPERATION:
+/// - INSERTING OR REMOVING A RELATIONSHIP UPDATES THE TARGET'S COLLECTION (INSERTING/REMOVING THE TARGET COMPONENT AS NEEDED)
+///   BEFORE ANY HOOK OR OBSERVER RUNS. DISCARD/REMOVE OBSERVERS SEE THE OLD STATE, ADD/INSERT OBSERVERS SEE THE NEW STATE.
+/// - INSERTING A RELATIONSHIPTARGET IS ALSO AUTHORITATIVE: IT RELATES THE LISTED SOURCES AND UNRELATES THE OTHERS, KEEPING ORDER.
+/// - INVALID RELATIONSHIPS (MISSING TARGET, DISALLOWED SELF-REFERENCE) ARE NOT INSERTED; A WARNING IS LOGGED.
+/// - RELATIONSHIP COMPONENTS ARE IMMUTABLE AND CANNOT BE CHANGED THROUGH `modify_component`; INSERT A NEW VALUE INSTEAD.
+/// - LINK TO `World::retarget_related` AND THE RELATED METHODS ON `EntityWorldMut`.
 ///
 /// A common example of a [`Relationship`] is the parent / child relationship. Bevy ECS includes a canonical form of this via the [`ChildOf`](crate::hierarchy::ChildOf)
 /// [`Relationship`] and the [`Children`](crate::hierarchy::Children) [`RelationshipTarget`].
@@ -184,8 +188,8 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
     /// Creates a new [`RelationshipTarget`] from the given [`RelationshipTarget::Collection`].
     ///
     /// # Warning
-    /// This should generally not be called by user code, as constructing the internal collection could invalidate the relationship.
-    /// The collection should not contain duplicates.
+    /// TODO(ALICE): REWRITE. INSERTING THE RESULT IS SAFE: IT SETS THE TARGET'S SOURCES (SEE [`RelationshipTarget`]) AND DUPLICATES ARE REMOVED.
+    /// ONLY MUTATING AN EXISTING TARGET'S COLLECTION IN PLACE (`collection_mut_risky`) CAN STILL DESYNC A RELATIONSHIP.
     fn from_collection_risky(collection: Self::Collection) -> Self;
 
     /// Creates this [`RelationshipTarget`] with the given pre-allocated entity capacity.

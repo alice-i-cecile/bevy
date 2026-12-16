@@ -310,6 +310,8 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 });
                 entity.insert(component);
             },
+            // TODO(ALICE): DOCUMENT ON `ReflectComponent::apply`: APPLYING TO A RELATIONSHIPTARGET MUTATES ITS COLLECTION
+            // IN PLACE AND CAN DESYNC THE RELATIONSHIP; USE `apply_or_insert_mapped`/`insert`, WHICH KEEP IT IN SYNC.
             apply: |mut entity, reflected_component| {
                 if !C::Mutability::MUTABLE {
                     let name = DebugName::type_name::<C>();
