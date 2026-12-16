@@ -1380,42 +1380,55 @@ pub fn process_remote_mutate_components_request(
             BrpError::component_error(anyhow!("Unknown component type: `{}`", component))
         })?;
 
-    // Get the reflected representation of the component.
-    let mut reflected = component_type
-        .data::<ReflectComponent>()
-        .ok_or_else(|| {
-            BrpError::component_error(anyhow!("Component `{}` isn't registered", component))
-        })?
-        .reflect_mut(get_entity_mut(world, entity)?)
-        .ok_or_else(|| {
-            BrpError::component_error(anyhow!("Cannot reflect component `{}`", component))
-        })?;
+    let reflect_component = component_type.data::<ReflectComponent>().ok_or_else(|| {
+        BrpError::component_error(anyhow!("Component `{}` isn't registered", component))
+    })?;
 
-    // Get the type of the field in the component that is to be
-    // mutated.
-    let value_type: &TypeRegistration = type_registry
-        .get_with_type_path(
-            reflected
-                .reflect_path(path.as_str())
-                .map_err(BrpError::component_error)?
-                .reflect_type_path(),
-        )
-        .ok_or_else(|| {
-            BrpError::component_error(anyhow!("Unknown component field type: `{}`", component))
-        })?;
+    // Immutable and relationship components are copied, edited and reinserted, keeping relationships in sync.
+    let mut result = Ok(());
+    let present = reflect_component.modify(
+        &mut get_entity_mut(world, entity)?,
+        &type_registry,
+        |reflected| {
+            result = (|| {
+                // Get the type of the field in the component that is to be mutated.
+                let value_type: &TypeRegistration = type_registry
+                    .get_with_type_path(
+                        reflected
+                            .reflect_path(path.as_str())
+                            .map_err(BrpError::component_error)?
+                            .reflect_type_path(),
+                    )
+                    .ok_or_else(|| {
+                        BrpError::component_error(anyhow!(
+                            "Unknown component field type: `{}`",
+                            component
+                        ))
+                    })?;
 
-    // Get the reflected representation of the value to be inserted
-    // into the component.
-    let value: Box<dyn PartialReflect> = TypedReflectDeserializer::new(value_type, &type_registry)
-        .deserialize(&value)
-        .map_err(BrpError::component_error)?;
+                // Get the reflected representation of the value to be inserted into the component.
+                let value: Box<dyn PartialReflect> =
+                    TypedReflectDeserializer::new(value_type, &type_registry)
+                        .deserialize(&value)
+                        .map_err(BrpError::component_error)?;
 
-    // Apply the mutation.
-    reflected
-        .reflect_path_mut(path.as_str())
-        .map_err(BrpError::component_error)?
-        .try_apply(value.as_ref())
-        .map_err(BrpError::component_error)?;
+                // Apply the mutation.
+                reflected
+                    .reflect_path_mut(path.as_str())
+                    .map_err(BrpError::component_error)?
+                    .try_apply(value.as_ref())
+                    .map_err(BrpError::component_error)
+            })();
+            result.is_ok()
+        },
+    );
+    if !present {
+        return Err(BrpError::component_error(anyhow!(
+            "Cannot reflect component `{}`",
+            component
+        )));
+    }
+    result?;
 
     Ok(Value::Null)
 }

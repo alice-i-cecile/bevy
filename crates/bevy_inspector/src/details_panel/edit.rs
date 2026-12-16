@@ -12,8 +12,6 @@ use bevy_color::{
     Oklaba, Oklcha, Srgba, Xyza,
 };
 use bevy_ecs::{
-    change_detection::DetectChangesMut,
-    component::ComponentInfo,
     entity::Entity,
     event::EntityEvent,
     observer::On,
@@ -343,56 +341,60 @@ fn write_field_edit(world: &mut World, edit: &FieldEdit) {
     }
     let id = world.components().get_id(registration.type_id());
     let info = id.and_then(|id| world.components().get_info(id));
-    let mutable = info.map(ComponentInfo::mutable);
-    if mutable == Some(false) {
+    // Relationships are immutable, but editing them reinserts them, keeping both sides in sync.
+    let is_relationship = info.is_some_and(|info| info.relationship_accessor().is_some());
+    if info.is_some_and(|info| !info.mutable()) && !is_relationship {
         warn!("`{}` is immutable and cannot be edited", edit.component);
         return;
     }
-    if info.is_some_and(|info| info.relationship_accessor().is_some()) {
-        warn!(
-            "`{}` is part of a relationship and cannot be edited in place",
-            edit.component
-        );
-        return;
-    }
 
-    let component =
-        mutable.and_then(|_| reflect_component.reflect_mut(world.entity_mut(edit.entity)));
-    let Some(mut component) = component else {
+    // Relationship components are copied, edited and reinserted, keeping relationships in sync.
+    let mut read_only = false;
+    let mut outcome = None;
+    let present =
+        reflect_component.modify(&mut world.entity_mut(edit.entity), &registry, |component| {
+            let annotations =
+                walk_entries(component.as_partial_reflect(), &registry, Some(&edit.path))
+                    .into_iter()
+                    .find(|entry| entry.path == edit.path)
+                    .map(|entry| entry.annotations)
+                    .unwrap_or_default();
+            if annotations.read_only {
+                read_only = true;
+                return false;
+            }
+            let value = clamp_to_range(&edit.value, annotations.range.as_ref());
+            let field = if edit.path.is_empty() {
+                Ok(component.as_partial_reflect_mut())
+            } else {
+                component.reflect_path_mut(edit.path.as_str())
+            };
+            let result = match field {
+                Ok(field) => {
+                    let write = write_field_value(field, &value, &registry);
+                    let held = write != FieldWrite::Rejected && holds_value(field, &edit.value);
+                    let typing_a_char = matches!(edit.value, FieldValue::Text(_))
+                        && field.try_downcast_ref::<char>().is_some();
+                    (write, held, typing_a_char)
+                }
+                Err(_) => (FieldWrite::Rejected, false, false),
+            };
+            outcome = Some(result);
+            result.0 == FieldWrite::Written
+        });
+    if !present {
         warn!("`{}` is no longer on the entity", edit.component);
         refresh_details_panel(world);
         return;
-    };
-
-    let annotations = walk_entries(component.as_partial_reflect(), &registry, Some(&edit.path))
-        .into_iter()
-        .find(|entry| entry.path == edit.path)
-        .map(|entry| entry.annotations)
-        .unwrap_or_default();
-    if annotations.read_only {
+    }
+    if read_only {
         warn!("`{}` at `{}` is read-only", edit.component, edit.path);
         return;
     }
-    let value = clamp_to_range(&edit.value, annotations.range.as_ref());
-
-    let target = component.bypass_change_detection();
-    let field = if edit.path.is_empty() {
-        Ok(target.as_partial_reflect_mut())
-    } else {
-        target.reflect_path_mut(edit.path.as_str())
-    };
-    let (write, held, typing_a_char) = match field {
-        Ok(field) => {
-            let write = write_field_value(field, &value, &registry);
-            let held = write != FieldWrite::Rejected && holds_value(field, &edit.value);
-            let typing_a_char = matches!(edit.value, FieldValue::Text(_))
-                && field.try_downcast_ref::<char>().is_some();
-            (write, held, typing_a_char)
-        }
-        Err(_) => (FieldWrite::Rejected, false, false),
+    let Some((write, held, typing_a_char)) = outcome else {
+        return;
     };
     if write == FieldWrite::Written {
-        component.set_changed();
         if let Some(id) = id {
             record_inspector_write(
                 world,

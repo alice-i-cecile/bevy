@@ -58,6 +58,7 @@
 //! [`get_type_registration`]: bevy_reflect::GetTypeRegistration::get_type_registration
 
 use super::from_reflect_with_fallback;
+use crate::change_detection::DetectChangesMut;
 use crate::{
     change_detection::Mut,
     component::{ComponentId, ComponentMutability},
@@ -106,6 +107,9 @@ pub struct ReflectComponentFns {
     pub insert: fn(&mut EntityWorldMut, &dyn PartialReflect, &TypeRegistry),
     /// Function pointer implementing [`ReflectComponent::apply()`].
     pub apply: fn(EntityMut, &dyn PartialReflect),
+    /// Function pointer implementing [`ReflectComponent::modify()`].
+    pub modify:
+        fn(&mut EntityWorldMut, &TypeRegistry, &mut dyn FnMut(&mut dyn Reflect) -> bool) -> bool,
     /// Function pointer implementing [`ReflectComponent::apply_or_insert_mapped()`].
     pub apply_or_insert_mapped:
         fn(&mut EntityWorldMut, &dyn PartialReflect, &TypeRegistry, &mut dyn EntityMapper),
@@ -166,6 +170,26 @@ impl ReflectComponent {
     /// components are never modified in place: this logs a warning and does nothing. Insert a new value instead.
     pub fn apply<'a>(&self, entity: impl Into<EntityMut<'a>>, component: &dyn PartialReflect) {
         (self.0.apply)(entity.into(), component);
+    }
+
+    /// Modifies the value of this [`Component`] type on the entity through reflection.
+    ///
+    /// `f` edits the value and returns whether it changed it. Returns `false` if the entity does not have this component.
+    ///
+    /// Mutable components are edited in place. Immutable components, including
+    /// [`Relationship`](crate::relationship::Relationship) and [`RelationshipTarget`](crate::relationship::RelationshipTarget)
+    /// components, are copied, edited, then inserted if changed, so their hooks run and relationships stay in sync.
+    pub fn modify(
+        &self,
+        entity: &mut EntityWorldMut,
+        registry: &TypeRegistry,
+        f: impl FnOnce(&mut dyn Reflect) -> bool,
+    ) -> bool {
+        let mut f = Some(f);
+        (self.0.modify)(entity, registry, &mut |value| {
+            // Called at most once.
+            (f.take().unwrap())(value)
+        })
     }
 
     /// Uses reflection to set the value of this [`Component`] type in the entity to the given value or insert a new one if it does not exist.
@@ -348,6 +372,40 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 let mut component = unsafe { entity.get_mut_assume_mutable::<C>() }.unwrap();
                 component.apply(reflected_component);
             },
+            modify: |entity, registry, f| {
+                let edits_in_place = C::Mutability::MUTABLE && C::relationship_accessor().is_none();
+                if edits_in_place {
+                    // SAFETY: guard ensures `C` is a mutable component
+                    let Some(mut component) = (unsafe { entity.get_mut_assume_mutable::<C>() })
+                    else {
+                        return false;
+                    };
+                    if f(component.bypass_change_detection()) {
+                        component.set_changed();
+                    }
+                    return true;
+                }
+                let Some(current) = entity.get::<C>().map(PartialReflect::to_dynamic) else {
+                    return false;
+                };
+                let current = match current {
+                    Ok(current) => current,
+                    Err(error) => {
+                        warn!(
+                            "Cannot modify component {} through reflection: {error}",
+                            DebugName::type_name::<C>().shortname(),
+                        );
+                        return true;
+                    }
+                };
+                let mut component = entity.world_scope(|world| {
+                    from_reflect_with_fallback::<C>(&*current, world, registry)
+                });
+                if f(&mut component) {
+                    entity.insert(component);
+                }
+                true
+            },
             apply_or_insert_mapped: |entity, reflected_component, registry, mut mapper| {
                 // Relationships are kept in sync on insertion, so they are never modified in place.
                 let is_relationship = entity
@@ -475,5 +533,81 @@ mod tests {
         assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b]);
         assert!(!world.entity(a).contains::<ChildOf>());
         assert_eq!(world.entity(b).get::<ChildOf>().unwrap().parent(), parent);
+    }
+
+    #[test]
+    fn modify_keeps_relationships_in_sync() {
+        use bevy_reflect::GetPath;
+
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(parent)).id();
+        let registry = AppTypeRegistry::default();
+        registry.write().register::<ChildOf>();
+        registry.write().register::<Children>();
+        let reflect_child_of = <ReflectComponent as CreateTypeData<ChildOf>>::create_type_data(());
+
+        let present =
+            reflect_child_of.modify(&mut world.entity_mut(child), &registry.read(), |child_of| {
+                *child_of.path_mut::<Entity>(".0").unwrap() = other;
+                true
+            });
+
+        assert!(present);
+        assert_eq!(
+            world.entity(child).get::<ChildOf>().unwrap().parent(),
+            other
+        );
+        assert!(!world.entity(parent).contains::<Children>());
+        assert_eq!(&**world.entity(other).get::<Children>().unwrap(), &[child]);
+
+        // Missing components are reported, and declining a change writes nothing.
+        assert!(!reflect_child_of.modify(&mut world.entity_mut(parent), &registry.read(), |_| true));
+        let tick = world.change_tick();
+        world.increment_change_tick();
+        reflect_child_of.modify(&mut world.entity_mut(child), &registry.read(), |_| false);
+        assert!(!world
+            .entity(child)
+            .get_ref::<ChildOf>()
+            .unwrap()
+            .last_changed()
+            .is_newer_than(tick, world.change_tick()));
+    }
+
+    #[test]
+    fn modify_edits_mutable_components_in_place_and_reinserts_immutable_ones() {
+        use bevy_reflect::{GetPath, Reflect};
+
+        #[derive(Component, Reflect)]
+        struct Mutable(u8);
+
+        #[derive(Component, Reflect)]
+        #[component(immutable)]
+        struct Immutable(u8);
+
+        let mut world = World::new();
+        let e = world.spawn((Mutable(1), Immutable(1))).id();
+        let registry = AppTypeRegistry::default();
+        registry.write().register::<Immutable>();
+        let reflect_mutable = <ReflectComponent as CreateTypeData<Mutable>>::create_type_data(());
+        let reflect_immutable =
+            <ReflectComponent as CreateTypeData<Immutable>>::create_type_data(());
+        let inserted = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let i = inserted.clone();
+        world.add_observer(move |_: On<Insert<Immutable>>| {
+            i.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        });
+
+        for reflect in [&reflect_mutable, &reflect_immutable] {
+            reflect.modify(&mut world.entity_mut(e), &registry.read(), |value| {
+                *value.path_mut::<u8>(".0").unwrap() = 2;
+                true
+            });
+        }
+
+        assert_eq!(world.entity(e).get::<Mutable>().unwrap().0, 2);
+        assert_eq!(world.entity(e).get::<Immutable>().unwrap().0, 2);
+        assert_eq!(inserted.load(core::sync::atomic::Ordering::Relaxed), 1);
     }
 }
