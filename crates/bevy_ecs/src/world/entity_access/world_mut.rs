@@ -1459,35 +1459,32 @@ impl<'w> EntityWorldMut<'w> {
         component_ids: &[ComponentId],
         caller: MaybeLocation,
     ) -> bool {
+        fn related(world: &World, id: ComponentId) -> bool {
+            world
+                .components()
+                .get_info(id)
+                .is_some_and(|info| info.relationship_accessor().is_some())
+        }
         let archetype = self.archetype();
-        if !archetype.has_relationships() {
+        if !(archetype.has_relationships()
+            && component_ids
+                .iter()
+                .any(|&id| archetype.contains(id) && related(self.world, id)))
+        {
             return false;
         }
-        let components = self.world.components();
-        // Each present component, and whether it is part of a relationship.
-        let present: SmallVec<[(ComponentId, bool); 4]> = component_ids
-            .iter()
-            .filter(|&&id| archetype.contains(id))
-            .map(|&id| {
-                let related = components
-                    .get_info(id)
-                    .is_some_and(|info| info.relationship_accessor().is_some());
-                (id, related)
-            })
-            .collect();
-        if !present.iter().any(|&(_, related)| related) {
-            return false;
-        }
+        let archetype_id = archetype.id();
         let entity = self.entity;
         let mut changes = Changeset::new_in(self.world, caller);
+        let archetype = &self.world.archetypes[archetype_id];
         // Relationships alone are removed compactly; any other component makes this an ordinary record.
-        for &(id, related) in &present {
-            if related {
+        for &id in component_ids {
+            if archetype.contains(id) && related(self.world, id) {
                 changes.remove_relationship(entity, id);
             }
         }
-        for &(id, related) in &present {
-            if !related {
+        for &id in component_ids {
+            if archetype.contains(id) && !related(self.world, id) {
                 changes.remove_by_id(entity, id);
             }
         }
