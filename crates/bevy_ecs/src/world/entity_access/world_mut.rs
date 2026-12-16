@@ -1905,6 +1905,8 @@ impl<'w> EntityWorldMut<'w> {
         let linked = linked_subtree(self.world, self.entity);
         let mut despawning: EntityHashSet = linked.iter().copied().collect();
         despawning.insert(self.entity);
+        // Despawning gives each entity a new generation, which is what gets freed.
+        let mut despawned = Vec::with_capacity(linked.len());
         for &entity in linked.iter().rev() {
             let Ok(location) = self.world.entities().get_spawned(entity) else {
                 continue;
@@ -1918,9 +1920,10 @@ impl<'w> EntityWorldMut<'w> {
                 linked.trigger_before_despawn(caller);
                 linked.despawn_no_free_no_flush_untriggered(caller);
             }
+            despawned.push(linked.entity);
         }
         self.world.commands().queue(move |world: &mut World| {
-            for entity in linked {
+            for entity in despawned {
                 // A command may have respawned the entity; only free it if it is still empty.
                 if let Ok(None) = world.entities.get(entity) {
                     world.entity_allocator.free(entity);

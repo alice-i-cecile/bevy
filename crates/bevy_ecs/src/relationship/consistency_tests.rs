@@ -391,3 +391,16 @@ fn invalid_required_relationships_are_never_added() {
     assert!(!world.entity(fan).contains::<Likes>());
     assert!(!world.entity(other_fan).contains::<Likes>());
 }
+
+#[test]
+fn linked_despawn_frees_entities() {
+    let mut world = World::new();
+    for _ in 0..1000 {
+        let parent = world.spawn_empty().id();
+        world.spawn(ChildOf(parent));
+        world.despawn(parent);
+    }
+    // Freed entities are reused, so indices stay small.
+    let last = world.spawn_empty().id();
+    assert!(last.index_u32() < 100, "{last} was never reused");
+}
