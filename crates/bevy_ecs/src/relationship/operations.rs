@@ -1841,7 +1841,9 @@ mod tests {
             remove: |ptr, source| {
                 // SAFETY: see above.
                 let sources = unsafe { ptr.deref_mut::<Vec<Entity>>() };
-                sources.retain(|&s| s != source);
+                if let Some(index) = sources.iter().position(|&s| s == source) {
+                    sources.remove(index);
+                }
             },
             // SAFETY: see above.
             clear: |ptr| unsafe { ptr.deref_mut::<Vec<Entity>>() }.clear(),
@@ -2052,6 +2054,15 @@ mod tests {
         assert_eq!(targets_of(&world, s), [a, b, c]);
         world.despawn(a);
         assert_eq!(targets_of(&world, s), [b, c]);
+        // Removing a target drops its edge alone; replacing the relationship sets every edge.
+        world.entity_mut(c).remove_by_id(liked_by);
+        assert_eq!(targets_of(&world, s), [b]);
+        // SAFETY: `likes` stores a `Vec<Entity>`.
+        OwningPtr::make(vec![c, b], |ptr| unsafe {
+            world.entity_mut(s).insert_by_id(likes, ptr);
+        });
+        assert_eq!(targets_of(&world, s), [c, b]);
+        assert_eq!(sources(&world, c, liked_by, &list), [s]);
         world.despawn(s);
         assert!(!world.entity(b).contains_id(liked_by));
     }

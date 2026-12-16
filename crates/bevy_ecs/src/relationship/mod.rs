@@ -675,15 +675,16 @@ impl RelationshipTargetCloneBehaviorHierarchy
 /// # Safety
 ///
 /// Passed to [`ComponentDescriptor::new_with_layout`](crate::component::ComponentDescriptor::new_with_layout), which requires:
-/// - `entity_field_offset` points to an [`Entity`] field within the relationship's layout.
-/// - `from` and [`RelationshipCollectionOps::from_entities`] pass the callback an [`OwningPtr`] to a value of the component's layout,
-///   whose drop function can drop it. `from` stores the given entity at `entity_field_offset`.
-/// - Every [`RelationshipCollectionOps`] function behaves as documented for a value of the target's layout,
+/// - For [`RelationshipTargetsAccess::Single`], `offset` points to an [`Entity`] field within the relationship's layout.
+/// - Every [`RelationshipCollectionOps`] function behaves as documented for a value of the layout of the component
+///   it describes (the relationship for [`RelationshipTargetsAccess::Many`], or the relationship target),
 ///   and does not panic: a panic midway through an edit leaves the relationship out of sync.
+/// - `from` and [`RelationshipCollectionOps::from_entities`] pass the callback an [`OwningPtr`] to a value of the component's layout,
+///   whose drop function can drop it.
 ///
 /// Breaking these is not undefined behavior, but leaves the relationship out of sync:
-/// - `from` and `from_entities` call the callback exactly once.
-/// - `len` matches the number of sources `for_each` yields, and `single` matches how `add` behaves.
+/// - `from` and `from_entities` call the callback exactly once, with a value pointing to (or listing) exactly the given entities.
+/// - `len` matches the number of entities `for_each` yields, and `single` matches how `add` behaves.
 /// - If `register_counterpart` is `None`, both components are registered before either is added to an entity.
 #[derive(Clone)]
 pub enum RelationshipAccessorInitializer {
@@ -801,11 +802,11 @@ impl RelationshipTargetsAccess {
 pub struct RelationshipCollectionOps {
     /// Calls the function with each listed entity, in order.
     ///
-    /// Dynamic equivalent of [`RelationshipTarget::iter`].
+    /// Dynamic equivalent of [`RelationshipTarget::iter`] and [`Relationship::iter_targets`].
     pub for_each: unsafe fn(Ptr<'_>, &mut dyn FnMut(Entity)),
     /// Returns the number of listed entities.
     ///
-    /// Dynamic equivalent of [`RelationshipTarget::len`].
+    /// Dynamic equivalent of [`RelationshipTarget::len`]. Only used for relationship targets.
     pub len: unsafe fn(Ptr<'_>) -> usize,
     /// Lists an entity that is not listed yet, after the others.
     ///
@@ -821,7 +822,8 @@ pub struct RelationshipCollectionOps {
     pub clear: unsafe fn(PtrMut<'_>),
     /// Creates a value of the component listing the given distinct entities, in order, and passes it to the callback.
     ///
-    /// Dynamic equivalent of [`RelationshipTarget::from_collection_risky`].
+    /// Dynamic equivalent of [`RelationshipTarget::from_collection_risky`]. Only used for relationship targets:
+    /// relationships are created with the `from` of their [`RelationshipAccessorInitializer`].
     pub from_entities: fn(&[Entity], &mut dyn FnMut(OwningPtr<'_>)),
     /// Whether the component lists at most one entity: listing another one replaces it.
     ///

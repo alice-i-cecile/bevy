@@ -1348,7 +1348,7 @@ pub(super) fn write_edges(
     id: ComponentId,
     access: RelationshipTargetsAccess,
     removes: &[Entity],
-    adds: &[Entity],
+    mut adds: &[Entity],
     caller: MaybeLocation,
 ) {
     match access {
@@ -1382,6 +1382,13 @@ pub(super) fn write_edges(
             unsafe {
                 for &target in removes {
                     (ops.remove)(relationship.value.reborrow(), target);
+                }
+                // A collection holding one target keeps the last one added.
+                if ops.single {
+                    if let Some(&target) = adds.last() {
+                        (ops.add)(relationship.value.reborrow(), target);
+                    }
+                    adds = &[];
                 }
                 // Collections that allow duplicates must not list a target twice.
                 let mut present: SmallVec<[Entity; 8]> = SmallVec::new();
@@ -1457,6 +1464,36 @@ mod tests {
         world.add_observer(move |on: On<Remove<C>>, mut log: ResMut<Log>| {
             log.0.push(format!("remove {name} {}", on.entity));
         });
+    }
+
+    #[test]
+    fn single_targets_keep_the_last_target_added() {
+        // An alias hides `Entity` from the derive: the relationship holds one target through collection operations.
+        type Leader = Entity;
+
+        #[derive(Component)]
+        #[relationship(relationship_target = Followers)]
+        struct Follows(Leader);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Follows)]
+        struct Followers(Vec<Entity>);
+
+        let mut world = World::new();
+        let [x, y] = core::array::from_fn(|_| world.spawn_empty().id());
+        let s = world.spawn(Follows(x)).id();
+        let id = world.component_id::<Follows>().unwrap();
+        let access = super::targets_access(&world, id);
+        assert!(matches!(access, super::RelationshipTargetsAccess::Many(_)));
+        super::write_edges(
+            world.entity_mut(s).into(),
+            id,
+            access,
+            &[],
+            &[y, x],
+            MaybeLocation::caller(),
+        );
+        assert_eq!(world.get::<Follows>(s).unwrap().0, x);
     }
 
     #[test]
