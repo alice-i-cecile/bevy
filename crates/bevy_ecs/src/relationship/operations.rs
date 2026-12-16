@@ -379,11 +379,15 @@ mod tests {
         world
             .entity_mut(parent)
             .add_related::<ChildOf>(&[a, b, a])?;
-        // Already related sources stay in place, others are appended in order.
+        // Already related sources stay in place, untouched; others are appended in order.
+        let inserted = Arc::new(Mutex::new(Vec::new()));
+        let i = inserted.clone();
+        world.add_observer(move |on: On<Insert<ChildOf>>| i.lock().unwrap().push(on.entity));
         world
             .entity_mut(parent)
             .add_related::<ChildOf>(&[c, a, c])?;
         assert_eq!(&**world.get::<Children>(parent).unwrap(), &[a, b, c]);
+        assert_eq!(*inserted.lock().unwrap(), vec![c]);
         assert!(!world.entity(other).contains::<Children>());
 
         // Sources related elsewhere, or listed twice, are left alone.
