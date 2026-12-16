@@ -37,6 +37,64 @@ impl<'w> EntityWorldMut<'w> {
         self
     }
 
+    /// Relates this entity to `target` through `R`.
+    ///
+    /// TODO(ALICE): NAME TO BIKESHED. THE SOURCE-SIDE COUNTERPART OF `add_related`, SAME FOR EVERY RELATIONSHIP:
+    /// A RELATIONSHIP TO AT MOST ONE ENTITY (LIKE `ChildOf`) LEAVES ITS PREVIOUS TARGET, ONE TO MANY ENTITIES KEEPS ITS OTHER TARGETS.
+    /// ATOMIC; OTHER DATA IN `R` IS KEPT.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if `target` does not exist,
+    /// or if this entity would be related to itself.
+    #[track_caller]
+    pub fn relate<R: Relationship>(
+        &mut self,
+        target: Entity,
+    ) -> Result<&mut Self, RelationshipError> {
+        let source = self.id();
+        let caller = MaybeLocation::caller();
+        self.world_scope(|world| {
+            world.edit_related::<R>(
+                target,
+                RelatedEdit {
+                    add: &[source],
+                    ..Default::default()
+                },
+                caller,
+            )
+        })?;
+        Ok(self)
+    }
+
+    /// Stops relating this entity to `target` through `R`. Does nothing if it is not related to it.
+    ///
+    /// TODO(ALICE): NAME TO BIKESHED. THE SOURCE-SIDE COUNTERPART OF `remove_related`, SAME FOR EVERY RELATIONSHIP:
+    /// `R` IS REMOVED ONCE IT POINTS TO NOTHING. ATOMIC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if `target` does not exist.
+    #[track_caller]
+    pub fn unrelate<R: Relationship>(
+        &mut self,
+        target: Entity,
+    ) -> Result<&mut Self, RelationshipError> {
+        let source = self.id();
+        let caller = MaybeLocation::caller();
+        self.world_scope(|world| {
+            world.edit_related::<R>(
+                target,
+                RelatedEdit {
+                    remove: &[source],
+                    ..Default::default()
+                },
+                caller,
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Relates the given entities to this entity with the relation `R`.
     ///
     /// See [`add_one_related`](Self::add_one_related) if you want relate only one entity.

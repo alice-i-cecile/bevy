@@ -17,7 +17,7 @@ pub use relationship_query::*;
 pub use relationship_source_collection::*;
 
 use crate::{
-    change_detection::MaybeLocation,
+    change_detection::{DetectChangesMut, MaybeLocation},
     component::{
         Component, ComponentCloneBehavior, ComponentId, Components, ComponentsRegistrator, Mutable,
     },
@@ -132,23 +132,50 @@ pub trait Relationship: Component + Sized {
     /// points to itself.
     const ALLOW_SELF_REFERENTIAL: bool = false;
 
-    /// Gets the [`Entity`] ID of the related entity.
-    fn get(&self) -> Entity;
+    /// The entities this relationship points to: an [`Entity`] for at most one target,
+    /// or any other [`RelationshipSourceCollection`] for many.
+    type Targets: RelationshipSourceCollection;
 
-    /// Creates this [`Relationship`] from the given `entity`.
-    fn from(entity: Entity) -> Self;
+    /// Returns the entities this relationship points to.
+    fn targets(&self) -> &Self::Targets;
 
-    /// Changes the current [`Entity`] ID of the entity containing the [`RelationshipTarget`] to another one.
+    /// Returns the entities this relationship points to, for editing in place.
     ///
-    /// This is useful for updating the relationship without overwriting other fields stored in `Self`.
+    /// # Warning
+    ///
+    /// This should generally not be called by user code: the [`RelationshipTarget`]s of the
+    /// affected entities are not updated.
+    fn targets_mut_risky(&mut self) -> &mut Self::Targets;
+
+    /// Creates this [`Relationship`] pointing to `targets`.
+    fn from_targets(targets: Self::Targets) -> Self;
+
+    /// TODO(ALICE): DECIDE WHETHER TO KEEP. SINGLE-TARGET CONVENIENCE FROM MAIN: THE FIRST TARGET, OR `Entity::PLACEHOLDER` IF THERE IS NONE.
+    #[inline]
+    fn get(&self) -> Entity {
+        self.targets().iter().next().unwrap_or(Entity::PLACEHOLDER)
+    }
+
+    /// Creates this [`Relationship`] pointing to `entity` alone.
+    #[inline]
+    fn from(entity: Entity) -> Self {
+        let mut targets = Self::Targets::with_capacity(1);
+        targets.add(entity);
+        Self::from_targets(targets)
+    }
+
+    /// TODO(ALICE): DECIDE WHETHER TO KEEP. MAKES THIS RELATIONSHIP POINT TO `entity` ALONE, KEEPING ITS OTHER FIELDS.
     ///
     /// # Warning
     ///
     /// This should generally not be called by user code: the [`RelationshipTarget`] of the previous
     /// and new related entities are not updated.
-    ///
-    /// Prefer to use regular means of insertions when possible.
-    fn set_risky(&mut self, entity: Entity);
+    #[inline]
+    fn set_risky(&mut self, entity: Entity) {
+        let targets = self.targets_mut_risky();
+        targets.clear();
+        targets.add(entity);
+    }
 }
 
 /// The iterator type for the source entities in a [`RelationshipTarget`] collection,
@@ -470,22 +497,8 @@ pub(crate) fn attach_sources(
     id: ComponentId,
     sources: &[Entity],
 ) {
-    let Some(&RelationshipAccessor::Relationship { from, .. }) = world
-        .components()
-        .get_info(id)
-        .and_then(|info| info.relationship_accessor())
-    else {
-        unreachable!("relationship accessors are registered in pairs");
-    };
     for &source in sources {
-        if world.get_by_id(source, id).is_some() {
-            changes.retarget_relationship(world, source, id, target);
-        } else {
-            from(target, &mut |ptr| {
-                // SAFETY: `ptr` is the component `id`, built by its own accessor.
-                unsafe { changes.insert_relationship(world, source, id, ptr) };
-            });
-        }
+        changes.add_edge(world, source, id, target);
     }
 }
 
@@ -518,13 +531,6 @@ pub(crate) fn edit_inserted(
             }
         }
     });
-}
-
-/// Returns true if `R`'s targets can each list any number of sources: adding a source never evicts another.
-pub(crate) fn holds_many<R: Relationship>() -> bool {
-    let mut sources = <R::RelationshipTarget as RelationshipTarget>::Collection::with_capacity(1);
-    sources.add(Entity::from_raw_u32(0).unwrap());
-    sources.source_to_remove_before_add().is_none()
 }
 
 /// The "clone behavior" for [`RelationshipTarget`]. The [`RelationshipTarget`] will be populated with the proper components
@@ -696,10 +702,10 @@ impl RelationshipTargetCloneBehaviorHierarchy
 pub enum RelationshipAccessorInitializer {
     /// Describes a [`Relationship`] component.
     Relationship {
-        /// Offset of the field containing [`Entity`] from the base of the component.
+        /// How the entities this relationship points to are stored.
         ///
-        /// Dynamic equivalent of [`Relationship::get`].
-        entity_field_offset: usize,
+        /// Dynamic equivalent of [`Relationship::targets`].
+        targets: RelationshipTargetsAccess,
         /// Value of [`RelationshipTarget::LINKED_SPAWN`] for the [`Relationship::RelationshipTarget`] of this [`Relationship`].
         linked_spawn: bool,
         /// Value of [`Relationship::ALLOW_SELF_REFERENTIAL`] of this [`Relationship`].
@@ -728,6 +734,166 @@ pub enum RelationshipAccessorInitializer {
         /// Type-erased operations on this [`RelationshipTarget`].
         ops: RelationshipCollectionOps,
     },
+}
+
+/// Returns true if `R` points to at most one entity: adding a target replaces the previous one.
+pub(crate) fn points_to_one<R: Relationship>() -> bool {
+    let mut targets = R::Targets::with_capacity(1);
+    targets.add(Entity::from_raw_u32(0).unwrap());
+    targets.source_to_remove_before_add().is_some()
+}
+
+/// Returns true if `R`'s targets can each list any number of sources: adding a source never evicts another.
+pub(crate) fn holds_many<R: Relationship>() -> bool {
+    let mut sources = <R::RelationshipTarget as RelationshipTarget>::Collection::with_capacity(1);
+    sources.add(Entity::from_raw_u32(0).unwrap());
+    sources.source_to_remove_before_add().is_none()
+}
+
+/// How a [`Relationship`] stores the entities it points to, for type-erased access.
+#[derive(Clone, Copy, Debug)]
+pub enum RelationshipTargetsAccess {
+    /// At most one target, stored in an [`Entity`] field at `offset` from the base of the component.
+    /// [`Entity::PLACEHOLDER`] means no target.
+    Single {
+        /// Offset of the [`Entity`] field, obtained with [`core::mem::offset_of`].
+        offset: usize,
+    },
+    /// Any number of targets, accessed through typed operations.
+    Many(RelationshipOps),
+}
+
+impl RelationshipTargetsAccess {
+    /// Calls `f` with each entity the relationship at `ptr` points to.
+    ///
+    /// # Safety
+    /// `ptr` must point to the component this access was registered for.
+    #[inline]
+    pub(crate) unsafe fn for_each(&self, ptr: Ptr<'_>, f: &mut dyn FnMut(Entity)) {
+        match *self {
+            Self::Single { offset } => {
+                // SAFETY: `offset` points to the `Entity` field of the component, per the caller.
+                let target = unsafe { *ptr.byte_add(offset).deref::<Entity>() };
+                if target != Entity::PLACEHOLDER {
+                    f(target);
+                }
+            }
+            // SAFETY: Forwarded from the caller.
+            Self::Many(ops) => unsafe { (ops.for_each_target)(ptr, f) },
+        }
+    }
+
+    /// Returns the entities the relationship at `ptr` points to.
+    ///
+    /// # Safety
+    /// `ptr` must point to the component this access was registered for.
+    #[inline]
+    pub(crate) unsafe fn collect(&self, ptr: Ptr<'_>) -> SmallVec<[Entity; 2]> {
+        let mut targets = SmallVec::new();
+        // SAFETY: Forwarded from the caller.
+        unsafe { self.for_each(ptr, &mut |target| targets.push(target)) };
+        targets
+    }
+
+    /// Returns true if the relationship points to at most one entity: adding one replaces it.
+    #[inline]
+    pub(crate) fn is_single(&self) -> bool {
+        match self {
+            Self::Single { .. } => true,
+            Self::Many(ops) => ops.single,
+        }
+    }
+}
+
+/// Edits the targets of the relationship component `id` in place: removes, then adds, entities.
+/// Reports the change as made at the given location.
+pub(crate) type EditTargetsFn = fn(EntityMut<'_>, ComponentId, &[Entity], &[Entity], MaybeLocation);
+
+/// Type-erased operations on a [`Relationship`] that may point to many entities.
+#[derive(Clone, Copy)]
+pub struct RelationshipOps {
+    /// Calls the function with each entity the relationship points to.
+    pub(crate) for_each_target: unsafe fn(Ptr<'_>, &mut dyn FnMut(Entity)),
+    /// Edits the targets of the relationship in place.
+    pub(crate) edit_in_place: EditTargetsFn,
+    /// Removes repeated targets in place, keeping the first of each.
+    pub(crate) dedup_in_place: fn(EntityMut<'_>, ComponentId, MaybeLocation),
+    /// Whether the collection holds at most one target: adding one replaces it.
+    pub(crate) single: bool,
+}
+
+impl RelationshipOps {
+    /// Creates the operations for the [`Relationship`] `R`.
+    pub fn new<R: Relationship>() -> Self {
+        Self {
+            // SAFETY: callers pass an `R`.
+            for_each_target: |ptr, f| unsafe { ptr.deref::<R>() }.targets().iter().for_each(f),
+            edit_in_place: edit_targets_in_place::<R>,
+            dedup_in_place: dedup_targets_in_place::<R>,
+            single: points_to_one::<R>(),
+        }
+    }
+}
+
+impl core::fmt::Debug for RelationshipOps {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RelationshipOps").finish_non_exhaustive()
+    }
+}
+
+/// Removes repeated targets of `source`'s `R` (the component `id`) in place, keeping the first of each.
+fn dedup_targets_in_place<R: Relationship>(
+    mut source: EntityMut<'_>,
+    id: ComponentId,
+    caller: MaybeLocation,
+) {
+    // SAFETY: Relationships are immutable so that their targets only change through relationship operations;
+    // this is one, and it is reported as replacing the relationship.
+    let Ok(relationship) = (unsafe { source.get_mut_assume_mutable_by_id(id) }) else {
+        return;
+    };
+    // SAFETY: `id` is the component `R`.
+    let mut relationship = unsafe { relationship.with_type::<R>() };
+    let targets = relationship.bypass_change_detection().targets_mut_risky();
+    let mut unique: SmallVec<[Entity; 8]> = SmallVec::new();
+    for target in targets.iter() {
+        if !unique.contains(&target) {
+            unique.push(target);
+        }
+    }
+    targets.clear();
+    targets.extend_from_iter(unique);
+    relationship.set_changed();
+    relationship.ticks.changed_by.assign(caller);
+}
+
+/// Removes, then adds, targets of `source`'s `R` (the component `id`) in place.
+fn edit_targets_in_place<R: Relationship>(
+    mut source: EntityMut<'_>,
+    id: ComponentId,
+    removes: &[Entity],
+    adds: &[Entity],
+    caller: MaybeLocation,
+) {
+    // SAFETY: Relationships are immutable so that their targets only change through relationship operations;
+    // this is one, and it is reported as replacing the relationship.
+    let Ok(relationship) = (unsafe { source.get_mut_assume_mutable_by_id(id) }) else {
+        return;
+    };
+    // SAFETY: `id` is the component `R`.
+    let mut relationship = unsafe { relationship.with_type::<R>() };
+    let targets = relationship.bypass_change_detection().targets_mut_risky();
+    for &target in removes {
+        targets.remove(target);
+    }
+    for &target in adds {
+        // Collections that allow duplicates must not list a target twice.
+        if !targets.iter().any(|existing| existing == target) {
+            targets.add(target);
+        }
+    }
+    relationship.set_changed();
+    relationship.ticks.changed_by.assign(caller);
 }
 
 /// Type-erased operations on the entities listed by a relationship component, used to keep both sides in sync.
@@ -836,7 +1002,7 @@ impl core::fmt::Debug for RelationshipAccessorInitializer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Relationship {
-                entity_field_offset,
+                targets,
                 linked_spawn,
                 allow_self_referential,
                 relationship_target_getter: _,
@@ -844,7 +1010,7 @@ impl core::fmt::Debug for RelationshipAccessorInitializer {
                 from: _,
             } => f
                 .debug_struct("Relationship")
-                .field("entity_field_offset", entity_field_offset)
+                .field("targets", targets)
                 .field("linked_spawn", linked_spawn)
                 .field("allow_self_referential", allow_self_referential)
                 .finish(),
@@ -923,7 +1089,7 @@ impl MaybeRelationshipAccessor {
         };
         Some(match *initializer.as_ref() {
             RelationshipAccessorInitializer::Relationship {
-                entity_field_offset,
+                targets,
                 linked_spawn,
                 allow_self_referential,
                 ref relationship_target_getter,
@@ -932,7 +1098,7 @@ impl MaybeRelationshipAccessor {
             } => {
                 let relationship_target = mapper(relationship_target_getter.as_ref())?;
                 RelationshipAccessor::Relationship {
-                    entity_field_offset,
+                    targets,
                     linked_spawn,
                     allow_self_referential,
                     relationship_target,
@@ -972,10 +1138,10 @@ impl From<Option<RelationshipAccessorInitializer>> for MaybeRelationshipAccessor
 pub enum RelationshipAccessor {
     /// This component is a [`Relationship`].
     Relationship {
-        /// Offset of the field containing [`Entity`] from the base of the component.
+        /// How the entities this relationship points to are stored.
         ///
-        /// Dynamic equivalent of [`Relationship::get`].
-        entity_field_offset: usize,
+        /// Dynamic equivalent of [`Relationship::targets`].
+        targets: RelationshipTargetsAccess,
         /// Value of [`RelationshipTarget::LINKED_SPAWN`] for the [`Relationship::RelationshipTarget`] of this [`Relationship`].
         linked_spawn: bool,
         /// Value of [`Relationship::ALLOW_SELF_REFERENTIAL`] of this [`Relationship`].
@@ -1050,12 +1216,29 @@ impl<C> ComponentRelationshipAccessor<C> {
     where
         C: Relationship,
     {
+        Self::relationship_with(RelationshipTargetsAccess::Single {
+            offset: entity_field_offset,
+        })
+    }
+
+    /// Create a new [`ComponentRelationshipAccessor`] for a [`Relationship`] component that may point to many entities.
+    pub fn relationship_many() -> Self
+    where
+        C: Relationship,
+    {
+        Self::relationship_with(RelationshipTargetsAccess::Many(RelationshipOps::new::<C>()))
+    }
+
+    fn relationship_with(targets: RelationshipTargetsAccess) -> Self
+    where
+        C: Relationship,
+    {
         // Due to https://github.com/taiki-e/portable-atomic/issues/143 we have to box this first, and then get the Arc from the box
         let getter: Box<dyn Fn(&Components) -> Option<ComponentId>> =
             Box::new(|components| components.get_id(TypeId::of::<C::RelationshipTarget>()));
         Self {
             initializer: RelationshipAccessorInitializer::Relationship {
-                entity_field_offset,
+                targets,
                 linked_spawn: C::RelationshipTarget::LINKED_SPAWN,
                 allow_self_referential: C::ALLOW_SELF_REFERENTIAL,
                 relationship_target_getter: Arc::from(getter),
@@ -1382,7 +1565,10 @@ mod tests {
 
         let child_of_ptr = world.get_by_id(child, child_of_id).unwrap();
         let RelationshipAccessor::Relationship {
-            entity_field_offset,
+            targets:
+                crate::relationship::RelationshipTargetsAccess::Single {
+                    offset: entity_field_offset,
+                },
             ..
         } = world
             .components()
@@ -1428,13 +1614,13 @@ mod tests {
             .unwrap();
         match *likes_accessor {
             RelationshipAccessor::Relationship {
-                entity_field_offset,
+                targets: crate::relationship::RelationshipTargetsAccess::Single { offset },
                 linked_spawn,
                 allow_self_referential,
                 relationship_target,
                 ..
             } => {
-                assert_eq!(entity_field_offset, core::mem::offset_of!(Likes, e));
+                assert_eq!(offset, core::mem::offset_of!(Likes, e));
                 assert!(!linked_spawn);
                 assert!(!allow_self_referential);
                 assert_eq!(relationship_target, liked_by_id);

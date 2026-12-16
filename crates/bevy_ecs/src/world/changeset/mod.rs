@@ -21,7 +21,7 @@ use crate::{
     component::{Component, ComponentId, ComponentInfo, Components},
     entity::{hash_map::EntityHashMap, Entity, EntityLocation, EntityNotSpawnedError},
     event::GlobalTrigger,
-    relationship::{RelationshipAccessor, RelationshipCollectionOps},
+    relationship::{RelationshipAccessor, RelationshipCollectionOps, RelationshipTargetsAccess},
     storage::{SparseSets, Table},
     world::{entity_access::write_dynamic_bundle, DeferredWorld, EntityMut, World},
 };
@@ -103,20 +103,31 @@ impl EntityChanges {
     }
 }
 
-/// An edit pointing the relationship `id`, whose `Entity` field is at `offset`, at `target`.
-fn retarget_edit(id: ComponentId, offset: usize, target: Entity, caller: MaybeLocation) -> Edit {
+/// The targets an [`Edit`] removes, then adds.
+#[derive(Clone)]
+struct EdgeEdit {
+    removes: SmallVec<[Entity; 1]>,
+    adds: SmallVec<[Entity; 1]>,
+}
+
+/// An edit removing, then adding, targets of the relationship `id` in place.
+fn edges_edit(
+    id: ComponentId,
+    access: RelationshipTargetsAccess,
+    removes: &[Entity],
+    adds: &[Entity],
+    caller: MaybeLocation,
+) -> Edit {
+    let edges = EdgeEdit {
+        removes: removes.iter().copied().collect(),
+        adds: adds.iter().copied().collect(),
+    };
+    let written = edges.clone();
     Edit {
         replaces: Some(id),
-        retargets: Some(target),
-        run: Box::new(move |mut entity| {
-            // SAFETY: Relationships are immutable so that their `Entity` field only changes through relationship
-            // operations; this is one, and it is reported as replacing the relationship.
-            if let Ok(mut relationship) = unsafe { entity.get_mut_assume_mutable_by_id(id) } {
-                relationship.set_changed();
-                relationship.ticks.changed_by.assign(caller);
-                // SAFETY: `offset` points to the `Entity` field of the component `id`.
-                unsafe { *relationship.value.as_ptr().add(offset).cast::<Entity>() = target };
-            }
+        edges: Some(edges),
+        run: Box::new(move |entity| {
+            write_edges(entity, id, access, &written.removes, &written.adds, caller);
         }),
     }
 }
@@ -138,8 +149,8 @@ struct Edit {
     /// A component this edit replaces the value of, which triggers [`Discard`](crate::lifecycle::Discard)
     /// and [`Insert`](crate::lifecycle::Insert) for it.
     replaces: Option<ComponentId>,
-    /// The target the replaced relationship now points at, if this edit retargets it.
-    retargets: Option<Entity>,
+    /// The targets the replaced relationship loses, then gains, if this edit changes them.
+    edges: Option<EdgeEdit>,
     run: Box<dyn FnOnce(EntityMut<'_>)>,
 }
 
@@ -223,19 +234,25 @@ impl Changeset {
     /// Moves every compact change into `entries`, before the other entries and in order.
     fn demote_lane(&mut self) {
         let caller = self.caller;
-        let mut entries: Vec<EntityChanges> = self
-            .scratch_mut()
-            .lane
-            .take_staged()
+        let staged = self.scratch_mut().lane.take_staged();
+        let lane = &self.scratch().lane;
+        let mut entries: Vec<EntityChanges> = staged
+            .into_iter()
             .map(|(entity, write)| {
                 let mut changes = EntityChanges::new(entity);
                 match write {
                     SourceWrite::Insert(value) => changes.inserts.push(value),
                     SourceWrite::Remove(id) => changes.removes.push(id),
-                    SourceWrite::Retarget { id, offset, target } => {
+                    SourceWrite::EditTargets {
+                        id,
+                        access,
+                        removes,
+                        adds,
+                    } => {
+                        let (removes, adds) = lane.edit_entities(&removes, &adds);
                         changes
                             .edits
-                            .push(retarget_edit(id, offset, target, caller));
+                            .push(edges_edit(id, access, removes, adds, caller));
                     }
                     SourceWrite::Despawn => changes.despawn = true,
                     SourceWrite::Spawned => changes.spawned = true,
@@ -287,36 +304,88 @@ impl Changeset {
         }
     }
 
-    /// Records pointing `entity`'s existing relationship `id` at `target`, keeping its other fields.
+    /// Records removing, then adding, targets of `entity`'s existing relationship `id` in place, keeping its other fields.
+    /// A relationship to at most one target ends up pointing to the last added target.
     ///
     /// Triggers [`Discard`](crate::lifecycle::Discard) and [`Insert`](crate::lifecycle::Insert) for it.
-    pub(crate) fn retarget_relationship(
+    pub(crate) fn edit_targets(
         &mut self,
         world: &World,
         entity: Entity,
         id: ComponentId,
-        target: Entity,
+        removes: &[Entity],
+        adds: &[Entity],
     ) {
-        let Some(&RelationshipAccessor::Relationship {
-            entity_field_offset: offset,
-            ..
-        }) = world
-            .components()
-            .get_info(id)
-            .and_then(|info| info.relationship_accessor())
-        else {
-            panic!("{id:?} is not a relationship");
-        };
+        let access = targets_access(world, id);
         if self.compact_for(entity) {
             self.scratch_mut()
                 .lane
-                .stage(entity, SourceWrite::Retarget { id, offset, target });
+                .stage_edit(entity, id, access, removes, adds);
         } else {
-            let edit = retarget_edit(id, offset, target, self.caller);
+            let edit = edges_edit(id, access, removes, adds, self.caller);
             let changes = self.entry(entity);
             if !changes.despawn {
                 changes.edits.push(edit);
             }
+        }
+    }
+
+    /// Records relating `source` to `target` through the relationship `id`, keeping its other targets
+    /// unless it points to at most one entity.
+    pub(crate) fn add_edge(
+        &mut self,
+        world: &World,
+        source: Entity,
+        id: ComponentId,
+        target: Entity,
+    ) {
+        if world.get_by_id(source, id).is_some() || self.replaces(source, id) {
+            self.edit_targets(world, source, id, &[], &[target]);
+            return;
+        }
+        let Some(&RelationshipAccessor::Relationship { from, .. }) = world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        else {
+            return;
+        };
+        from(target, &mut |ptr| {
+            // SAFETY: `ptr` is the component `id`, built by its own accessor.
+            unsafe { self.insert_relationship(world, source, id, ptr) };
+        });
+    }
+
+    /// Records removing repeated targets of `entity`'s relationship `id` once written, keeping the first of each.
+    pub(crate) fn dedup_targets(&mut self, world: &World, entity: Entity, id: ComponentId) {
+        let RelationshipTargetsAccess::Many(ops) = targets_access(world, id) else {
+            return;
+        };
+        let caller = self.caller;
+        self.edit(entity, Some(id), move |entity| {
+            (ops.dedup_in_place)(entity, id, caller);
+        });
+    }
+
+    /// Records unrelating `source` from `target` through the relationship `id`,
+    /// removing the relationship once it points to nothing else.
+    pub(crate) fn remove_edge(
+        &mut self,
+        world: &World,
+        source: Entity,
+        id: ComponentId,
+        target: Entity,
+    ) {
+        let access = targets_access(world, id);
+        // A value written in this changeset may point to other targets than the current one.
+        let targets = self
+            .staged_targets(world, source, id, access)
+            .unwrap_or_else(|| planner::current_targets(world, source, id, access));
+        let others = targets.iter().any(|&other| other != target);
+        if others && !access.is_single() {
+            self.edit_targets(world, source, id, &[target], &[]);
+        } else {
+            self.remove_relationship(source, id);
         }
     }
 
@@ -482,7 +551,7 @@ impl Changeset {
         }
         changes.edits.push(Edit {
             replaces,
-            retargets: None,
+            edges: None,
             run: Box::new(run),
         });
     }
@@ -1237,6 +1306,56 @@ impl Drop for Changeset {
             for value in changes.inserts.drain(..) {
                 value.drop_value();
             }
+        }
+    }
+}
+
+/// How the relationship `id` stores its targets.
+pub(super) fn targets_access(world: &World, id: ComponentId) -> RelationshipTargetsAccess {
+    match world
+        .components()
+        .get_info(id)
+        .and_then(|info| info.relationship_accessor())
+    {
+        Some(&RelationshipAccessor::Relationship { targets, .. }) => targets,
+        _ => panic!("{id:?} is not a relationship"),
+    }
+}
+
+/// Removes, then adds, targets of `entity`'s relationship `id` in place, reported as replacing it at `caller`.
+/// A relationship to at most one target ends up pointing to the last added target.
+pub(super) fn write_edges(
+    mut entity: EntityMut<'_>,
+    id: ComponentId,
+    access: RelationshipTargetsAccess,
+    removes: &[Entity],
+    adds: &[Entity],
+    caller: MaybeLocation,
+) {
+    match access {
+        RelationshipTargetsAccess::Single { offset } => {
+            // SAFETY: Relationships are immutable so that their targets only change through relationship
+            // operations; this is one, and it is reported as replacing the relationship.
+            let Ok(mut relationship) = (unsafe { entity.get_mut_assume_mutable_by_id(id) }) else {
+                return;
+            };
+            // SAFETY: `offset` points to the `Entity` field of the component `id`.
+            let field = unsafe { relationship.value.as_ptr().add(offset).cast::<Entity>() };
+            // SAFETY: `field` points to an `Entity` in the component, which we have exclusive access to.
+            let mut target = unsafe { *field };
+            if removes.contains(&target) {
+                target = Entity::PLACEHOLDER;
+            }
+            if let Some(&added) = adds.last() {
+                target = added;
+            }
+            relationship.set_changed();
+            relationship.ticks.changed_by.assign(caller);
+            // SAFETY: As above.
+            unsafe { *field = target };
+        }
+        RelationshipTargetsAccess::Many(ops) => {
+            (ops.edit_in_place)(entity, id, removes, adds, caller);
         }
     }
 }

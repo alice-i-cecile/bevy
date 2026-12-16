@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use crate::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId, ARCHETYPE_CREATED},
     bundle::{BundleId, BundleInserter, BundleRemover, InsertMode},
-    change_detection::{DetectChangesMut, MaybeLocation},
+    change_detection::MaybeLocation,
     component::{ComponentId, StorageType},
     entity::{hash_map::EntityHashMap, Entity, EntityNotSpawnedError},
     event::GlobalTrigger,
@@ -22,7 +22,8 @@ use crate::{
     },
 };
 
-use super::PendingValue;
+use super::{write_edges, PendingValue};
+use crate::relationship::RelationshipTargetsAccess;
 
 #[cfg(test)]
 std::thread_local! {
@@ -45,12 +46,13 @@ pub(crate) enum SourceWrite {
     Insert(PendingValue),
     /// Removes the relationship `id`.
     Remove(ComponentId),
-    /// Points the existing relationship `id`, whose `Entity` field is at `offset`, at `target` in place,
-    /// keeping its other fields.
-    Retarget {
+    /// Removes, then adds, targets of the existing relationship `id` in place, keeping its other fields.
+    /// The entities are in [`RelationshipWrites::sources`].
+    EditTargets {
         id: ComponentId,
-        offset: usize,
-        target: Entity,
+        access: RelationshipTargetsAccess,
+        removes: Range<usize>,
+        adds: Range<usize>,
     },
     /// Despawns the entity.
     Despawn,
@@ -219,12 +221,50 @@ impl RelationshipWrites {
         }
     }
 
-    /// Takes every staged change, in order, leaving target edits in place.
-    pub(crate) fn take_staged(&mut self) -> impl Iterator<Item = (Entity, SourceWrite)> + '_ {
-        self.indices.clear();
+    /// Takes every staged change, in order, leaving target edits and their entities in place.
+    pub(crate) fn take_staged(&mut self) -> Vec<(Entity, SourceWrite)> {
+        if !self.indices.is_empty() {
+            self.indices.clear();
+        }
         self.staged
             .drain(..)
             .map(|staged| (staged.entity, staged.write))
+            .collect()
+    }
+
+    /// Stages removing, then adding, targets of `entity`'s existing relationship `id` in place.
+    /// `entity` must not have a staged change.
+    pub(crate) fn stage_edit(
+        &mut self,
+        entity: Entity,
+        id: ComponentId,
+        access: RelationshipTargetsAccess,
+        removes: &[Entity],
+        adds: &[Entity],
+    ) {
+        let start = self.sources.len();
+        self.sources.extend_from_slice(removes);
+        let middle = self.sources.len();
+        self.sources.extend_from_slice(adds);
+        let end = self.sources.len();
+        self.stage(
+            entity,
+            SourceWrite::EditTargets {
+                id,
+                access,
+                removes: start..middle,
+                adds: middle..end,
+            },
+        );
+    }
+
+    /// The targets removed and added by a staged [`SourceWrite::EditTargets`].
+    pub(crate) fn edit_entities(
+        &self,
+        removes: &Range<usize>,
+        adds: &Range<usize>,
+    ) -> (&[Entity], &[Entity]) {
+        (&self.sources[removes.clone()], &self.sources[adds.clone()])
     }
 
     /// Stages an in-place edit of `target`'s relationship target component `id`, which removes, then adds, sources.
@@ -420,7 +460,7 @@ impl RelationshipWrites {
                     }
                     SourceWrite::Insert(PendingValue { id, .. })
                     | SourceWrite::Remove(id)
-                    | SourceWrite::Retarget { id, .. }
+                    | SourceWrite::EditTargets { id, .. }
                         if old.contains(id) =>
                     {
                         deferred.trigger_on_discard(
@@ -566,19 +606,20 @@ impl RelationshipWrites {
         let mut despawned = SmallVec::new();
         for staged in &self.staged {
             match staged.write {
-                SourceWrite::Retarget { id, offset, target } => {
-                    let mut entity = world.entity_mut(staged.entity);
-                    // SAFETY: Relationships are immutable so that their `Entity` field only changes through relationship
-                    // operations; this is one, and it is reported as replacing the relationship.
-                    let relationship = unsafe { entity.get_mut_assume_mutable_by_id(id) };
-                    if let Ok(mut relationship) = relationship {
-                        relationship.set_changed();
-                        relationship.ticks.changed_by.assign(caller);
-                        // SAFETY: `offset` points to the `Entity` field of the component `id`.
-                        unsafe {
-                            *relationship.value.as_ptr().add(offset).cast::<Entity>() = target;
-                        }
-                    }
+                SourceWrite::EditTargets {
+                    id,
+                    access,
+                    ref removes,
+                    ref adds,
+                } => {
+                    write_edges(
+                        world.entity_mut(staged.entity).into(),
+                        id,
+                        access,
+                        &self.sources[removes.clone()],
+                        &self.sources[adds.clone()],
+                        caller,
+                    );
                 }
                 SourceWrite::Despawn => {
                     let mut entity = world.entity_mut(staged.entity);
@@ -626,7 +667,7 @@ impl RelationshipWrites {
         let id = match staged.write {
             SourceWrite::Insert(PendingValue { id, .. }) | SourceWrite::Remove(id) => Some(id),
             SourceWrite::Despawn | SourceWrite::Spawned => None,
-            SourceWrite::Retarget { .. } | SourceWrite::Cancelled => return None,
+            SourceWrite::EditTargets { .. } | SourceWrite::Cancelled => return None,
         };
         let location = match world.entities().get_spawned(entity) {
             Ok(location) => location,
@@ -722,7 +763,7 @@ impl RelationshipWrites {
                     );
                 }
             }
-            SourceWrite::Retarget { .. } | SourceWrite::Cancelled => unreachable!(),
+            SourceWrite::EditTargets { .. } | SourceWrite::Cancelled => unreachable!(),
         }
         Some(Ok(despawned))
     }
@@ -761,7 +802,7 @@ impl RelationshipWrites {
                         deferred.trigger_on_insert(None, new, entity, new.components(), caller);
                     }
                     SourceWrite::Insert(PendingValue { id, .. })
-                    | SourceWrite::Retarget { id, .. } => {
+                    | SourceWrite::EditTargets { id, .. } => {
                         deferred.trigger_on_insert(Some(old), new, entity, &[id], caller);
                     }
                     _ => {}

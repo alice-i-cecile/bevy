@@ -2,7 +2,6 @@
 
 use alloc::format;
 use alloc::{boxed::Box, vec::Vec};
-use bevy_ptr::OwningPtr;
 use bevy_utils::prelude::DebugName;
 use log::warn;
 use thiserror::Error;
@@ -10,7 +9,9 @@ use thiserror::Error;
 use crate::{
     change_detection::MaybeLocation,
     entity::{hash_set::EntityHashSet, Entity},
-    relationship::{holds_many, Relationship, RelationshipSourceCollection, RelationshipTarget},
+    relationship::{
+        holds_many, points_to_one, Relationship, RelationshipSourceCollection, RelationshipTarget,
+    },
     world::{changeset::Changeset, World},
 };
 
@@ -80,7 +81,9 @@ impl World {
 
         let relationship = self.register_component::<R>();
         let relates = |world: &World, source: Entity| {
-            world.get::<R>(source).map(Relationship::get) == Some(target)
+            world
+                .get::<R>(source)
+                .is_some_and(|r| r.targets().iter().any(|t| t == target))
         };
 
         // Common case: only adding, or only removing, sources on a target that can hold all of them.
@@ -93,21 +96,13 @@ impl World {
             let mut changes = Changeset::new_in(self, caller);
             let mut seen = EntityHashSet::default();
             for &source in edit.add {
-                if edit.add.len() > 1 && !seen.insert(source) {
-                    continue;
-                }
-                match self.get::<R>(source).map(Relationship::get) {
-                    Some(current) if current == target => {}
-                    Some(_) => changes.retarget_relationship(self, source, relationship, target),
-                    None => OwningPtr::make(<R as Relationship>::from(target), |ptr| {
-                        // SAFETY: `ptr` is an `R`, the component `relationship`.
-                        unsafe { changes.insert_relationship(self, source, relationship, ptr) };
-                    }),
+                if (edit.add.len() == 1 || seen.insert(source)) && !relates(self, source) {
+                    changes.add_edge(self, source, relationship, target);
                 }
             }
             for &source in edit.remove {
-                if relates(self, source) {
-                    changes.remove_relationship(source, relationship);
+                if (edit.remove.len() == 1 || seen.insert(source)) && relates(self, source) {
+                    changes.remove_edge(self, source, relationship, target);
                 }
             }
             changes.plan_relationships(self);
@@ -157,31 +152,27 @@ impl World {
 
         let mut changes = Changeset::new_in(self, caller);
         // Existing sources that are no longer related.
-        // Only sources still relating to `target` lose their relationship: the collection may list sources
+        // Only sources still relating to `target` lose their edge: the collection may list sources
         // that were never related to it.
         for &source in &existing {
             if !kept.contains(&source) && relates(self, source) {
-                changes.remove_relationship(source, relationship);
+                changes.remove_edge(self, source, relationship, target);
             }
         }
-        // Added sources: newly related ones gain `R` or keep its data, evicted ones lose it.
+        // Added sources gain an edge to `target`, keeping their other data. Evicted ones gain nothing,
+        // and a source pointing to at most one entity leaves its previous target.
+        let single = points_to_one::<R>();
         for &source in &added {
-            let current = self.get::<R>(source).map(Relationship::get);
+            if relates(self, source) {
+                continue;
+            }
             if !kept.contains(&source) {
-                // Evicted sources already related to `target` are existing sources, removed above.
-                if current.is_some_and(|current| current != target) {
+                if single && self.get::<R>(source).is_some() {
                     changes.remove_relationship(source, relationship);
                 }
                 continue;
             }
-            match current {
-                Some(current) if current == target => {}
-                Some(_) => changes.retarget_relationship(self, source, relationship, target),
-                None => OwningPtr::make(<R as Relationship>::from(target), |ptr| {
-                    // SAFETY: `ptr` is an `R`, the component `relationship`.
-                    unsafe { changes.insert_relationship(self, source, relationship, ptr) };
-                }),
-            }
+            changes.add_edge(self, source, relationship, target);
         }
         changes.plan_relationships(self);
         // Planning keeps existing sources in place and appends new ones: set the order when it differs,
@@ -272,9 +263,9 @@ impl World {
         let mut changes = Changeset::new_in(self, caller);
         for &source in &moving {
             if kept.contains(&source) {
-                changes.retarget_relationship(self, source, relationship, to);
+                changes.edit_targets(self, source, relationship, &[from], &[to]);
             } else {
-                changes.remove_relationship(source, relationship);
+                changes.remove_edge(self, source, relationship, from);
             }
         }
         for &source in existing
@@ -282,10 +273,10 @@ impl World {
             .iter()
             .filter(|&source| !kept.contains(source))
         {
-            changes.remove_relationship(source, relationship);
+            changes.remove_edge(self, source, relationship, to);
         }
         if to_is_source {
-            changes.remove_relationship(to, relationship);
+            changes.remove_edge(self, to, relationship, from);
         }
         changes.remove_relationship(from, relationship_target);
         // A target without sources yet gets the moved value, keeping its other data.
@@ -630,8 +621,16 @@ mod tests {
             relationships: &Query<(Entity, &R)>,
             targets: &Query<(Entity, &R::RelationshipTarget)>,
         ) -> String {
-            let mut relationships: Vec<_> =
-                relationships.iter().map(|(e, r)| (e, r.get())).collect();
+            let mut relationships: Vec<_> = relationships
+                .iter()
+                .map(|(e, r)| {
+                    (
+                        e,
+                        crate::relationship::RelationshipSourceCollection::iter(r.targets())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
             relationships.sort();
             let mut targets: Vec<_> = targets
                 .iter()
@@ -1403,7 +1402,7 @@ mod tests {
             let k = world.spawn(ChildOf(p)).id();
             let child_of = world.register_component::<ChildOf>();
             let mut changes = Changeset::new(MaybeLocation::caller());
-            changes.retarget_relationship(&world, k, child_of, k);
+            changes.edit_targets(&world, k, child_of, &[p], &[k]);
             changes.plan_relationships(&world);
             changes.apply(&mut world).unwrap();
             crate::world::changeset::GENERAL_PATH_ONLY.set(false);
@@ -1706,14 +1705,14 @@ mod tests {
             });
             let accessor = match C::relationship_accessor().unwrap().initializer {
                 RelationshipAccessorInitializer::Relationship {
-                    entity_field_offset,
+                    targets,
                     linked_spawn,
                     allow_self_referential,
                     register_counterpart,
                     from,
                     ..
                 } => RelationshipAccessorInitializer::Relationship {
-                    entity_field_offset,
+                    targets,
                     linked_spawn,
                     allow_self_referential,
                     relationship_target_getter: lookup,
@@ -1906,7 +1905,9 @@ mod tests {
                     false,
                     crate::component::ComponentCloneBehavior::Ignore,
                     Some(RelationshipAccessorInitializer::Relationship {
-                        entity_field_offset: 0,
+                        targets: crate::relationship::RelationshipTargetsAccess::Single {
+                            offset: 0,
+                        },
                         linked_spawn: false,
                         allow_self_referential: false,
                         relationship_target_getter: lookup(&target_id),
@@ -2006,5 +2007,357 @@ mod tests {
         relate(&mut world, s2, holds, t);
         assert_eq!(sources(&world, t, held_by, &one), [s2]);
         assert_eq!(target_of(&world, s1, holds), None);
+    }
+
+    mod many_to_many {
+        use super::*;
+        use crate::relationship::RelationshipSourceCollection as _;
+
+        #[derive(Component)]
+        #[relationship(relationship_target = LikedBy)]
+        struct Likes(Vec<Entity>);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct LikedBy(Vec<Entity>);
+
+        /// Each source holds many targets, each target is held by at most one source.
+        #[derive(Component)]
+        #[relationship(relationship_target = HeldBy)]
+        struct Holds(Vec<Entity>);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Holds)]
+        struct HeldBy(Entity);
+
+        /// Asserts that both sides of every `R` edge agree, and that no relationship points to nothing.
+        fn assert_consistent<R: Relationship>(world: &mut World) {
+            let forward: Vec<(Entity, Vec<Entity>)> = world
+                .query::<(Entity, &R)>()
+                .iter(world)
+                .map(|(source, r)| (source, r.targets().iter().collect()))
+                .collect();
+            for (source, targets) in forward {
+                assert!(!targets.is_empty(), "{source} relates to nothing");
+                let mut unique = targets.clone();
+                unique.sort();
+                unique.dedup();
+                assert_eq!(unique.len(), targets.len(), "{source} repeats a target");
+                for target in targets {
+                    let listed = world
+                        .get::<R::RelationshipTarget>(target)
+                        .is_some_and(|t| t.iter().any(|s| s == source));
+                    assert!(listed, "{source} -> {target} is missing on the target");
+                }
+            }
+            let backward: Vec<(Entity, Vec<Entity>)> = world
+                .query::<(Entity, &R::RelationshipTarget)>()
+                .iter(world)
+                .map(|(target, t)| (target, t.iter().collect()))
+                .collect();
+            for (target, sources) in backward {
+                let mut unique = sources.clone();
+                unique.sort();
+                unique.dedup();
+                assert_eq!(unique.len(), sources.len(), "{target} repeats a source");
+                for source in sources {
+                    let related = world
+                        .get::<R>(source)
+                        .is_some_and(|r| r.targets().iter().any(|t| t == target));
+                    assert!(
+                        related,
+                        "{target} lists {source}, which does not point to it"
+                    );
+                }
+            }
+        }
+
+        fn liked_by(world: &World, target: Entity) -> Vec<Entity> {
+            world
+                .get::<LikedBy>(target)
+                .map(|t| t.0.clone())
+                .unwrap_or_default()
+        }
+
+        #[test]
+        fn inserting_and_replacing_edges() {
+            let mut world = World::new();
+            let [a, b, c] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s = world.spawn(Likes(vec![a, b])).id();
+            assert_eq!(liked_by(&world, a), vec![s]);
+            assert_eq!(liked_by(&world, b), vec![s]);
+
+            world.entity_mut(s).insert(Likes(vec![b, c]));
+            assert!(!world.entity(a).contains::<LikedBy>());
+            assert_eq!(liked_by(&world, c), vec![s]);
+            assert_consistent::<Likes>(&mut world);
+        }
+
+        #[test]
+        fn relating_and_unrelating_one_edge() -> Result {
+            let mut world = World::new();
+            let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s = world.spawn_empty().id();
+            world.entity_mut(s).relate::<Likes>(a)?.relate::<Likes>(b)?;
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![a, b]);
+            // Relating twice changes nothing.
+            world.entity_mut(s).relate::<Likes>(a)?;
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![a, b]);
+
+            world.entity_mut(s).unrelate::<Likes>(a)?;
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![b]);
+            assert!(!world.entity(a).contains::<LikedBy>());
+            world.entity_mut(s).unrelate::<Likes>(b)?;
+            assert!(!world.entity(s).contains::<Likes>());
+            assert_consistent::<Likes>(&mut world);
+
+            // The same calls reparent a relationship to at most one entity.
+            let [p, q, k] = core::array::from_fn(|_| world.spawn_empty().id());
+            world
+                .entity_mut(k)
+                .relate::<ChildOf>(p)?
+                .relate::<ChildOf>(q)?;
+            assert_eq!(world.get::<ChildOf>(k).unwrap().parent(), q);
+            assert!(!world.entity(p).contains::<Children>());
+            assert_hierarchy_consistent(&mut world);
+            Ok(())
+        }
+
+        #[test]
+        fn despawning_either_side_removes_its_edges() {
+            let mut world = World::new();
+            let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s = world.spawn(Likes(vec![a, b])).id();
+            let t = world.spawn(Likes(vec![a])).id();
+
+            world.despawn(a);
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![b]);
+            assert!(!world.entity(t).contains::<Likes>());
+
+            world.despawn(s);
+            assert!(!world.entity(b).contains::<LikedBy>());
+            assert_consistent::<Likes>(&mut world);
+        }
+
+        #[test]
+        fn inserting_a_target_adds_edges_and_keeps_the_others() {
+            let mut world = World::new();
+            let [x, t] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s1 = world.spawn(Likes(vec![x])).id();
+            let s2 = world.spawn_empty().id();
+            world.entity_mut(t).insert(LikedBy(vec![s1, s2]));
+            assert_eq!(world.get::<Likes>(s1).unwrap().0, vec![x, t]);
+            assert_eq!(world.get::<Likes>(s2).unwrap().0, vec![t]);
+
+            // Replacing the target's list drops only the edges to it.
+            world.entity_mut(t).insert(LikedBy(vec![s2]));
+            assert_eq!(world.get::<Likes>(s1).unwrap().0, vec![x]);
+            assert_consistent::<Likes>(&mut world);
+        }
+
+        #[test]
+        fn related_methods_edit_edges() -> Result {
+            let mut world = World::new();
+            let [x, t] = core::array::from_fn(|_| world.spawn_empty().id());
+            let [s1, s2, s3] = core::array::from_fn(|_| world.spawn(Likes(vec![x])).id());
+            world.entity_mut(t).add_related::<Likes>(&[s1, s2])?;
+            assert_eq!(world.get::<Likes>(s1).unwrap().0, vec![x, t]);
+            world.entity_mut(t).replace_related::<Likes>(&[s3, s2])?;
+            assert_eq!(world.get::<Likes>(s1).unwrap().0, vec![x]);
+            assert_eq!(liked_by(&world, t), vec![s3, s2]);
+            world.entity_mut(t).remove_related::<Likes>(&[s2])?;
+            assert_eq!(world.get::<Likes>(s2).unwrap().0, vec![x]);
+            world.entity_mut(t).despawn_related::<LikedBy>();
+            assert!(world.get_entity(s3).is_err());
+            assert_consistent::<Likes>(&mut world);
+            Ok(())
+        }
+
+        #[test]
+        fn moving_a_target_merges_edges() -> Result {
+            let mut world = World::new();
+            let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s = world.spawn(Likes(vec![a, b])).id();
+            let t = world.spawn(Likes(vec![a])).id();
+            world.retarget_related::<Likes>(a, b)?;
+            // `s` already liked `b`: its edges merge instead of duplicating.
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![b]);
+            assert_eq!(world.get::<Likes>(t).unwrap().0, vec![b]);
+            assert_eq!(liked_by(&world, b), vec![s, t]);
+            assert_consistent::<Likes>(&mut world);
+            Ok(())
+        }
+
+        #[test]
+        fn invalid_targets_are_dropped_alone() {
+            let mut world = World::new();
+            let a = world.spawn_empty().id();
+            let dead = world.spawn_empty().id();
+            world.despawn(dead);
+            let s = world.spawn_empty().id();
+            world.entity_mut(s).insert(Likes(vec![a, dead, s]));
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![a]);
+
+            // A relationship pointing to nothing is not inserted.
+            world.entity_mut(s).insert(Likes(vec![dead]));
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![a]);
+            let empty = world.spawn(Likes(vec![])).id();
+            assert!(!world.entity(empty).contains::<Likes>());
+            assert_consistent::<Likes>(&mut world);
+        }
+
+        #[test]
+        fn repeated_targets_are_kept_once() -> Result {
+            let mut world = World::new();
+            let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s = world.spawn(Likes(vec![a, b, a])).id();
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![a, b]);
+            assert_eq!(liked_by(&world, a), vec![s]);
+
+            world.entity_mut(s).insert(Likes(vec![a, a, a]));
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![a]);
+            assert_consistent::<Likes>(&mut world);
+
+            let batch: Vec<Entity> = world
+                .spawn_batch([Likes(vec![b, b]), Likes(vec![b])])
+                .collect();
+            assert_eq!(liked_by(&world, b), batch);
+            world.entity_mut(batch[0]).unrelate::<Likes>(b)?;
+            assert!(!world.entity(batch[0]).contains::<Likes>());
+            assert_eq!(liked_by(&world, b), vec![batch[1]]);
+
+            world.despawn(s);
+            assert!(!world.entity(a).contains::<LikedBy>());
+            assert_consistent::<Likes>(&mut world);
+
+            // A rejected write does not touch the value it would have replaced.
+            let dead = world.spawn_empty().id();
+            world.despawn(dead);
+            let changes = Arc::new(Mutex::new(0));
+            let c = changes.clone();
+            world.add_observer(move |_: On<Insert<Likes>>| *c.lock().unwrap() += 1);
+            world.entity_mut(batch[1]).insert(Likes(vec![dead, dead]));
+            assert_eq!(world.get::<Likes>(batch[1]).unwrap().0, vec![b]);
+            assert_eq!(*changes.lock().unwrap(), 0);
+
+            // A repeated invalid target is dropped with every copy.
+            world
+                .entity_mut(batch[1])
+                .insert(Likes(vec![dead, a, dead]));
+            assert_eq!(world.get::<Likes>(batch[1]).unwrap().0, vec![a]);
+            let batch: Vec<Entity> = world.spawn_batch([Likes(vec![b, dead, dead])]).collect();
+            assert_eq!(world.get::<Likes>(batch[0]).unwrap().0, vec![b]);
+            assert_consistent::<Likes>(&mut world);
+            Ok(())
+        }
+
+        #[test]
+        fn single_targets_behind_an_alias_keep_one_edge() {
+            type Leader = Entity;
+
+            #[derive(Component)]
+            #[relationship(relationship_target = Followers)]
+            struct Follows(Leader);
+
+            #[derive(Component)]
+            #[relationship_target(relationship = Follows)]
+            struct Followers(Vec<Entity>);
+
+            let mut world = World::new();
+            let [x, y] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s = world.spawn(Follows(x)).id();
+            world.entity_mut(s).insert(Follows(y));
+            assert_eq!(world.get::<Follows>(s).unwrap().0, y);
+            assert!(!world.entity(x).contains::<Followers>());
+            assert_eq!(world.get::<Followers>(y).unwrap().0, vec![s]);
+
+            // Listed from the target's side, the source leaves its previous target.
+            world.entity_mut(x).insert(Followers(vec![s]));
+            assert_eq!(world.get::<Follows>(s).unwrap().0, x);
+            assert!(!world.entity(y).contains::<Followers>());
+            assert_consistent::<Follows>(&mut world);
+        }
+
+        #[test]
+        fn one_to_one_targets_evict_a_single_edge() {
+            let mut world = World::new();
+            let [x, y] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s1 = world.spawn(Holds(vec![x, y])).id();
+            let s2 = world.spawn(Holds(vec![x])).id();
+            assert_eq!(world.get::<Holds>(s1).unwrap().0, vec![y]);
+            assert_eq!(world.get::<HeldBy>(x).unwrap().0, s2);
+            assert_consistent::<Holds>(&mut world);
+        }
+
+        #[test]
+        fn observers_see_both_sides() {
+            let mut world = World::new();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let s = seen.clone();
+            world.add_observer(
+                move |on: On<Insert<Likes>>, likes: Query<&Likes>, liked_by: Query<&LikedBy>| {
+                    let consistent =
+                        likes.get(on.entity).unwrap().0.iter().all(|target| {
+                            liked_by.get(target).is_ok_and(|t| t.0.contains(&on.entity))
+                        });
+                    s.lock().unwrap().push(consistent);
+                },
+            );
+            let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+            let s1 = world.spawn(Likes(vec![a, b])).id();
+            world.entity_mut(s1).insert(Likes(vec![b]));
+            world
+                .spawn_batch([Likes(vec![a]), Likes(vec![a, b])])
+                .for_each(drop);
+            assert_eq!(*seen.lock().unwrap(), vec![true; 4]);
+        }
+
+        #[test]
+        fn lane_and_records_agree() {
+            let scenarios: [fn(&mut World); 6] = [
+                |world| {
+                    let [a, b, c] = core::array::from_fn(|_| world.spawn_empty().id());
+                    let s = world.spawn(Likes(vec![a, b])).id();
+                    world.entity_mut(s).insert(Likes(vec![c, a]));
+                },
+                |world| {
+                    let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+                    let s = world.spawn_empty().id();
+                    world.entity_mut(s).relate::<Likes>(a).unwrap();
+                    world.entity_mut(s).relate::<Likes>(b).unwrap();
+                    world.entity_mut(s).unrelate::<Likes>(a).unwrap();
+                },
+                |world| {
+                    let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+                    let sources: Vec<Entity> = world
+                        .spawn_batch((0..4).map(|_| Likes(vec![a, b])))
+                        .collect();
+                    world.despawn(a);
+                    world.despawn(sources[1]);
+                },
+                |world| {
+                    let [x, t] = core::array::from_fn(|_| world.spawn_empty().id());
+                    let s = world.spawn(Likes(vec![x])).id();
+                    world.entity_mut(t).add_related::<Likes>(&[s]).unwrap();
+                    world.entity_mut(t).insert(LikedBy(vec![]));
+                },
+                |world| {
+                    let targets: Vec<Entity> = (0..3).map(|_| world.spawn_empty().id()).collect();
+                    let sources: Vec<Entity> = (0..3).map(|_| world.spawn_empty().id()).collect();
+                    world.insert_batch(sources.iter().map(|s| (s, Likes(targets.clone()))));
+                    world.insert_batch(sources.iter().map(|s| (s, Likes(vec![targets[0]]))));
+                },
+                |world| {
+                    let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+                    let sources: Vec<Entity> = world
+                        .spawn_batch([Likes(vec![a, a]), Likes(vec![b, a, b])])
+                        .collect();
+                    world.entity_mut(sources[0]).insert(Likes(vec![b, b, a]));
+                },
+            ];
+            for scenario in scenarios {
+                assert_paths_match::<Likes>(scenario);
+            }
+        }
     }
 }

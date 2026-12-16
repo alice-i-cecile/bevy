@@ -8,14 +8,14 @@ use bevy_ptr::Ptr;
 use log::warn;
 use smallvec::SmallVec;
 
-use super::{relationship_writes::SourceWrite, Changeset, PendingValue};
+use super::{relationship_writes::SourceWrite, targets_access, Changeset, PendingValue};
 use crate::{
     archetype::ArchetypeId,
     component::ComponentId,
     entity::{Entity, EntityHashSet},
     relationship::{
         attach_sources, collect_sources, edit_inserted, plan_sources, RelationshipAccessor,
-        RelationshipCollectionOps,
+        RelationshipCollectionOps, RelationshipTargetsAccess,
     },
     world::World,
 };
@@ -58,6 +58,10 @@ pub(super) struct Plan {
     /// Relationships that cannot be inserted: recorded ones, and compact ones.
     invalid: Vec<(Entity, ComponentId)>,
     cancelled: Vec<Entity>,
+    /// Invalid targets of relationships to many entities, which are dropped instead.
+    invalid_edges: Vec<(Entity, ComponentId, Entity)>,
+    /// Relationships written with repeated targets, whose repeats are dropped.
+    repeated: Vec<(Entity, ComponentId)>,
     /// Sources losing their relationship because the target `.2` loses its relationship target.
     detached: Vec<(Entity, ComponentId, Entity)>,
     inserted_targets: Vec<((Entity, ComponentId), InsertedTarget)>,
@@ -82,6 +86,8 @@ impl Plan {
         self.last_valid = None;
         self.invalid.clear();
         self.cancelled.clear();
+        self.invalid_edges.clear();
+        self.repeated.clear();
         self.detached.clear();
         self.inserted_targets.clear();
         if !self.inserted_indices.is_empty() {
@@ -181,12 +187,58 @@ fn target_ops(world: &World, id: ComponentId) -> RelationshipCollectionOps {
     }
 }
 
-/// The target of `entity`'s relationship `id`, whose `Entity` field is at `offset`, if it has one.
-fn current_target(world: &World, entity: Entity, id: ComponentId, offset: usize) -> Option<Entity> {
-    world.get_by_id(entity, id).map(|ptr| {
-        // SAFETY: `offset` points to the `Entity` field of the component `id`.
-        unsafe { *ptr.byte_add(offset).deref::<Entity>() }
-    })
+/// The entities `entity`'s relationship `id` currently points to.
+pub(super) fn current_targets(
+    world: &World,
+    entity: Entity,
+    id: ComponentId,
+    access: RelationshipTargetsAccess,
+) -> SmallVec<[Entity; 2]> {
+    world
+        .get_by_id(entity, id)
+        // SAFETY: `ptr` points to the component `id`, which `access` was registered for.
+        .map(|ptr| unsafe { access.collect(ptr) })
+        .unwrap_or_default()
+}
+
+/// The targets left after removing `removes` from `targets`, then adding `adds`.
+/// A relationship to at most one target ends up pointing to the last added target.
+fn edited_targets(
+    mut targets: SmallVec<[Entity; 2]>,
+    removes: &[Entity],
+    adds: &[Entity],
+    single: bool,
+) -> SmallVec<[Entity; 2]> {
+    targets.retain(|target| !removes.contains(target));
+    for &added in adds {
+        if single {
+            targets.clear();
+        }
+        if !targets.contains(&added) {
+            targets.push(added);
+        }
+    }
+    targets
+}
+
+/// How the relationship `id` stores its targets, its relationship target, and whether it may point to itself.
+fn relationship_info(
+    world: &World,
+    id: ComponentId,
+) -> Option<(RelationshipTargetsAccess, ComponentId, bool)> {
+    match world
+        .components()
+        .get_info(id)
+        .and_then(|info| info.relationship_accessor())
+    {
+        Some(&RelationshipAccessor::Relationship {
+            targets,
+            relationship_target,
+            allow_self_referential,
+            ..
+        }) => Some((targets, relationship_target, allow_self_referential)),
+        _ => None,
+    }
 }
 
 impl Changeset {
@@ -231,42 +283,62 @@ impl Changeset {
         })
     }
 
-    /// The target `entity`'s relationship `id` is given by this changeset, if any.
-    fn staged_target(&self, entity: Entity, id: ComponentId, offset: usize) -> Option<Entity> {
-        let read = |value: &PendingValue| {
-            // SAFETY: the value is the relationship, with its `Entity` at `offset`.
-            unsafe { *value.ptr.as_ptr().add(offset).cast::<Entity>() }
-        };
-        match self.scratch().lane.get(entity) {
+    /// The targets `entity`'s relationship `id` is given by this changeset, if it writes them.
+    pub(super) fn staged_targets(
+        &self,
+        world: &World,
+        entity: Entity,
+        id: ComponentId,
+        access: RelationshipTargetsAccess,
+    ) -> Option<SmallVec<[Entity; 2]>> {
+        // SAFETY: the value is the component `id`, which `access` was registered for.
+        let read = |value: &PendingValue| unsafe { access.collect(Ptr::new(value.ptr)) };
+        let lane = &self.scratch().lane;
+        match lane.get(entity) {
             Some(SourceWrite::Insert(value)) if value.id == id => return Some(read(value)),
-            Some(&SourceWrite::Retarget {
-                id: retargeted,
-                target,
+            Some(SourceWrite::EditTargets {
+                id: edited,
+                removes,
+                adds,
                 ..
-            }) if retargeted == id => return Some(target),
+            }) if *edited == id => {
+                let (removes, adds) = lane.edit_entities(removes, adds);
+                return Some(edited_targets(
+                    current_targets(world, entity, id, access),
+                    removes,
+                    adds,
+                    access.is_single(),
+                ));
+            }
             _ => {}
         }
         let changes = &self.entries[self.index_of(entity)?];
-        changes
+        let inserted = changes
             .inserts
             .iter()
             .find(|value| value.id == id)
-            .map(read)
-            .or_else(|| {
-                changes
-                    .edits
-                    .iter()
-                    .rev()
-                    .find(|edit| edit.replaces == Some(id))
-                    .and_then(|edit| edit.retargets)
-            })
+            .map(read);
+        let mut edits = changes
+            .edits
+            .iter()
+            .filter(|edit| edit.replaces == Some(id))
+            .filter_map(|edit| edit.edges.as_ref())
+            .peekable();
+        if inserted.is_none() && edits.peek().is_none() {
+            return None;
+        }
+        let mut targets = inserted.unwrap_or_else(|| current_targets(world, entity, id, access));
+        for edges in edits {
+            targets = edited_targets(targets, &edges.removes, &edges.adds, access.is_single());
+        }
+        Some(targets)
     }
 
     /// Returns true if this changeset writes a new value of `entity`'s component `id`.
-    fn replaces(&self, entity: Entity, id: ComponentId) -> bool {
+    pub(super) fn replaces(&self, entity: Entity, id: ComponentId) -> bool {
         match self.scratch().lane.get(entity) {
             Some(SourceWrite::Insert(value)) if value.id == id => return true,
-            Some(&SourceWrite::Retarget { id: retargeted, .. }) if retargeted == id => return true,
+            Some(&SourceWrite::EditTargets { id: edited, .. }) if edited == id => return true,
             _ => {}
         }
         self.index_of(entity).is_some_and(|index| {
@@ -306,16 +378,21 @@ impl Changeset {
                     .and_then(|info| info.relationship_accessor())
                 {
                     Some(&RelationshipAccessor::Relationship {
-                        entity_field_offset,
+                        targets,
                         relationship_target,
                         ..
                     }) => {
-                        if let Some(previous) =
-                            current_target(world, source, id, entity_field_offset)
-                            && (kept == Some(previous) || !self.despawns(previous))
-                        {
-                            kept = Some(previous);
-                            plan.remove_source(world, source, id, relationship_target, previous);
+                        for previous in current_targets(world, source, id, targets) {
+                            if kept == Some(previous) || !self.despawns(previous) {
+                                kept = Some(previous);
+                                plan.remove_source(
+                                    world,
+                                    source,
+                                    id,
+                                    relationship_target,
+                                    previous,
+                                );
+                            }
                         }
                     }
                     Some(&RelationshipAccessor::RelationshipTarget {
@@ -343,8 +420,11 @@ impl Changeset {
                 SourceWrite::Insert(ref value) => {
                     self.gather_written(world, plan, source, value.id, value.ptr, false);
                 }
-                SourceWrite::Retarget { id, target, .. } => {
-                    self.gather_relationship(world, plan, source, id, target, false);
+                SourceWrite::EditTargets { id, .. } => {
+                    let access = targets_access(world, id);
+                    if let Some(targets) = self.staged_targets(world, source, id, access) {
+                        self.gather_relationship(world, plan, source, id, &targets, false);
+                    }
                 }
                 SourceWrite::Remove(id) => self.gather_removed(world, plan, source, id),
                 SourceWrite::Spawned => {
@@ -404,12 +484,25 @@ impl Changeset {
                     .map(|value| (value.id, value.ptr))
                     .collect()
             };
+            // Relationships whose targets are edited are gathered once, with their staged targets.
+            let edited: SmallVec<[ComponentId; 1]> = changes
+                .edits
+                .iter()
+                .filter(|edit| edit.edges.is_some())
+                .filter_map(|edit| edit.replaces)
+                .collect();
             for (id, ptr) in written {
-                self.gather_written(world, plan, source, id, ptr, changes.spawned);
+                if !edited.contains(&id) {
+                    self.gather_written(world, plan, source, id, ptr, changes.spawned);
+                }
             }
-            for edit in &changes.edits {
-                if let (Some(id), Some(target)) = (edit.replaces, edit.retargets) {
-                    self.gather_relationship(world, plan, source, id, target, false);
+            for (index, &id) in edited.iter().enumerate() {
+                if edited[..index].contains(&id) {
+                    continue;
+                }
+                let access = targets_access(world, id);
+                if let Some(targets) = self.staged_targets(world, source, id, access) {
+                    self.gather_relationship(world, plan, source, id, &targets, changes.spawned);
                 }
             }
             for &id in &changes.removes {
@@ -433,13 +526,10 @@ impl Changeset {
             .get_info(id)
             .and_then(|info| info.relationship_accessor())
         {
-            Some(&RelationshipAccessor::Relationship {
-                entity_field_offset,
-                ..
-            }) => {
-                // SAFETY: `ptr` holds the component `id`, whose `Entity` field is at `entity_field_offset`.
-                let target = unsafe { *ptr.as_ptr().add(entity_field_offset).cast::<Entity>() };
-                self.gather_relationship(world, plan, source, id, target, spawned);
+            Some(&RelationshipAccessor::Relationship { targets, .. }) => {
+                // SAFETY: `ptr` holds the component `id`, which `targets` was registered for.
+                let targets = unsafe { targets.collect(Ptr::new(ptr)) };
+                self.gather_relationship(world, plan, source, id, &targets, spawned);
             }
             Some(&RelationshipAccessor::RelationshipTarget {
                 relationship,
@@ -464,40 +554,48 @@ impl Changeset {
         }
     }
 
-    /// Gathers `source`'s relationship `id` now pointing at `target`.
+    /// Gathers `source`'s relationship `id` now pointing to `targets`: the edges it loses and gains.
+    ///
+    /// Invalid targets (missing, or `source` itself when not allowed) are dropped with a warning.
+    /// A relationship to at most one target is then not changed at all.
     fn gather_relationship(
         &self,
         world: &World,
         plan: &mut Plan,
         source: Entity,
         id: ComponentId,
-        target: Entity,
+        targets: &[Entity],
         spawned: bool,
     ) {
-        let Some(&RelationshipAccessor::Relationship {
-            entity_field_offset,
-            allow_self_referential,
-            relationship_target,
-            ..
-        }) = world
-            .components()
-            .get_info(id)
-            .and_then(|info| info.relationship_accessor())
+        let Some((access, relationship_target, allow_self_referential)) =
+            relationship_info(world, id)
         else {
             return;
         };
-        let previous = if spawned {
-            None
-        } else {
-            current_target(world, source, id, entity_field_offset)
-        };
-        if previous == Some(target) {
-            return;
+        // A target listed more than once is kept once.
+        let mut unique: SmallVec<[Entity; 2]> = SmallVec::with_capacity(targets.len());
+        for &target in targets {
+            if !unique.contains(&target) {
+                unique.push(target);
+            }
         }
-        let exists =
-            plan.last_valid == Some(target) || world.entities().get_spawned(target).is_ok();
-        let self_referential = !allow_self_referential && target == source;
-        if !exists || self_referential {
+        let repeated = unique.len() != targets.len();
+        let targets = unique.as_slice();
+        let previous = if spawned {
+            SmallVec::new()
+        } else {
+            current_targets(world, source, id, access)
+        };
+        let mut added: SmallVec<[Entity; 2]> = SmallVec::new();
+        let mut valid = targets.len();
+        for &target in targets.iter().filter(|target| !previous.contains(target)) {
+            let exists =
+                plan.last_valid == Some(target) || world.entities().get_spawned(target).is_ok();
+            if exists && (allow_self_referential || target != source) {
+                plan.last_valid = Some(target);
+                added.push(target);
+                continue;
+            }
             let location = self
                 .caller
                 .map(|location| format!("{location}: "))
@@ -508,25 +606,56 @@ impl Changeset {
             } else {
                 warn!("{location}The {name}({target}) relationship on entity {source} relates to an entity that does not exist. It has not been inserted.");
             }
-            if self.index_of(source).is_none()
-                && matches!(
-                    self.scratch().lane.get(source),
-                    Some(SourceWrite::Insert(_) | SourceWrite::Retarget { .. })
-                )
-            {
-                plan.cancelled.push(source);
-            } else {
-                plan.invalid.push((source, id));
+            valid -= 1;
+            if !access.is_single() {
+                plan.invalid_edges.push((source, id, target));
+                continue;
             }
+            self.gather_invalid(plan, source, id);
             return;
         }
-        plan.last_valid = Some(target);
-        if let Some(previous) = previous {
+        // A relationship pointing to nothing is not written.
+        if valid == 0 {
+            if targets.is_empty() {
+                warn!(
+                    "{}The {} relationship on entity {source} points to no entity. It has not been inserted.",
+                    self.caller.map(|location| format!("{location}: ")).unwrap_or_default(),
+                    world.components().get_name(id).unwrap(),
+                );
+            }
+            plan.invalid_edges
+                .retain(|&(e, i, _)| !(e == source && i == id));
+            self.gather_invalid(plan, source, id);
+            return;
+        }
+        if repeated {
+            plan.repeated.push((source, id));
+        }
+        for &previous in previous
+            .iter()
+            .filter(|previous| !targets.contains(previous))
+        {
             plan.remove_source(world, source, id, relationship_target, previous);
         }
-        plan.delta(world, target, id, relationship_target, true)
-            .adds
-            .push(source);
+        for target in added {
+            plan.delta(world, target, id, relationship_target, true)
+                .adds
+                .push(source);
+        }
+    }
+
+    /// Gathers the relationship `id` written to `source` as invalid: it is not written.
+    fn gather_invalid(&self, plan: &mut Plan, source: Entity, id: ComponentId) {
+        if self.index_of(source).is_none()
+            && matches!(
+                self.scratch().lane.get(source),
+                Some(SourceWrite::Insert(_) | SourceWrite::EditTargets { .. })
+            )
+        {
+            plan.cancelled.push(source);
+        } else {
+            plan.invalid.push((source, id));
+        }
     }
 
     /// Gathers `source` losing the component `id`, if it is part of a relationship.
@@ -537,11 +666,11 @@ impl Changeset {
             .and_then(|info| info.relationship_accessor())
         {
             Some(&RelationshipAccessor::Relationship {
-                entity_field_offset,
+                targets,
                 relationship_target,
                 ..
             }) => {
-                if let Some(previous) = current_target(world, source, id, entity_field_offset) {
+                for previous in current_targets(world, source, id, targets) {
                     plan.remove_source(world, source, id, relationship_target, previous);
                 }
             }
@@ -572,16 +701,7 @@ impl Changeset {
         ops: RelationshipCollectionOps,
         spawned: bool,
     ) {
-        let Some(&RelationshipAccessor::Relationship {
-            entity_field_offset,
-            ..
-        }) = world
-            .components()
-            .get_info(relationship)
-            .and_then(|info| info.relationship_accessor())
-        else {
-            unreachable!("relationship accessors are registered in pairs");
-        };
+        let access = targets_access(world, relationship);
         // Each source is listed once; extra entries are rejected below.
         let mut seen = EntityHashSet::default();
         let mut duplicates = Vec::new();
@@ -614,7 +734,7 @@ impl Changeset {
                     id,
                     source,
                     relationship,
-                    entity_field_offset,
+                    access,
                     allow_self_referential,
                     &mut attach,
                 )
@@ -657,7 +777,7 @@ impl Changeset {
         id: ComponentId,
         source: Entity,
         relationship: ComponentId,
-        entity_field_offset: usize,
+        access: RelationshipTargetsAccess,
         allow_self_referential: bool,
         attach: &mut Vec<Entity>,
     ) -> bool {
@@ -674,26 +794,31 @@ impl Changeset {
         }
         // A spawned source's relationship was written with it: it is staged, and it had none before.
         let spawned = self.spawns(source);
-        let current = current_target(world, source, relationship, entity_field_offset);
+        let current = current_targets(world, source, relationship, access);
         let (staged, previous) = if spawned {
-            (current, None)
+            (Some(current), SmallVec::new())
         } else {
             (
-                self.staged_target(source, relationship, entity_field_offset),
+                self.staged_targets(world, source, relationship, access),
                 current,
             )
         };
-        if staged == Some(target) || (staged.is_none() && previous == Some(target)) {
+        let related = match &staged {
+            Some(staged) => staged.contains(&target),
+            None => previous.contains(&target),
+        };
+        if related {
             return true;
         }
-        // A relationship inserted in the same operation wins over the target's list.
+        // A relationship written in the same operation wins over the target's list.
         if staged.is_some() {
             return false;
         }
-        if let Some(previous) = previous
-            && previous != target
-        {
-            plan.remove_source(world, source, relationship, id, previous);
+        // A relationship to at most one target leaves its previous one.
+        if access.is_single() {
+            for &previous in &previous {
+                plan.remove_source(world, source, relationship, id, previous);
+            }
         }
         attach.push(source);
         true
@@ -713,7 +838,7 @@ impl Changeset {
             let changes = self.entry(entity);
             changes
                 .edits
-                .retain(|edit| !(edit.replaces == Some(id) && edit.retargets.is_some()));
+                .retain(|edit| !(edit.replaces == Some(id) && edit.edges.is_some()));
             if !changes.spawned {
                 changes.removes.retain(|removed| *removed != id);
                 // A component requiring the relationship must not bring it back.
@@ -722,24 +847,34 @@ impl Changeset {
                 }
             }
         }
+        // Repeats go first, so that dropping an invalid target drops every copy of it.
+        for (entity, id) in plan.repeated.drain(..) {
+            self.dedup_targets(world, entity, id);
+        }
+        // Invalid targets of relationships to many entities are dropped once written.
+        for (index, &(entity, id, _)) in plan.invalid_edges.iter().enumerate() {
+            if plan.invalid_edges[..index]
+                .iter()
+                .any(|&(e, i, _)| e == entity && i == id)
+            {
+                continue;
+            }
+            let invalid: SmallVec<[Entity; 2]> = plan.invalid_edges[index..]
+                .iter()
+                .filter(|&&(e, i, _)| e == entity && i == id)
+                .map(|&(_, _, target)| target)
+                .collect();
+            self.edit_targets(world, entity, id, &invalid, &[]);
+        }
         for (source, relationship, target) in plan.detached.drain(..) {
-            let Some(&RelationshipAccessor::Relationship {
-                entity_field_offset,
-                ..
-            }) = world
-                .components()
-                .get_info(relationship)
-                .and_then(|info| info.relationship_accessor())
-            else {
-                unreachable!("relationship accessors are registered in pairs");
-            };
+            let access = targets_access(world, relationship);
             let still_related =
-                current_target(world, source, relationship, entity_field_offset) == Some(target);
+                current_targets(world, source, relationship, access).contains(&target);
             if still_related
                 && !self.replaces(source, relationship)
                 && !self.loses(source, relationship)
             {
-                self.remove_relationship(source, relationship);
+                self.remove_edge(world, source, relationship, target);
             }
         }
         let mut evicted = Vec::new();
@@ -793,7 +928,7 @@ impl Changeset {
                 &mut evicted,
             );
             for source in evicted.drain(..) {
-                self.remove_relationship(source, delta.relationship);
+                self.remove_edge(world, source, delta.relationship, target);
             }
         }
         for ((target, relationship_target), inserted) in plan.inserted_targets.drain(..) {

@@ -322,7 +322,12 @@ impl DeriveComponent {
             && let Ok(field) = relationship_field(fields, "Relationship", struct_token.span())
         {
             let relationship_member = field.ident.clone().map_or(Member::from(0), Member::Named);
-            if relationship.is_some() {
+            if relationship.is_some() && !is_entity_type(&field.ty) {
+                // Any other collection may point to many entities.
+                quote! {
+                    #FQOption::Some(#bevy_ecs::relationship::ComponentRelationshipAccessor::<Self>::relationship_many())
+                }
+            } else if relationship.is_some() {
                 quote! {
                     #FQOption::Some(
                         // Safety: we pass valid offset of a field containing Entity (obtained via offset_off!)
@@ -412,27 +417,30 @@ impl DeriveComponent {
 
         let fqdefault = FQDefault.into_token_stream();
 
+        let targets = &field.ty;
+
         Ok(Some(quote! {
             impl #impl_generics #bevy_ecs::relationship::Relationship for #struct_name #type_generics #where_clause {
                 type RelationshipTarget = #relationship_target;
                 const ALLOW_SELF_REFERENTIAL: bool = #allow_self_referential;
+                type Targets = #targets;
 
                 #[inline(always)]
-                fn get(&self) -> #bevy_ecs::entity::Entity {
-                    self.#relationship_member
+                fn targets(&self) -> &Self::Targets {
+                    &self.#relationship_member
+                }
+
+                #[inline(always)]
+                fn targets_mut_risky(&mut self) -> &mut Self::Targets {
+                    &mut self.#relationship_member
                 }
 
                 #[inline]
-                fn from(entity: #bevy_ecs::entity::Entity) -> Self {
+                fn from_targets(targets: Self::Targets) -> Self {
                     Self {
                         #(#members: #fqdefault::default(),)*
-                        #relationship_member: entity
+                        #relationship_member: targets
                     }
-                }
-
-                #[inline]
-                fn set_risky(&mut self, entity: #bevy_ecs::entity::Entity) {
-                    self.#relationship_member = entity;
                 }
             }
         }))
@@ -809,4 +817,13 @@ pub(crate) fn relationship_field<'a>(
             format!("{derive} derive expected named or unnamed struct, found unit struct."),
         )),
     }
+}
+
+/// Returns true if `ty` names [`Entity`](bevy_ecs::entity::Entity): a relationship to at most one target.
+fn is_entity_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(path)
+        if path.qself.is_none()
+            && path.path.segments.last().is_some_and(|segment| {
+                segment.ident == "Entity" && segment.arguments.is_none()
+            }))
 }
