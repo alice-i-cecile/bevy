@@ -83,7 +83,7 @@ impl World {
         let relates = |world: &World, source: Entity| {
             world
                 .get::<R>(source)
-                .is_some_and(|r| r.targets().iter().any(|t| t == target))
+                .is_some_and(|r| r.iter_targets().any(|t| t == target))
         };
 
         // Common case: only adding, or only removing, sources on a target that can hold all of them.
@@ -623,13 +623,7 @@ mod tests {
         ) -> String {
             let mut relationships: Vec<_> = relationships
                 .iter()
-                .map(|(e, r)| {
-                    (
-                        e,
-                        crate::relationship::RelationshipSourceCollection::iter(r.targets())
-                            .collect::<Vec<_>>(),
-                    )
-                })
+                .map(|(e, r)| (e, r.iter_targets().collect::<Vec<_>>()))
                 .collect();
             relationships.sort();
             let mut targets: Vec<_> = targets
@@ -2088,7 +2082,7 @@ mod tests {
             let forward: Vec<(Entity, Vec<Entity>)> = world
                 .query::<(Entity, &R)>()
                 .iter(world)
-                .map(|(source, r)| (source, r.targets().iter().collect()))
+                .map(|(source, r)| (source, r.iter_targets().collect()))
                 .collect();
             for (source, targets) in forward {
                 assert!(!targets.is_empty(), "{source} relates to nothing");
@@ -2116,7 +2110,7 @@ mod tests {
                 for source in sources {
                     let related = world
                         .get::<R>(source)
-                        .is_some_and(|r| r.targets().iter().any(|t| t == target));
+                        .is_some_and(|r| r.iter_targets().any(|t| t == target));
                     assert!(
                         related,
                         "{target} lists {source}, which does not point to it"

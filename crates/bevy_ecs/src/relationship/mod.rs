@@ -150,6 +150,12 @@ pub trait Relationship: Component + Sized {
     /// Creates this [`Relationship`] pointing to `targets`.
     fn from_targets(targets: Self::Targets) -> Self;
 
+    /// Iterates the entities this relationship points to.
+    #[inline]
+    fn iter_targets(&self) -> <Self::Targets as RelationshipSourceCollection>::SourceIter<'_> {
+        self.targets().iter()
+    }
+
     /// Creates this [`Relationship`] pointing to `entity` alone.
     #[inline]
     fn from(entity: Entity) -> Self {
@@ -828,7 +834,7 @@ impl RelationshipCollectionOps {
     pub fn for_relationship<R: Relationship>() -> Self {
         Self {
             // SAFETY: callers pass a pointer to the component these operations are registered for, an `R`.
-            for_each: |ptr, f| unsafe { ptr.deref::<R>() }.targets().iter().for_each(f),
+            for_each: |ptr, f| unsafe { ptr.deref::<R>() }.iter_targets().for_each(f),
             // SAFETY: as above.
             len: |ptr| unsafe { ptr.deref::<R>() }.targets().len(),
             add: |ptr, target| {

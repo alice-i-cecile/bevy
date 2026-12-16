@@ -85,7 +85,7 @@ pub mod prelude {
         observer::{Observer, ObserverSystemExt, On},
         query::{Added, Allow, AnyOf, Changed, Has, Or, QueryBuilder, QueryState, With, Without},
         related,
-        relationship::RelationshipTarget,
+        relationship::{Relationship, RelationshipTarget},
         resource::Resource,
         schedule::{
             common_conditions::*, ApplyDeferred, IntoScheduleConfigs, IntoSystemSet, Schedule,
