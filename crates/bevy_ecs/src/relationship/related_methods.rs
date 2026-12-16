@@ -39,7 +39,7 @@ impl<'w> EntityWorldMut<'w> {
 
     /// Relates this entity to `target` through `R`.
     ///
-    /// TODO(ALICE): NAME TO BIKESHED. THE SOURCE-SIDE COUNTERPART OF `add_related`, SAME FOR EVERY RELATIONSHIP:
+    /// TODO(ALICE): THE SOURCE-SIDE COUNTERPART OF `add_related`, SAME FOR EVERY RELATIONSHIP:
     /// A RELATIONSHIP TO AT MOST ONE ENTITY (LIKE `ChildOf`) LEAVES ITS PREVIOUS TARGET, ONE TO MANY ENTITIES KEEPS ITS OTHER TARGETS.
     /// ATOMIC; OTHER DATA IN `R` IS KEPT.
     ///
@@ -69,7 +69,7 @@ impl<'w> EntityWorldMut<'w> {
 
     /// Stops relating this entity to `target` through `R`. Does nothing if it is not related to it.
     ///
-    /// TODO(ALICE): NAME TO BIKESHED. THE SOURCE-SIDE COUNTERPART OF `remove_related`, SAME FOR EVERY RELATIONSHIP:
+    /// TODO(ALICE): THE SOURCE-SIDE COUNTERPART OF `remove_related`, SAME FOR EVERY RELATIONSHIP:
     /// `R` IS REMOVED ONCE IT POINTS TO NOTHING. ATOMIC.
     ///
     /// # Errors
@@ -450,6 +450,26 @@ impl<'a> EntityCommands<'a> {
 
         self.queue(move |mut entity: EntityWorldMut| {
             entity.remove_related::<R>(&related)?;
+            Ok::<(), RelationshipError>(())
+        })
+    }
+
+    /// Relates this entity to `target` through `R`.
+    ///
+    /// See [`EntityWorldMut::relate`].
+    pub fn relate<R: Relationship>(&mut self, target: Entity) -> &mut Self {
+        self.queue(move |mut entity: EntityWorldMut| {
+            entity.relate::<R>(target)?;
+            Ok::<(), RelationshipError>(())
+        })
+    }
+
+    /// Stops relating this entity to `target` through `R`. Does nothing if it is not related to it.
+    ///
+    /// See [`EntityWorldMut::unrelate`].
+    pub fn unrelate<R: Relationship>(&mut self, target: Entity) -> &mut Self {
+        self.queue(move |mut entity: EntityWorldMut| {
+            entity.unrelate::<R>(target)?;
             Ok::<(), RelationshipError>(())
         })
     }

@@ -2173,6 +2173,17 @@ mod tests {
             assert_eq!(world.get::<ChildOf>(k).unwrap().parent(), q);
             assert!(!world.entity(p).contains::<Children>());
             assert_hierarchy_consistent(&mut world);
+
+            // And as commands.
+            world
+                .commands()
+                .entity(s)
+                .relate::<Likes>(a)
+                .relate::<Likes>(b)
+                .unrelate::<Likes>(a);
+            world.flush();
+            assert_eq!(world.get::<Likes>(s).unwrap().0, vec![b]);
+            assert_consistent::<Likes>(&mut world);
             Ok(())
         }
 
