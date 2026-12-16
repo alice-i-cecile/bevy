@@ -170,6 +170,7 @@ impl RelationshipWrites {
     }
 
     /// Stages `write` for `entity`, which must not have a staged change.
+    #[inline]
     pub(crate) fn stage(&mut self, entity: Entity, write: SourceWrite) {
         debug_assert!(!self.contains(entity));
         self.staged.push(Staged {
@@ -327,6 +328,10 @@ impl RelationshipWrites {
     }
 
     fn bundle(&mut self, world: &mut World, id: ComponentId) -> BundleId {
+        if self.bundles_world != Some(world.id()) {
+            self.bundles.clear();
+            self.bundles_world = Some(world.id());
+        }
         if let Some(&(_, bundle)) = self.bundles.iter().find(|(bundle_id, _)| *bundle_id == id) {
             return bundle;
         }
@@ -345,10 +350,6 @@ impl RelationshipWrites {
         world: &mut World,
         caller: MaybeLocation,
     ) -> Result<(), EntityNotSpawnedError> {
-        if self.bundles_world != Some(world.id()) {
-            self.bundles.clear();
-            self.bundles_world = Some(world.id());
-        }
         for staged in &mut self.staged {
             let old = world.entities().get_spawned(staged.entity)?.archetype_id;
             staged.old = old;

@@ -10,7 +10,6 @@ use smallvec::SmallVec;
 
 use super::{relationship_writes::SourceWrite, targets_access, Changeset, PendingValue};
 use crate::{
-    archetype::ArchetypeId,
     component::ComponentId,
     entity::{Entity, EntityHashSet},
     relationship::{
@@ -133,15 +132,17 @@ impl Plan {
                         .copied()
                 };
                 let index = found.unwrap_or_else(|| {
-                    self.deltas.push(TargetDelta {
-                        target,
-                        relationship_target,
-                        relationship,
-                        ops: target_ops(world, relationship_target),
-                        indexed: is_indexed(world, relationship_target),
-                        removes: SmallVec::new(),
-                        adds: SmallVec::new(),
-                    });
+                    // Builds the delta in place: `push` copies it through the stack, which stalls.
+                    self.deltas
+                        .resize_with(self.deltas.len() + 1, || TargetDelta {
+                            target,
+                            relationship_target,
+                            relationship,
+                            ops: target_ops(world, relationship_target),
+                            indexed: is_indexed(world, relationship_target),
+                            removes: SmallVec::new(),
+                            adds: SmallVec::new(),
+                        });
                     let index = self.deltas.len() - 1;
                     if self.deltas.len() == Self::INDEXED_LEN + 1 {
                         self.delta_indices.extend(
@@ -431,8 +432,6 @@ impl Changeset {
             }
         }
 
-        // The relationships of the last spawned archetype seen, as spawned entities usually share one.
-        let mut spawned_relationships: Option<(ArchetypeId, SmallVec<[ComponentId; 2]>)> = None;
         for (source, write) in self.scratch().lane.iter() {
             match *write {
                 SourceWrite::Insert(ref value) => {
@@ -447,26 +446,15 @@ impl Changeset {
                 SourceWrite::Remove(id) => self.gather_removed(world, plan, source, id),
                 SourceWrite::Spawned => {
                     let archetype = world.entities().get_spawned(source).unwrap().archetype_id;
-                    if spawned_relationships
-                        .as_ref()
-                        .is_none_or(|(cached, _)| *cached != archetype)
-                    {
-                        let ids = world.archetypes[archetype]
-                            .components()
-                            .iter()
-                            .copied()
-                            .filter(|&id| {
-                                components
-                                    .get_info(id)
-                                    .is_some_and(|info| info.relationship_accessor().is_some())
-                            })
-                            .collect();
-                        spawned_relationships = Some((archetype, ids));
-                    }
-                    for &id in &spawned_relationships.as_ref().unwrap().1 {
-                        let ptr = world.get_by_id(source, id).unwrap();
-                        let ptr = NonNull::new(ptr.as_ptr().cast_mut()).unwrap();
-                        self.gather_written(world, plan, source, id, ptr, true);
+                    for &id in world.archetypes[archetype].components() {
+                        if components
+                            .get_info(id)
+                            .is_some_and(|info| info.relationship_accessor().is_some())
+                        {
+                            let ptr = world.get_by_id(source, id).unwrap();
+                            let ptr = NonNull::new(ptr.as_ptr().cast_mut()).unwrap();
+                            self.gather_written(world, plan, source, id, ptr, true);
+                        }
                     }
                 }
                 SourceWrite::Despawn | SourceWrite::Cancelled => {}
