@@ -30,7 +30,7 @@ pub use spawn_batch::*;
 
 use crate::entity::EntityHashSet;
 use crate::{
-    archetype::{ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
+    archetype::{ArchetypeCreated, ArchetypeFlags, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
     bundle::{
         Bundle, BundleId, BundleInfo, BundleInserter, BundleSpawner, Bundles, DynamicBundle,
         InsertMode, NoBundleEffect,
@@ -53,7 +53,7 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
-    relationship::InPlaceEdits,
+    relationship::{InPlaceEdits, RelationshipAccessor},
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
@@ -625,8 +625,23 @@ impl World {
         &mut self,
         descriptor: ComponentDescriptor,
     ) -> ComponentId {
-        self.components_registrator()
-            .register_component_with_descriptor(descriptor)
+        let id = self
+            .components_registrator()
+            .register_component_with_descriptor(descriptor);
+        // Completing a relationship makes its other side, which may already be in archetypes, part of a relationship.
+        if let Some(counterpart) = self
+            .components
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+            .map(RelationshipAccessor::counterpart_id)
+        {
+            let mut flags = ArchetypeFlags::empty();
+            if let Some(info) = self.components.get_info(counterpart) {
+                info.update_archetype_flags(&mut flags);
+            }
+            self.archetypes.update_flags(counterpart, flags, true);
+        }
+        id
     }
 
     /// Registers a new [`Resource`] type and returns the [`ComponentId`] created for it.
@@ -2695,6 +2710,7 @@ impl World {
             .explicit_components()
             .to_vec();
         let mut changes = Changeset::new_in(self, caller);
+        changes.reserve(batch.size_hint().0);
         let mut invalid = Vec::new();
         for (entity, bundle) in batch {
             if self.entities().get_spawned(entity).is_err() {

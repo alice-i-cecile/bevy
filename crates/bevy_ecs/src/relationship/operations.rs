@@ -111,6 +111,7 @@ impl World {
         let kept: EntityHashSet = sources.iter().collect();
 
         let mut changes = Changeset::new_in(self, caller);
+        changes.reserve(existing.len() + added.len() + 1);
         let relationship = self.register_component::<R>();
         let relationship_target = self.register_component::<R::RelationshipTarget>();
         // Previous targets of sources that move to `target`, and the sources they lose.
@@ -1114,5 +1115,77 @@ mod tests {
         world.entity_mut(e).remove::<ChildOf>();
         world.entity_mut(e).insert_if_new(Adopted);
         assert_eq!(world.entity(e).get::<ChildOf>().unwrap().parent(), p1);
+    }
+
+    #[test]
+    fn commands_queued_by_remove_observers_see_both_sides_updated() {
+        #[derive(Component)]
+        #[relationship(relationship_target = LikedBy)]
+        struct Likes(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct LikedBy(Vec<Entity>);
+
+        #[derive(Resource, Default)]
+        struct Seen(Vec<usize>);
+
+        let mut world = World::new();
+        world.init_resource::<Seen>();
+        let target = world.spawn_empty().id();
+        let a = world.spawn(Likes(target)).id();
+        world.spawn(Likes(target));
+        world.add_observer(move |_: On<Remove<Likes>>, mut commands: Commands| {
+            commands.queue(move |world: &mut World| {
+                let len = world
+                    .get::<LikedBy>(target)
+                    .map_or(0, |liked| liked.0.len());
+                world.resource_mut::<Seen>().0.push(len);
+            });
+            // Despawning the target from a command must not break the removal.
+            commands.entity(target).despawn();
+        });
+
+        let likes = world.component_id::<Likes>().unwrap();
+        world.entity_mut(a).remove_by_id(likes);
+
+        // The removal's command sees the target listing only the other source. Despawning the target then
+        // detaches that source too, whose own command runs after the target is gone.
+        assert_eq!(world.resource::<Seen>().0, vec![1, 0]);
+        assert!(world.get_entity(target).is_err());
+    }
+
+    #[test]
+    fn linked_despawn_counts_removals_per_relationship() {
+        #[derive(Component)]
+        #[relationship(relationship_target = Followers)]
+        struct Follows(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Follows)]
+        struct Followers(Vec<Entity>);
+
+        #[derive(Component)]
+        #[relationship(relationship_target = Likers)]
+        struct Likes(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct Likers(Vec<Entity>);
+
+        let mut world = World::new();
+        world.register_component::<Follows>();
+        world.register_component::<Likes>();
+        let target = world.spawn_empty().id();
+        let e = world.spawn((Likes(target), Follows(target))).id();
+        world.spawn(ChildOf(e));
+        world.spawn(Follows(target));
+        world.spawn(Follows(target));
+
+        world.despawn(e);
+
+        // `Likers` lost its only source, while `Followers` keeps two.
+        assert!(!world.entity(target).contains::<Likers>());
+        assert_eq!(world.entity(target).get::<Followers>().unwrap().0.len(), 2);
     }
 }

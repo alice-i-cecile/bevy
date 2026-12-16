@@ -60,8 +60,8 @@ pub(crate) struct Changeset {
 
 struct EntityChanges {
     entity: Entity,
-    inserts: Vec<PendingValue>,
-    removes: Vec<ComponentId>,
+    inserts: SmallVec<[PendingValue; 2]>,
+    removes: SmallVec<[ComponentId; 2]>,
     edits: Vec<Edit>,
     despawn: bool,
     /// The entity was just spawned and written without triggering any lifecycle events.
@@ -119,7 +119,7 @@ struct EntityPlan {
     /// The archetype after removing suppressed components the insertion required, and the bundle used to get there.
     suppressed: Option<(BundleId, ArchetypeId)>,
     /// Components whose value is overwritten or removed, explicitly or not.
-    touched: Vec<ComponentId>,
+    touched: SmallVec<[ComponentId; 4]>,
 }
 
 impl EntityPlan {
@@ -181,8 +181,8 @@ impl Changeset {
             None => {
                 self.entries.push(EntityChanges {
                     entity,
-                    inserts: Vec::new(),
-                    removes: Vec::new(),
+                    inserts: SmallVec::new(),
+                    removes: SmallVec::new(),
                     edits: Vec::new(),
                     despawn: false,
                     spawned: false,
@@ -256,7 +256,7 @@ impl Changeset {
             PendingValue { id, ptr, drop }.drop_value();
             return;
         }
-        changes.removes.retain(|&removed| removed != id);
+        changes.removes.retain(|removed| *removed != id);
         if let Some(existing) = changes.inserts.iter_mut().find(|value| value.id == id) {
             core::mem::replace(existing, PendingValue { id, ptr, drop }).drop_value();
         } else {
@@ -325,8 +325,8 @@ impl Changeset {
     pub(crate) fn push_spawned(&mut self, entity: Entity) {
         self.entries.push(EntityChanges {
             entity,
-            inserts: Vec::new(),
-            removes: Vec::new(),
+            inserts: SmallVec::new(),
+            removes: SmallVec::new(),
             edits: Vec::new(),
             despawn: false,
             spawned: true,
@@ -687,7 +687,7 @@ impl Changeset {
         for changes in self.entries.iter().filter(|changes| !changes.despawn) {
             let source = changes.entity;
             // Relationships being written, and the target each points to.
-            let written: Vec<(ComponentId, NonNull<u8>)> = if changes.spawned {
+            let written: SmallVec<[(ComponentId, NonNull<u8>); 2]> = if changes.spawned {
                 let location = world.entities().get_spawned(source).unwrap();
                 if !world.archetypes[location.archetype_id].has_relationships() {
                     continue;
@@ -895,7 +895,7 @@ impl Changeset {
             let had_component = world.entity(entity).contains_id(id);
             let changes = self.entry(entity);
             if !changes.spawned {
-                changes.removes.retain(|&removed| removed != id);
+                changes.removes.retain(|removed| *removed != id);
                 // A component requiring the relationship must not bring it back.
                 if !had_component {
                     changes.suppressed.push(id);
@@ -1100,7 +1100,8 @@ impl Changeset {
             }
 
             if !changes.inserts.is_empty() {
-                let ids: Vec<ComponentId> = changes.inserts.iter().map(|value| value.id).collect();
+                let ids: SmallVec<[ComponentId; 4]> =
+                    changes.inserts.iter().map(|value| value.id).collect();
                 let bundle_id =
                     world
                         .bundles

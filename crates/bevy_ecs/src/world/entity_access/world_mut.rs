@@ -1531,9 +1531,39 @@ impl<'w> EntityWorldMut<'w> {
         if let Some(edits) =
             InPlaceEdits::plan(self.world, self.entity, present.iter().copied(), false)
         {
-            // Observers see the targets still listing this entity, which is removed from them with the components.
-            self.remove_by_ids_with_caller(&present, caller, BundleRemover::empty_pre_remove);
+            // Observers see the targets still listing this entity, which is removed from them with the components,
+            // before any queued command runs.
+            let location = self.location();
+            let bundle_id = self.world.bundles.init_dynamic_info(
+                &mut self.world.storages,
+                &self.world.components,
+                &present,
+            );
+            let change_tick = self.world.change_tick();
+            // SAFETY: `bundle_id` was just initialized, and the archetype is valid, since we are in it.
+            if let Some(mut remover) = unsafe {
+                BundleRemover::new_with_id(
+                    self.world,
+                    location.archetype_id,
+                    bundle_id,
+                    change_tick,
+                    false,
+                )
+            } {
+                // SAFETY: `location` is this entity's current location, in the remover's archetype.
+                let (location, ()) = unsafe {
+                    remover.remove(
+                        self.entity,
+                        location,
+                        caller,
+                        BundleRemover::empty_pre_remove,
+                    )
+                };
+                self.location = Some(location);
+            }
             edits.apply(self.world);
+            self.world.flush();
+            self.update_location();
             return true;
         }
         let mut changes = Changeset::new(caller);

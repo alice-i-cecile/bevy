@@ -322,11 +322,6 @@ impl World {
     }
 }
 
-/// Relationship changes for one entity that can all be made by editing existing target collections in place.
-///
-/// When possible, this skips planning a [`Changeset`]: the entity's own change is made as usual,
-/// and the targets are edited before any [`Add`](crate::lifecycle::Add) or [`Insert`](crate::lifecycle::Insert)
-/// is triggered, keeping both sides consistent for observers.
 /// The operations of the relationship target component `id`.
 #[inline]
 fn target_ops(world: &World, id: ComponentId) -> RelationshipTargetOps {
@@ -340,6 +335,11 @@ fn target_ops(world: &World, id: ComponentId) -> RelationshipTargetOps {
     }
 }
 
+/// Relationship changes for one entity that can all be made by editing existing target collections in place.
+///
+/// When possible, this skips planning a [`Changeset`]: the entity's own change is made as usual,
+/// and the targets are edited before any [`Add`](crate::lifecycle::Add) or [`Insert`](crate::lifecycle::Insert)
+/// is triggered, keeping both sides consistent for observers.
 pub(crate) struct InPlaceEdits {
     entity: Entity,
     /// Each target, its relationship target component, and whether `entity` is added to (or removed from) it.
@@ -473,7 +473,7 @@ impl SubtreeDespawn {
         subtree: &[Entity],
         members: &crate::entity::EntityHashSet,
     ) -> Option<Self> {
-        use crate::entity::EntityHashMap;
+        use bevy_platform::collections::HashMap;
 
         let is_member = |entity: Entity| {
             if members.is_empty() {
@@ -484,7 +484,8 @@ impl SubtreeDespawn {
         };
         let mut edits = Vec::new();
         // Sources removed from each outside target, to check it is not emptied.
-        let mut removed: EntityHashMap<(ComponentId, usize)> = EntityHashMap::default();
+        // Keyed by target and relationship target component.
+        let mut removed: HashMap<(Entity, ComponentId), usize> = HashMap::default();
         for &entity in subtree {
             let location = world.entities().get_spawned(entity).ok()?;
             let archetype = &world.archetypes()[location.archetype_id];
@@ -512,7 +513,7 @@ impl SubtreeDespawn {
                         else {
                             return None;
                         };
-                        removed.entry(target).or_insert((relationship_target, 0)).1 += 1;
+                        *removed.entry((target, relationship_target)).or_default() += 1;
                         edits.push((target, relationship_target, entity));
                     }
                     Some(&RelationshipAccessor::RelationshipTarget { iter, .. }) => {
@@ -526,7 +527,7 @@ impl SubtreeDespawn {
                 }
             }
         }
-        for (&target, &(relationship_target, count)) in &removed {
+        for (&(target, relationship_target), &count) in &removed {
             let Some(&RelationshipAccessor::RelationshipTarget { iter, .. }) = world
                 .components()
                 .get_info(relationship_target)
