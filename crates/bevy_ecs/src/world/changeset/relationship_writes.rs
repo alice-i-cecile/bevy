@@ -538,6 +538,12 @@ impl RelationshipWrites {
             }
         }
 
+        self.edit_targets(world);
+        despawned
+    }
+
+    /// Makes every in-place target edit, without triggering any lifecycle event.
+    fn edit_targets(&self, world: &mut World) {
         for edit in &self.target_edits {
             if let Ok(target) = world.get_entity_mut(edit.target) {
                 (edit.edit)(
@@ -548,7 +554,125 @@ impl RelationshipWrites {
                 );
             }
         }
-        despawned
+    }
+
+    /// Applies a lone staged insertion, removal, despawn or spawn in one step, with the usual lifecycle events,
+    /// editing the targets between its writes and its [`Add`](crate::lifecycle::Add) and
+    /// [`Insert`](crate::lifecycle::Insert) events.
+    ///
+    /// This is equivalent to [`Self::prepare`], the trigger passes and [`Self::write`] for a single change.
+    /// Returns `None`, changing nothing, for anything else.
+    pub(crate) fn apply_single(
+        &mut self,
+        world: &mut World,
+        caller: MaybeLocation,
+    ) -> Option<Result<SmallVec<[Entity; 1]>, EntityNotSpawnedError>> {
+        let [staged] = self.staged.as_slice() else {
+            return None;
+        };
+        let entity = staged.entity;
+        let id = match staged.write {
+            SourceWrite::Insert(PendingValue { id, .. }) | SourceWrite::Remove(id) => Some(id),
+            SourceWrite::Despawn | SourceWrite::Spawned => None,
+            SourceWrite::Retarget { .. } | SourceWrite::Cancelled => return None,
+        };
+        let location = match world.entities().get_spawned(entity) {
+            Ok(location) => location,
+            Err(error) => return Some(Err(error)),
+        };
+        let bundle = id.map(|id| self.bundle(world, id));
+        let change_tick = world.change_tick();
+        let mut despawned = SmallVec::new();
+        match self.staged[0].write {
+            SourceWrite::Remove(_) => {
+                // SAFETY: `bundle` is initialized, and `location` is the entity's current location.
+                if let Some(mut remover) = unsafe {
+                    BundleRemover::new_with_id(
+                        world,
+                        location.archetype_id,
+                        bundle.unwrap(),
+                        change_tick,
+                        false,
+                    )
+                } {
+                    // SAFETY: `location` is the entity's location, in the remover's archetype.
+                    unsafe {
+                        remover.remove(entity, location, caller, BundleRemover::empty_pre_remove);
+                    }
+                }
+                self.edit_targets(world);
+            }
+            SourceWrite::Insert(ref mut value) => {
+                // Ownership of the value moves into the world: if writing panics, it leaks instead of being dropped twice.
+                let ptr = value.ptr;
+                value.drop = None;
+                let id = id.unwrap();
+                // SAFETY: `id` is registered.
+                let storage_type =
+                    unsafe { world.components().get_info_unchecked(id) }.storage_type();
+                // SAFETY: `bundle` is initialized, and `location` is the entity's current location.
+                let mut inserter = unsafe {
+                    BundleInserter::new_with_id(
+                        world,
+                        location.archetype_id,
+                        bundle.unwrap(),
+                        change_tick,
+                    )
+                };
+                // SAFETY:
+                // - `entity` is in the inserter's archetype, at `location`.
+                // - `ptr` owns a value of `id`, the bundle's only component, stored as `storage_type`.
+                // - Editing targets in place makes no structural change.
+                unsafe {
+                    inserter.trigger_before_insert(entity, InsertMode::Replace, caller);
+                    write_dynamic_bundle(
+                        &mut inserter,
+                        entity,
+                        location,
+                        core::iter::once(OwningPtr::new(ptr)),
+                        core::iter::once(storage_type),
+                        InsertMode::Replace,
+                        caller,
+                    );
+                    self.edit_targets(inserter.world_mut());
+                }
+                inserter.trigger_after_insert(entity, InsertMode::Replace, caller);
+            }
+            SourceWrite::Despawn => {
+                let mut despawning = world.entity_mut(entity);
+                despawning.trigger_before_despawn(caller);
+                despawning.despawn_no_free_no_flush_untriggered(caller);
+                despawned.push(despawning.id());
+                self.edit_targets(world);
+            }
+            SourceWrite::Spawned => {
+                self.edit_targets(world);
+                let world = world.as_unsafe_world_cell();
+                // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
+                let archetype = &world.archetypes()[location.archetype_id];
+                // SAFETY: We hold no other references into the world.
+                let mut deferred = unsafe { world.into_deferred() };
+                // SAFETY: Every component comes from an archetype in this world.
+                unsafe {
+                    deferred.trigger_on_add(
+                        None,
+                        archetype,
+                        entity,
+                        archetype.components(),
+                        caller,
+                    );
+                    deferred.trigger_on_insert(
+                        None,
+                        archetype,
+                        entity,
+                        archetype.components(),
+                        caller,
+                    );
+                }
+            }
+            SourceWrite::Retarget { .. } | SourceWrite::Cancelled => unreachable!(),
+        }
+        Some(Ok(despawned))
     }
 
     /// Triggers [`Add`](crate::lifecycle::Add).

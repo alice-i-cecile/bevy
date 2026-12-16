@@ -590,6 +590,13 @@ impl Changeset {
             world.entities().get_spawned(changes.entity)?;
         }
         let caller = self.caller;
+        if self.entries.is_empty()
+            && let Some(result) = self.scratch_mut().lane.apply_single(world, caller)
+        {
+            let despawned = result?;
+            self.recycle(world);
+            return Ok(despawned);
+        }
         // Compact changes come first in each phase; either kind may be absent.
         let lane = !self.scratch_mut().lane.is_staged_empty();
         let entries = !self.entries.is_empty();
