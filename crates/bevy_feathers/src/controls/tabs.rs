@@ -1002,11 +1002,11 @@ impl Plugin for FeathersTabsPlugin {
 
 #[cfg(test)]
 mod tests {
-    use bevy_ecs::error::Result;
     use super::*;
     use bevy_app::{App, TaskPoolPlugin};
     use bevy_asset::{AssetApp, AssetPlugin};
     use bevy_color::Alpha;
+    use bevy_ecs::error::Result;
     use bevy_picking::events::DragEntry;
     use bevy_scene::{ScenePlugin, WorldSceneExt};
     use bevy_ui::widget::Text;
