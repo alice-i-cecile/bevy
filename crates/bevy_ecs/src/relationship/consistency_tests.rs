@@ -328,7 +328,6 @@ fn linked_clone() {
 }
 
 #[test]
-#[ignore = "moving a relationship leaves its target listing the original"]
 fn move_relationship() {
     let (mut world, log) = watched_world();
     let parent = world.spawn_empty().id();

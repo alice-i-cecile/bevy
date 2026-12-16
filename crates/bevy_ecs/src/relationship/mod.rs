@@ -375,19 +375,10 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
             context.queue_entity_clone(entity);
         }
     } else if context.moving() {
-        let target = context.target();
+        // Inserting the moved target points its sources at it.
         let collection = cloned.collection_mut_risky();
         for entity in component.iter() {
             collection.add(entity);
-            context.queue_deferred(move |world, _mapper| {
-                // We don't want relationships hooks to run because we are manually constructing the collection here
-                _ = DeferredWorld::from(world)
-                    .modify_component_with_relationship_hook_mode::<T::Relationship, ()>(
-                        entity,
-                        RelationshipHookMode::Skip,
-                        |r| r.set_risky(target),
-                    );
-            });
         }
     }
 }

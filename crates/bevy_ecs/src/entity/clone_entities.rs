@@ -551,6 +551,17 @@ impl EntityCloner {
                 break;
             }
         }
+        // Originals lose what was moved once every linked clone has it, leaves first.
+        for (source, components) in state.moved_from.drain(..).rev() {
+            if let Ok(mut source) = world.get_entity_mut(source) {
+                source.remove_by_ids_with_caller(
+                    &components,
+                    MaybeLocation::caller(),
+                    RelationshipHookMode::Run,
+                    BundleRemover::empty_pre_remove,
+                );
+            }
+        }
         target
     }
 
@@ -683,22 +694,12 @@ impl EntityCloner {
             panic!("Target entity does not exist");
         }
 
+        // Components cloned rather than moved, which the source loses later.
+        let mut cloned_components = Vec::new();
         if state.move_components {
+            cloned_components = deferred_cloned_component_ids;
+            cloned_components.extend(&bundle_scratch.component_ids);
             let mut source_entity = world.entity_mut(source);
-
-            let cloned_components = if deferred_cloned_component_ids.is_empty() {
-                &bundle_scratch.component_ids
-            } else {
-                // Remove all cloned components with drop by concatenating both vectors
-                deferred_cloned_component_ids.extend(&bundle_scratch.component_ids);
-                &deferred_cloned_component_ids
-            };
-            source_entity.remove_by_ids_with_caller(
-                cloned_components,
-                MaybeLocation::caller(),
-                RelationshipHookMode::RunIfNotLinked,
-                BundleRemover::empty_pre_remove,
-            );
 
             let table_row = source_entity.location().table_row;
 
@@ -706,7 +707,7 @@ impl EntityCloner {
             source_entity.remove_by_ids_with_caller(
                 &moved_components,
                 MaybeLocation::caller(),
-                RelationshipHookMode::RunIfNotLinked,
+                RelationshipHookMode::Run,
                 |sparse_sets, mut table, components, bundle| {
                     for &component_id in bundle {
                         let Some(component_ptr) = sparse_sets
@@ -751,6 +752,11 @@ impl EntityCloner {
         // - All `component_ids` are from the same world as `target` entity
         // - All `component_data_ptrs` are valid types represented by `component_ids`
         unsafe { bundle_scratch.write(world, target, relationship_hook_insert_mode) };
+
+        // The original loses its cloned components once every linked clone is written, so that moved relationships keep their data.
+        if state.move_components {
+            state.moved_from.push((source, cloned_components));
+        }
         target
     }
 }
@@ -763,6 +769,8 @@ struct EntityClonerState {
     default_clone_fn: ComponentCloneFn,
     clone_queue: VecDeque<Entity>,
     deferred_commands: VecDeque<Box<dyn FnOnce(&mut World, &mut dyn EntityMapper)>>,
+    /// Entities moved from, in order, with the cloned components they lose once every linked clone is written.
+    moved_from: Vec<(Entity, Vec<ComponentId>)>,
 }
 
 impl Default for EntityClonerState {
@@ -774,6 +782,7 @@ impl Default for EntityClonerState {
             clone_behavior_overrides: Default::default(),
             clone_queue: Default::default(),
             deferred_commands: Default::default(),
+            moved_from: Vec::new(),
         }
     }
 }
