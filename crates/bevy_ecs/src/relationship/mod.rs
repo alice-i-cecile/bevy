@@ -325,9 +325,14 @@ pub(crate) fn plan_sources(
     {
         // SAFETY: `current` is the component `id`, which `ops` was registered for.
         let len = unsafe { (ops.len)(current) };
-        let removes_all =
-            removes.len() >= len && removes.iter().copied().collect::<EntityHashSet>().len() == len;
-        if adds.is_empty() && removes_all {
+        let removes_all = adds.is_empty() && removes.len() >= len && {
+            // Removed sources usually arrive in order, which sorts in linear time.
+            let mut distinct = removes.to_vec();
+            distinct.sort_unstable();
+            distinct.dedup();
+            distinct.len() == len
+        };
+        if removes_all {
             changes.remove_relationship(target, id);
         } else {
             changes.edit_target(target, id, ops, removes, adds);
