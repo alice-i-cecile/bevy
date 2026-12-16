@@ -250,38 +250,51 @@ impl World {
         let mut next = 0;
         while let Some(&entity) = subtree.get(next) {
             next += 1;
-            let location = self.entities().get_spawned(entity).unwrap();
-            let archetype = &self.archetypes()[location.archetype_id];
-            if !archetype.has_linked_relationship_targets() {
-                continue;
-            }
-            for &id in archetype.components() {
-                let Some(&RelationshipAccessor::RelationshipTarget {
-                    ops,
-                    linked_spawn: true,
-                    ..
-                }) = self
-                    .components()
-                    .get_info(id)
-                    .and_then(|info| info.relationship_accessor())
-                else {
-                    continue;
-                };
-                let ptr = self.get_by_id(entity, id).unwrap();
-                // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
-                unsafe {
-                    let len = (ops.len)(ptr);
-                    visited.reserve(len);
-                    subtree.reserve(len);
-                    (ops.for_each)(ptr, &mut |source| {
-                        if spawned(source) && visited.insert(source) {
-                            subtree.push(source);
-                        }
-                    });
-                }
-            }
+            self.for_each_linked(entity, |len, sources| {
+                visited.reserve(len);
+                subtree.reserve(len);
+                sources(&mut |source| {
+                    if spawned(source) && visited.insert(source) {
+                        subtree.push(source);
+                    }
+                });
+            });
         }
         subtree
+    }
+
+    /// Calls `f` for each [`RelationshipTarget`] of `entity` with [`LINKED_SPAWN`](RelationshipTarget::LINKED_SPAWN),
+    /// with its number of sources and a function visiting each of them.
+    ///
+    /// `entity` must exist.
+    pub(crate) fn for_each_linked(
+        &self,
+        entity: Entity,
+        mut f: impl FnMut(usize, &mut dyn FnMut(&mut dyn FnMut(Entity))),
+    ) {
+        let location = self.entities().get_spawned(entity).unwrap();
+        let archetype = &self.archetypes()[location.archetype_id];
+        if !archetype.has_linked_relationship_targets() {
+            return;
+        }
+        for &id in archetype.components() {
+            let Some(&RelationshipAccessor::RelationshipTarget {
+                ops,
+                linked_spawn: true,
+                ..
+            }) = self
+                .components()
+                .get_info(id)
+                .and_then(|info| info.relationship_accessor())
+            else {
+                continue;
+            };
+            let ptr = self.get_by_id(entity, id).unwrap();
+            // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
+            let len = unsafe { (ops.len)(ptr) };
+            // SAFETY: as above.
+            f(len, &mut |visit| unsafe { (ops.for_each)(ptr, visit) });
+        }
     }
 }
 

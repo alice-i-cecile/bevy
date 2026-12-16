@@ -257,7 +257,7 @@ impl<'w> EntityWorldMut<'w> {
         let caller = MaybeLocation::caller();
         self.world_scope(|world| {
             let mut changes = Changeset::new_in(world, caller);
-            changes.despawn_all(&world.linked_subtree(&sources));
+            changes.despawn_linked(world, &sources);
             changes.plan_relationships(world);
             // Every despawned entity exists, and other entities are only planned if they exist.
             changes.apply(world).expect("planned entities exist");

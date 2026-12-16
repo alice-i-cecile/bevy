@@ -165,6 +165,36 @@ impl RelationshipWrites {
         }
     }
 
+    /// Stages `write` for `entity` unless it already has a staged change. Returns true if it was staged.
+    pub(crate) fn stage_new(&mut self, entity: Entity, write: SourceWrite) -> bool {
+        if self.staged.len() <= Self::INDEXED_LEN {
+            if self.contains(entity) {
+                return false;
+            }
+            self.stage(entity, write);
+            return true;
+        }
+        let index = self.staged.len();
+        match self.indices.entry(entity) {
+            bevy_platform::collections::hash_map::Entry::Occupied(_) => false,
+            bevy_platform::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(index);
+                self.staged.push(Staged {
+                    entity,
+                    write,
+                    old: ArchetypeId::EMPTY,
+                    new: ArchetypeId::EMPTY,
+                });
+                true
+            }
+        }
+    }
+
+    /// The entity of the `index`th staged change, if there is one.
+    pub(crate) fn staged_entity(&self, index: usize) -> Option<Entity> {
+        self.staged.get(index).map(|staged| staged.entity)
+    }
+
     /// Drops the change staged for `entity`, if any.
     pub(crate) fn cancel(&mut self, entity: Entity) {
         let index = if self.staged.len() <= Self::INDEXED_LEN {

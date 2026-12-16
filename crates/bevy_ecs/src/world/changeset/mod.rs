@@ -540,23 +540,35 @@ impl Changeset {
         }
     }
 
-    /// Records despawning each of `entities`, which must be distinct.
-    pub(crate) fn despawn_all(&mut self, entities: &[Entity]) {
-        // Nothing staged yet: no entity can have a change, so each is staged directly.
-        if entities.len() > 1
-            && self.compact
-            && self.entries.is_empty()
-            && self.scratch().lane.is_staged_empty()
-        {
-            let lane = &mut self.scratch_mut().lane;
-            lane.reserve(entities.len());
-            for &entity in entities {
-                lane.stage(entity, SourceWrite::Despawn);
+    /// Records despawning `roots` and every entity linked to them, as [`World::linked_subtree`] lists them:
+    /// breadth-first, roots first, skipping entities that do not exist.
+    pub(crate) fn despawn_linked(&mut self, world: &World, roots: &[Entity]) {
+        if !(self.compact && self.entries.is_empty() && self.scratch().lane.is_staged_empty()) {
+            for entity in world.linked_subtree(roots) {
+                self.despawn(entity);
             }
             return;
         }
-        for &entity in entities {
-            self.despawn(entity);
+        // Nothing staged yet: the lane is both the queue and the set of entities already found.
+        let spawned = |entity: Entity| world.entities().get_spawned(entity).is_ok();
+        let lane = &mut self.scratch_mut().lane;
+        lane.reserve(roots.len());
+        for &root in roots {
+            if spawned(root) {
+                lane.stage_new(root, SourceWrite::Despawn);
+            }
+        }
+        let mut next = 0;
+        while let Some(entity) = lane.staged_entity(next) {
+            next += 1;
+            world.for_each_linked(entity, |len, sources| {
+                lane.reserve(len);
+                sources(&mut |source| {
+                    if spawned(source) {
+                        lane.stage_new(source, SourceWrite::Despawn);
+                    }
+                });
+            });
         }
     }
 
