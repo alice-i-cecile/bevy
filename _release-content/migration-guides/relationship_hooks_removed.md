@@ -10,7 +10,7 @@ pull_requests: []
 - CHANGED: `RelationshipAccessorInitializer` (ONLY AFFECTS DYNAMIC RELATIONSHIP COMPONENTS REGISTERED BY HAND):
   - NEW `register_counterpart: Option<fn>` ON BOTH VARIANTS; `None` IF YOU REGISTER BOTH SIDES YOURSELF.
   - `Relationship` GAINS `from`: BUILDS A VALUE POINTING TO AN ENTITY (DYNAMIC `Relationship::from`). NEEDED BECAUSE INSERTING A TARGET NOW GIVES ITS LISTED SOURCES A RELATIONSHIP.
-  - `RelationshipTarget`: `iter` REPLACED BY `ops: RelationshipTargetOps`, A PUBLIC STRUCT OF TYPE-ERASED COLLECTION FUNCTIONS (`for_each`, `len`, `add`, `remove`, `clear`, `from_sources`, `single`). TYPED: `RelationshipTargetOps::new::<T>()`. UNTYPED: FILL IN THE FUNCTIONS; SAME SAFETY CONTRACT AS THE REST OF `ComponentDescriptor::new_with_layout`.
+  - `RelationshipTarget`: `iter` REPLACED BY `ops: RelationshipCollectionOps`, A PUBLIC STRUCT OF TYPE-ERASED COLLECTION FUNCTIONS (`for_each`, `len`, `add`, `remove`, `clear`, `from_entities`, `single`). TYPED: `RelationshipCollectionOps::for_target::<T>()`. UNTYPED: FILL IN THE FUNCTIONS; SAME SAFETY CONTRACT AS THE REST OF `ComponentDescriptor::new_with_layout`.
   - SAME CHANGES ON `RelationshipAccessor` (READ SIDE).
 - DYNAMIC (SCRIPTING) RELATIONSHIPS ARE KEPT IN SYNC EXACTLY LIKE TYPED ONES: THE ENGINE ONLY USES THESE ERASED FUNCTIONS.
 - CHANGED: REGISTERING A RELATIONSHIP (OR TARGET) COMPONENT NOW ALSO REGISTERS ITS COUNTERPART.

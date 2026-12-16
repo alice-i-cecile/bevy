@@ -15,7 +15,7 @@ use crate::{
     component::{ComponentId, StorageType},
     entity::{hash_map::EntityHashMap, Entity, EntityNotSpawnedError},
     event::GlobalTrigger,
-    relationship::{edit_in_place, RelationshipTargetOps},
+    relationship::{edit_in_place, RelationshipCollectionOps},
     world::{
         entity_access::write_dynamic_bundle, unsafe_world_cell::UnsafeWorldCell, DeferredWorld,
         World, WorldId,
@@ -72,7 +72,7 @@ struct Staged {
 struct TargetEdit {
     target: Entity,
     id: ComponentId,
-    ops: RelationshipTargetOps,
+    ops: RelationshipCollectionOps,
     /// The sources to remove, then add, in [`RelationshipWrites::sources`].
     removes: Range<usize>,
     adds: Range<usize>,
@@ -187,7 +187,7 @@ impl RelationshipWrites {
         &mut self,
         target: Entity,
         id: ComponentId,
-        ops: RelationshipTargetOps,
+        ops: RelationshipCollectionOps,
         removes: &[Entity],
         adds: &[Entity],
     ) {

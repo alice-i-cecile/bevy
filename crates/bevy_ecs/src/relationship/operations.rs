@@ -1789,7 +1789,7 @@ mod tests {
     fn untyped_targets_must_be_mutable() {
         use crate::{
             component::{ComponentCloneBehavior, ComponentDescriptor, StorageType},
-            relationship::{RelationshipAccessorInitializer, RelationshipTargetOps},
+            relationship::{RelationshipAccessorInitializer, RelationshipCollectionOps},
         };
         use bevy_platform::sync::Arc;
         use core::alloc::Layout;
@@ -1809,7 +1809,7 @@ mod tests {
                     allow_self_referential: false,
                     relationship_getter: Arc::new(|_| None),
                     register_counterpart: None,
-                    ops: RelationshipTargetOps::new::<Children>(),
+                    ops: RelationshipCollectionOps::for_target::<Children>(),
                 }),
             )
         };
@@ -1819,7 +1819,7 @@ mod tests {
     fn untyped_relationships_are_kept_in_sync() {
         use crate::{
             component::{ComponentDescriptor, ComponentId, StorageType},
-            relationship::{RelationshipAccessorInitializer, RelationshipTargetOps},
+            relationship::{RelationshipAccessorInitializer, RelationshipCollectionOps},
         };
         use bevy_platform::sync::Arc;
         use bevy_ptr::{OwningPtr, Ptr};
@@ -1832,7 +1832,7 @@ mod tests {
         // targets either a list of entities or a single one (`Entity::PLACEHOLDER` when empty).
         // SAFETY (every operation below): the engine passes a pointer to the component the operations
         // are registered for, whose layout is the one read and written here.
-        let list = RelationshipTargetOps {
+        let list = RelationshipCollectionOps {
             for_each: |ptr, f| {
                 // SAFETY: see above.
                 let sources = unsafe { ptr.deref::<Vec<Entity>>() };
@@ -1849,10 +1849,10 @@ mod tests {
             },
             // SAFETY: see above.
             clear: |ptr| unsafe { ptr.deref_mut::<Vec<Entity>>() }.clear(),
-            from_sources: |sources, f| OwningPtr::make(sources.to_vec(), f),
+            from_entities: |sources, f| OwningPtr::make(sources.to_vec(), f),
             single: false,
         };
-        let one = RelationshipTargetOps {
+        let one = RelationshipCollectionOps {
             for_each: |ptr, f| {
                 // SAFETY: see above.
                 let source = *unsafe { ptr.deref::<Entity>() };
@@ -1873,7 +1873,7 @@ mod tests {
             },
             // SAFETY: see above.
             clear: |ptr| *unsafe { ptr.deref_mut::<Entity>() } = Entity::PLACEHOLDER,
-            from_sources: |sources, f| {
+            from_entities: |sources, f| {
                 OwningPtr::make(sources.last().copied().unwrap_or(Entity::PLACEHOLDER), f);
             },
             single: true,
@@ -1882,7 +1882,7 @@ mod tests {
         /// Registers an untyped relationship and its target, each finding the other by id.
         fn register(
             world: &mut World,
-            ops: RelationshipTargetOps,
+            ops: RelationshipCollectionOps,
             layout: Layout,
             drop: unsafe fn(OwningPtr<'_>),
         ) -> (ComponentId, ComponentId) {
@@ -1948,7 +1948,7 @@ mod tests {
             world: &World,
             target: Entity,
             id: ComponentId,
-            ops: &RelationshipTargetOps,
+            ops: &RelationshipCollectionOps,
         ) -> Vec<Entity> {
             world
                 .get_by_id(target, id)

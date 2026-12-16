@@ -15,7 +15,7 @@ use crate::{
     entity::{Entity, EntityHashSet},
     relationship::{
         attach_sources, collect_sources, edit_inserted, plan_sources, RelationshipAccessor,
-        RelationshipTargetOps,
+        RelationshipCollectionOps,
     },
     world::World,
 };
@@ -25,14 +25,14 @@ struct TargetDelta {
     target: Entity,
     relationship_target: ComponentId,
     relationship: ComponentId,
-    ops: RelationshipTargetOps,
+    ops: RelationshipCollectionOps,
     removes: SmallVec<[Entity; 2]>,
     adds: SmallVec<[Entity; 2]>,
 }
 
 /// A target whose new value is being inserted, with the sources to relate to it and the listed sources that cannot be.
 struct InsertedTarget {
-    ops: RelationshipTargetOps,
+    ops: RelationshipCollectionOps,
     /// The relationship's component id.
     relationship: ComponentId,
     /// The listed sources, without duplicates.
@@ -170,7 +170,7 @@ impl Plan {
 }
 
 /// The operations of the relationship target component `id`.
-fn target_ops(world: &World, id: ComponentId) -> RelationshipTargetOps {
+fn target_ops(world: &World, id: ComponentId) -> RelationshipCollectionOps {
     match world
         .components()
         .get_info(id)
@@ -566,7 +566,7 @@ impl Changeset {
         mut listed: Vec<Entity>,
         relationship: ComponentId,
         allow_self_referential: bool,
-        ops: RelationshipTargetOps,
+        ops: RelationshipCollectionOps,
         spawned: bool,
     ) {
         let Some(&RelationshipAccessor::Relationship {

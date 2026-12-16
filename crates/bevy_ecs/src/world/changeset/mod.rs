@@ -21,7 +21,7 @@ use crate::{
     component::{Component, ComponentId, ComponentInfo, Components},
     entity::{hash_map::EntityHashMap, Entity, EntityLocation, EntityNotSpawnedError},
     event::GlobalTrigger,
-    relationship::{RelationshipAccessor, RelationshipTargetOps},
+    relationship::{RelationshipAccessor, RelationshipCollectionOps},
     storage::{SparseSets, Table},
     world::{entity_access::write_dynamic_bundle, DeferredWorld, EntityMut, World},
 };
@@ -326,7 +326,7 @@ impl Changeset {
         &mut self,
         target: Entity,
         id: ComponentId,
-        ops: RelationshipTargetOps,
+        ops: RelationshipCollectionOps,
         removes: &[Entity],
         adds: &[Entity],
     ) {

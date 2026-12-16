@@ -286,7 +286,7 @@ impl World {
 ///
 /// # Safety
 /// `ptr` must point to the component `ops` was registered for.
-pub(crate) unsafe fn collect_sources(ops: &RelationshipTargetOps, ptr: Ptr<'_>) -> Vec<Entity> {
+pub(crate) unsafe fn collect_sources(ops: &RelationshipCollectionOps, ptr: Ptr<'_>) -> Vec<Entity> {
     // SAFETY: guaranteed by the caller.
     let mut sources = Vec::with_capacity(unsafe { (ops.len)(ptr) });
     // SAFETY: guaranteed by the caller.
@@ -302,7 +302,7 @@ pub(crate) fn plan_sources(
     changes: &mut Changeset,
     target: Entity,
     id: ComponentId,
-    ops: RelationshipTargetOps,
+    ops: RelationshipCollectionOps,
     removes: &[Entity],
     adds: &[Entity],
     evicted: &mut Vec<Entity>,
@@ -337,7 +337,7 @@ pub(crate) fn plan_sources(
         if adds.is_empty() {
             return;
         }
-        (ops.from_sources)(adds, &mut |ptr| {
+        (ops.from_entities)(adds, &mut |ptr| {
             // SAFETY: `ptr` is the component `id`, built by its own operations.
             unsafe { changes.insert_relationship(world, target, id, ptr) };
         });
@@ -391,7 +391,7 @@ pub(crate) fn plan_sources(
             }
         });
     } else {
-        (ops.from_sources)(&sources, &mut |ptr| {
+        (ops.from_entities)(&sources, &mut |ptr| {
             // SAFETY: `ptr` is the component `id`, built by its own operations.
             unsafe { changes.insert_relationship(world, target, id, ptr) };
         });
@@ -402,7 +402,7 @@ pub(crate) fn plan_sources(
 pub(crate) fn edit_in_place(
     mut target: EntityMut<'_>,
     id: ComponentId,
-    ops: &RelationshipTargetOps,
+    ops: &RelationshipCollectionOps,
     removes: &[Entity],
     adds: &[Entity],
 ) {
@@ -464,7 +464,7 @@ pub(crate) fn edit_inserted(
     changes: &mut Changeset,
     target: Entity,
     id: ComponentId,
-    ops: RelationshipTargetOps,
+    ops: RelationshipCollectionOps,
     removes: Vec<Entity>,
     adds: Vec<Entity>,
 ) {
@@ -653,13 +653,13 @@ impl RelationshipTargetCloneBehaviorHierarchy
 ///
 /// Passed to [`ComponentDescriptor::new_with_layout`](crate::component::ComponentDescriptor::new_with_layout), which requires:
 /// - `entity_field_offset` points to an [`Entity`] field within the relationship's layout.
-/// - `from` and [`RelationshipTargetOps::from_sources`] pass the callback an [`OwningPtr`] to a value of the component's layout,
+/// - `from` and [`RelationshipCollectionOps::from_entities`] pass the callback an [`OwningPtr`] to a value of the component's layout,
 ///   whose drop function can drop it. `from` stores the given entity at `entity_field_offset`.
-/// - Every [`RelationshipTargetOps`] function behaves as documented for a value of the target's layout,
+/// - Every [`RelationshipCollectionOps`] function behaves as documented for a value of the target's layout,
 ///   and does not panic: a panic midway through an edit leaves the relationship out of sync.
 ///
 /// Breaking these is not undefined behavior, but leaves the relationship out of sync:
-/// - `from` and `from_sources` call the callback exactly once.
+/// - `from` and `from_entities` call the callback exactly once.
 /// - `len` matches the number of sources `for_each` yields, and `single` matches how `add` behaves.
 /// - If `register_counterpart` is `None`, both components are registered before either is added to an entity.
 #[derive(Clone)]
@@ -696,50 +696,50 @@ pub enum RelationshipAccessorInitializer {
         /// Registers the [`Relationship`] counterpart, if it is not registered separately.
         register_counterpart: Option<fn(&mut ComponentsRegistrator) -> ComponentId>,
         /// Type-erased operations on this [`RelationshipTarget`].
-        ops: RelationshipTargetOps,
+        ops: RelationshipCollectionOps,
     },
 }
 
-/// Type-erased operations on the collection of a [`RelationshipTarget`] component, used to keep it in sync with its sources.
+/// Type-erased operations on the entities listed by a relationship component, used to keep both sides in sync.
 ///
-/// [`ComponentRelationshipAccessor::relationship_target`] builds them for typed components.
+/// [`ComponentRelationshipAccessor`] builds them for typed components.
 /// Dynamic components provide their own: each function is called with a pointer to a value of the component
 /// they are registered for, as part of a [`RelationshipAccessorInitializer`].
 #[derive(Clone, Copy)]
-pub struct RelationshipTargetOps {
-    /// Calls the function with each listed source, in order.
+pub struct RelationshipCollectionOps {
+    /// Calls the function with each listed entity, in order.
     ///
     /// Dynamic equivalent of [`RelationshipTarget::iter`].
     pub for_each: unsafe fn(Ptr<'_>, &mut dyn FnMut(Entity)),
-    /// Returns the number of listed sources.
+    /// Returns the number of listed entities.
     ///
     /// Dynamic equivalent of [`RelationshipTarget::len`].
     pub len: unsafe fn(Ptr<'_>) -> usize,
-    /// Lists a source that is not listed yet, after the others.
+    /// Lists an entity that is not listed yet, after the others.
     ///
     /// Dynamic equivalent of [`RelationshipSourceCollection::add`].
     pub add: unsafe fn(PtrMut<'_>, Entity),
-    /// Stops listing a source. Does nothing if it is not listed.
+    /// Stops listing an entity. Does nothing if it is not listed.
     ///
     /// Dynamic equivalent of [`RelationshipSourceCollection::remove`].
     pub remove: unsafe fn(PtrMut<'_>, Entity),
-    /// Stops listing every source.
+    /// Stops listing every entity.
     ///
     /// Dynamic equivalent of [`RelationshipSourceCollection::clear`].
     pub clear: unsafe fn(PtrMut<'_>),
-    /// Creates a value of the component listing the given distinct sources, in order, and passes it to the callback.
+    /// Creates a value of the component listing the given distinct entities, in order, and passes it to the callback.
     ///
     /// Dynamic equivalent of [`RelationshipTarget::from_collection_risky`].
-    pub from_sources: fn(&[Entity], &mut dyn FnMut(OwningPtr<'_>)),
-    /// Whether the component lists at most one source: listing another one replaces it.
+    pub from_entities: fn(&[Entity], &mut dyn FnMut(OwningPtr<'_>)),
+    /// Whether the component lists at most one entity: listing another one replaces it.
     ///
-    /// Otherwise, the component may list any number of sources: no other capacity is supported.
+    /// Otherwise, the component may list any number of entities: no other capacity is supported.
     pub single: bool,
 }
 
-impl RelationshipTargetOps {
-    /// Creates the operations for the [`RelationshipTarget`] `T`.
-    pub fn new<T: RelationshipTarget>() -> Self {
+impl RelationshipCollectionOps {
+    /// Creates the operations for the sources listed by the [`RelationshipTarget`] `T`.
+    pub fn for_target<T: RelationshipTarget>() -> Self {
         Self {
             // SAFETY: callers pass a pointer to the component these operations are registered for, a `T`.
             for_each: |ptr, f| unsafe { ptr.deref::<T>() }.iter().for_each(f),
@@ -760,7 +760,7 @@ impl RelationshipTargetOps {
                 let target = unsafe { ptr.deref_mut::<T>() };
                 target.collection_mut_risky().clear();
             },
-            from_sources: |sources, f| {
+            from_entities: |sources, f| {
                 let mut collection = T::Collection::with_capacity(sources.len());
                 for &source in sources {
                     collection.add(source);
@@ -776,9 +776,9 @@ impl RelationshipTargetOps {
     }
 }
 
-impl core::fmt::Debug for RelationshipTargetOps {
+impl core::fmt::Debug for RelationshipCollectionOps {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("RelationshipTargetOps")
+        f.debug_struct("RelationshipCollectionOps")
             .field("single", &self.single)
             .finish_non_exhaustive()
     }
@@ -966,7 +966,7 @@ pub enum RelationshipAccessor {
         /// [`ComponentId`] of the [`Relationship`] counterpart.
         relationship: ComponentId,
         /// Type-erased operations on this [`RelationshipTarget`].
-        ops: RelationshipTargetOps,
+        ops: RelationshipCollectionOps,
     },
 }
 
@@ -1054,7 +1054,7 @@ impl<C> ComponentRelationshipAccessor<C> {
                 register_counterpart: Some(|components| {
                     components.register_component::<C::Relationship>()
                 }),
-                ops: RelationshipTargetOps::new::<C>(),
+                ops: RelationshipCollectionOps::for_target::<C>(),
             },
             phantom: Default::default(),
         }
