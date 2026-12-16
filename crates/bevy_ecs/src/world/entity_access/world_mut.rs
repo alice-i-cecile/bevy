@@ -17,8 +17,8 @@ use crate::{
     },
     relationship::{
         sync::{
-            invalid_target, linked_subtree, relate_inserted, reset_bundle_values,
-            take_bundle_values, BundleValues, RelatedChanges,
+            construct_required_relationships, invalid_target, linked_subtree, relate_inserted,
+            reset_bundle_values, take_bundle_values, BundleValues, RelatedChanges,
         },
         RelationshipHookMode,
     },
@@ -1305,8 +1305,7 @@ impl<'w> EntityWorldMut<'w> {
     /// Relationships pointing to an entity that does not exist, or to this entity when not allowed, are dropped with a warning.
     ///
     /// # Safety
-    /// - `bundle_id` must be registered in this entity's world, and contribute no required relationship
-    ///   or relationship target component.
+    /// - `bundle_id` must be registered in this entity's world.
     /// - Each value must point to a value of its component, stored as the given storage type, which this takes ownership of.
     unsafe fn insert_relating(
         &mut self,
@@ -1318,12 +1317,17 @@ impl<'w> EntityWorldMut<'w> {
         let location = self.location();
         let entity = self.entity;
         // SAFETY: Forwarded from the caller.
+        let first_required = values.len();
+        // SAFETY: Forwarded from the caller.
         let (bundle_id, changes) = unsafe {
+            let bundle_id =
+                construct_required_relationships(self.world, entity, bundle_id, &mut values);
             relate_inserted(
                 self.world,
                 entity,
                 bundle_id,
                 &mut values,
+                first_required,
                 mode == InsertMode::Keep,
                 caller,
             )

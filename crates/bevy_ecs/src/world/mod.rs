@@ -57,7 +57,8 @@ use crate::{
     relationship::{
         is_relationship,
         sync::{
-            relate_inserted, reset_bundle_values, take_bundle_values, BundleValues, RelatedChanges,
+            construct_required_relationships, relate_inserted, reset_bundle_values,
+            take_bundle_values, BundleValues, RelatedChanges,
         },
         warn_relationship_mutation_refused, RelationshipHookMode,
     },
@@ -1200,7 +1201,7 @@ impl World {
     ///
     /// # Safety
     /// - `entity` must be allocated but not spawned.
-    /// - `bundle_id` must be registered, and contribute no required relationship or relationship target component.
+    /// - `bundle_id` must be registered.
     /// - Each value must point to a value of its component, stored as the given storage type, which this takes ownership of.
     unsafe fn spawn_relating(
         &mut self,
@@ -1209,9 +1210,20 @@ impl World {
         mut values: BundleValues,
         caller: MaybeLocation,
     ) -> EntityLocation {
+        let first_required = values.len();
         // SAFETY: Forwarded from the caller.
-        let (bundle_id, changes) =
-            unsafe { relate_inserted(self, entity, bundle_id, &mut values, false, caller) };
+        let (bundle_id, changes) = unsafe {
+            let bundle_id = construct_required_relationships(self, entity, bundle_id, &mut values);
+            relate_inserted(
+                self,
+                entity,
+                bundle_id,
+                &mut values,
+                first_required,
+                false,
+                caller,
+            )
+        };
         let bundle = DynamicInsertBundle::new(
             values
                 .into_iter()

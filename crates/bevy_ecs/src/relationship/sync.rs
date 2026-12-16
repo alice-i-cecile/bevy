@@ -534,11 +534,72 @@ pub(crate) fn reset_bundle_values(world: &mut World) {
     world.bundle_values.get().reset();
 }
 
+/// Constructs the required relationship components that inserting the bundle `bundle_id` on `entity` would add,
+/// appending them to `values`, so that they are kept in sync like the bundle's own.
+///
+/// Returns the bundle of `values`.
+///
+/// # Safety
+/// - `bundle_id` must be registered.
+/// - `values` must hold the explicit components of `bundle_id`, in order.
+pub(crate) unsafe fn construct_required_relationships(
+    world: &mut World,
+    entity: Entity,
+    bundle_id: BundleId,
+    values: &mut BundleValues,
+) -> BundleId {
+    let World {
+        bundles,
+        components,
+        bundle_values: scratch,
+        entities,
+        archetypes,
+        storages,
+        ..
+    } = world;
+    // SAFETY: The caller ensures `bundle_id` is registered.
+    let bundle_info = unsafe { bundles.get_unchecked(bundle_id) };
+    if !bundle_info.requires_relationships {
+        return bundle_id;
+    }
+    let archetype = entities
+        .get_spawned(entity)
+        .ok()
+        .map(|location| &archetypes[location.archetype_id]);
+    let mut ids = SmallVec::<[ComponentId; 8]>::from(bundle_info.explicit_components());
+    let scratch = scratch.get();
+    for (&id, constructor) in bundle_info
+        .required_components()
+        .iter()
+        .zip(&bundle_info.required_component_constructors)
+    {
+        // SAFETY: Required components are registered.
+        let info = unsafe { components.get_info_unchecked(id) };
+        if info.relationship_accessor().is_none()
+            || archetype.is_some_and(|archetype| archetype.contains(id))
+        {
+            continue;
+        }
+        let layout = info.layout();
+        constructor.make(&mut |value| {
+            let moved = scratch.alloc_layout(layout);
+            // SAFETY: `value` is a value of the component `id`, moved into space allocated for its layout.
+            unsafe {
+                core::ptr::copy_nonoverlapping(value.as_ptr(), moved.as_ptr(), layout.size());
+            }
+            values.push((info.storage_type(), moved));
+        });
+        ids.push(id);
+    }
+    bundles.init_dynamic_info(storages, components, &ids)
+}
+
 /// Works out how inserting `values`, the explicit components of the bundle `bundle_id`, on `entity` changes the entities
 /// it is related to.
 ///
 /// Relationships pointing to an entity that does not exist, or to `entity` when not allowed, are dropped from `values`
 /// with a warning. Relationship targets list each source once, dropping sources that cannot be related with a warning.
+/// Values from `first_required` on are required components, which the returned bundle does not construct if they are dropped.
 /// Returns the bundle of the remaining values, and the changes.
 ///
 /// If `keep_existing` is true, components `entity` already has are not replaced.
@@ -551,6 +612,7 @@ pub(crate) unsafe fn relate_inserted(
     entity: Entity,
     bundle_id: BundleId,
     values: &mut BundleValues,
+    first_required: usize,
     keep_existing: bool,
     caller: MaybeLocation,
 ) -> (BundleId, RelatedChanges<'static>) {
@@ -610,10 +672,17 @@ pub(crate) unsafe fn relate_inserted(
             unsafe { drop(OwningPtr::new(value)) };
         }
     }
-    let bundle_id =
-        world
-            .bundles
-            .init_dynamic_info(&mut world.storages, &world.components, &remaining);
+    let excluded: SmallVec<[ComponentId; 1]> = invalid
+        .iter()
+        .filter(|&&index| index >= first_required)
+        .map(|&index| ids[index])
+        .collect();
+    let bundle_id = world.bundles.init_dynamic_info_excluding(
+        &mut world.storages,
+        &world.components,
+        &remaining,
+        &excluded,
+    );
     (bundle_id, changes)
 }
 

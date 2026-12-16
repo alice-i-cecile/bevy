@@ -74,7 +74,7 @@ pub struct BundleInfo {
     pub(super) contributed_component_ids: Box<[ComponentId]>,
 
     /// The list of constructors for all required components indirectly contributed by this bundle.
-    pub(super) required_component_constructors: Box<[RequiredComponentConstructor]>,
+    pub(crate) required_component_constructors: Box<[RequiredComponentConstructor]>,
 
     /// The positions, among the explicit components, of those that are [`Relationship`](crate::relationship::Relationship)s.
     pub(crate) relationships: Box<[usize]>,
@@ -89,7 +89,7 @@ impl BundleInfo {
     #[inline]
     pub(crate) fn syncs_relationships(&self) -> bool {
         !(self.relationships.is_empty() && self.relationship_targets.is_empty())
-            && !self.requires_relationships
+            || self.requires_relationships
     }
 }
 
@@ -100,11 +100,14 @@ impl BundleInfo {
     ///
     /// Every ID in `component_ids` must be valid within the World that owns the `BundleInfo`
     /// and must be in the same order as the source bundle type writes its components in.
+    ///
+    /// Components in `excluded` are not added as required components.
     unsafe fn new(
         bundle_type_name: &'static str,
         storages: &mut Storages,
         components: &Components,
         mut component_ids: Vec<ComponentId>,
+        excluded: &[ComponentId],
         id: BundleId,
     ) -> BundleInfo {
         let explicit_component_ids = component_ids
@@ -150,7 +153,9 @@ impl BundleInfo {
 
         let required_components = depth_first_components
             .into_iter()
-            .filter(|&(required_id, _)| !explicit_component_ids.contains(&required_id))
+            .filter(|&(required_id, _)| {
+                !explicit_component_ids.contains(&required_id) && !excluded.contains(&required_id)
+            })
             .inspect(|&(required_id, _)| {
                 // SAFETY: These ids came out of the passed `components`, so they must be valid.
                 storages.prepare_component(required_id, unsafe {
@@ -448,6 +453,8 @@ pub struct Bundles {
     contributed_bundle_ids: TypeIdHashMap<BundleId>,
     /// Cache dynamic [`BundleId`] with multiple components
     dynamic_bundle_ids: HashMap<Box<[ComponentId]>, BundleId>,
+    /// Cache dynamic [`BundleId`] that leave out some required components, by components and left out components
+    dynamic_bundle_ids_excluding: HashMap<(Box<[ComponentId]>, Box<[ComponentId]>), BundleId>,
     dynamic_bundle_storages: HashMap<BundleId, Vec<StorageType>>,
     /// Cache optimized dynamic [`BundleId`] with single component
     dynamic_component_bundle_ids: HashMap<ComponentId, BundleId>,
@@ -517,7 +524,7 @@ impl Bundles {
                 // - its info was created
                 // - appropriate storage for it has been initialized.
                 // - it was created in the same order as the components in T
-                unsafe { BundleInfo::new(core::any::type_name::<T>(), storages, components, component_ids, id) };
+                unsafe { BundleInfo::new(core::any::type_name::<T>(), storages, components, component_ids, &[], id) };
             bundle_infos.push(bundle_info);
             id
         })
@@ -609,6 +616,7 @@ impl Bundles {
                     storages,
                     components,
                     Vec::from(component_ids),
+                    &[],
                 );
                 // SAFETY: The ID always increases when new bundles are added, and so, the ID is unique.
                 unsafe {
@@ -618,6 +626,41 @@ impl Bundles {
                 (component_ids.into(), id)
             });
         *bundle_id
+    }
+
+    /// Initializes a new [`BundleInfo`] for a dynamic [`Bundle`] that does not add the required components in `excluded`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any of the provided [`ComponentId`]s do not exist in the
+    /// provided [`Components`].
+    pub(crate) fn init_dynamic_info_excluding(
+        &mut self,
+        storages: &mut Storages,
+        components: &Components,
+        component_ids: &[ComponentId],
+        excluded: &[ComponentId],
+    ) -> BundleId {
+        if excluded.is_empty() {
+            return self.init_dynamic_info(storages, components, component_ids);
+        }
+        let key = (
+            Box::<[ComponentId]>::from(component_ids),
+            Box::<[ComponentId]>::from(excluded),
+        );
+        if let Some(&id) = self.dynamic_bundle_ids_excluding.get(&key) {
+            return id;
+        }
+        let (id, storage_types) = initialize_dynamic_bundle(
+            &mut self.bundle_infos,
+            storages,
+            components,
+            Vec::from(component_ids),
+            excluded,
+        );
+        self.dynamic_bundle_storages.insert(id, storage_types);
+        self.dynamic_bundle_ids_excluding.insert(key, id);
+        id
     }
 
     /// Initializes a new [`BundleInfo`] for a dynamic [`Bundle`] with single component.
@@ -641,6 +684,7 @@ impl Bundles {
                     storages,
                     components,
                     vec![component_id],
+                    &[],
                 );
                 self.dynamic_component_storages.insert(id, storage_type[0]);
                 id
@@ -656,6 +700,7 @@ fn initialize_dynamic_bundle(
     storages: &mut Storages,
     components: &Components,
     component_ids: Vec<ComponentId>,
+    excluded: &[ComponentId],
 ) -> (BundleId, Vec<StorageType>) {
     // Assert component existence
     let storage_types = component_ids.iter().map(|&id| {
@@ -669,7 +714,7 @@ fn initialize_dynamic_bundle(
     let id = BundleId(bundle_infos.len());
     let bundle_info =
         // SAFETY: `component_ids` are valid as they were just checked
-        unsafe { BundleInfo::new("<dynamic bundle>", storages, components, component_ids, id) };
+        unsafe { BundleInfo::new("<dynamic bundle>", storages, components, component_ids, excluded, id) };
     bundle_infos.push(bundle_info);
 
     (id, storage_types)

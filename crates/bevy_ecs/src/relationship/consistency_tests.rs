@@ -124,7 +124,7 @@ fn events(log: &Log) -> Vec<String> {
 #[relationship(relationship_target = LikedBy)]
 struct Likes(Entity);
 
-#[derive(Component)]
+#[derive(Component, Default)]
 #[relationship_target(relationship = Likes)]
 struct LikedBy(Vec<Entity>);
 
@@ -361,4 +361,33 @@ fn related_methods() {
     assert_consistent(&mut world, &log);
     assert!(!world.entity(parent).contains::<Children>());
     assert!(world.get_entity(a).is_err() && world.get_entity(b).is_err());
+}
+
+#[test]
+fn required_relationships() {
+    #[derive(Component)]
+    #[require(LikedBy)]
+    struct Popular;
+
+    let (mut world, log) = watched_world();
+    let popular = world.spawn(Popular).id();
+    let fan = world.spawn(Likes(popular)).id();
+    assert_consistent(&mut world, &log);
+    assert_eq!(world.get::<LikedBy>(popular).unwrap().0, vec![fan]);
+}
+
+#[test]
+fn invalid_required_relationships_are_never_added() {
+    #[derive(Component)]
+    #[require(Likes(Entity::PLACEHOLDER))]
+    struct Fan;
+
+    let (mut world, log) = watched_world();
+    let fan = world.spawn(Fan).id();
+    let other_fan = world.spawn_empty().insert(Fan).id();
+    assert_consistent(&mut world, &log);
+    assert!(events(&log).is_empty());
+    assert!(world.entity(fan).contains::<Fan>());
+    assert!(!world.entity(fan).contains::<Likes>());
+    assert!(!world.entity(other_fan).contains::<Likes>());
 }
