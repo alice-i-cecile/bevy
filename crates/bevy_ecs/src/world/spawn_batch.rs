@@ -18,9 +18,19 @@ where
     I::Item: Bundle<Effect: NoBundleEffect>,
 {
     inner: I,
-    spawner: BundleSpawner<'w>,
-    allocator: AllocEntitiesIterator<'w>,
+    spawning: Spawning<'w>,
     caller: MaybeLocation,
+}
+
+/// How a [`SpawnBatchIter`] spawns its bundles.
+enum Spawning<'w> {
+    /// Bundles without relationships are spawned together, into storage reserved up front.
+    Together {
+        spawner: BundleSpawner<'w>,
+        allocator: AllocEntitiesIterator<'w>,
+    },
+    /// Bundles with relationships are spawned one at a time, each keeping both sides of its relationships in sync.
+    Relating(&'w mut World),
 }
 
 impl<'w, I> SpawnBatchIter<'w, I>
@@ -32,18 +42,27 @@ where
     #[track_caller]
     pub(crate) fn new(world: &'w mut World, iter: I, caller: MaybeLocation) -> Self {
         let change_tick = world.change_tick();
+        let bundle_id = world.register_bundle_info::<I::Item>();
+        // SAFETY: `bundle_id` was just registered.
+        if unsafe { world.bundles.get_unchecked(bundle_id) }.syncs_relationships() {
+            return Self {
+                inner: iter,
+                spawning: Spawning::Relating(world),
+                caller,
+            };
+        }
 
         let (lower, upper) = iter.size_hint();
         let length = upper.unwrap_or(lower);
 
-        let mut spawner = BundleSpawner::new::<I::Item>(world, change_tick);
+        // SAFETY: `bundle_id` was just registered.
+        let mut spawner = unsafe { BundleSpawner::new_with_id(world, bundle_id, change_tick) };
         spawner.reserve_storage(length);
         let allocator = spawner.allocator().alloc_many(length as u32);
 
         Self {
             inner: iter,
-            allocator,
-            spawner,
+            spawning: Spawning::Together { spawner, allocator },
             caller,
         }
     }
@@ -57,13 +76,15 @@ where
     fn drop(&mut self) {
         // Iterate through self in order to spawn remaining bundles.
         for _ in &mut *self {}
-        // Free all the over allocated entities.
-        for e in self.allocator.by_ref() {
-            self.spawner.allocator().free(e);
+        if let Spawning::Together { spawner, allocator } = &mut self.spawning {
+            // Free all the over allocated entities.
+            for e in allocator.by_ref() {
+                spawner.allocator().free(e);
+            }
+            // Apply any commands from those operations.
+            // SAFETY: `spawner` will be dropped immediately after this call.
+            unsafe { spawner.flush_commands() };
         }
-        // Apply any commands from those operations.
-        // SAFETY: `self.spawner` will be dropped immediately after this call.
-        unsafe { self.spawner.flush_commands() };
     }
 }
 
@@ -77,19 +98,24 @@ where
     fn next(&mut self) -> Option<Entity> {
         let bundle = self.inner.next()?;
         move_as_ptr!(bundle);
-        Some(if let Some(bulk) = self.allocator.next() {
-            // SAFETY:
-            // - bundle matches spawner type and we just allocated it
-            // - I::Item::Effect: NoBundleEffect
-            unsafe {
-                self.spawner.spawn_at(bulk, bundle, self.caller);
+        Some(match &mut self.spawning {
+            Spawning::Relating(world) => world.spawn_with_caller(bundle, self.caller).id(),
+            Spawning::Together { spawner, allocator } => {
+                if let Some(bulk) = allocator.next() {
+                    // SAFETY:
+                    // - bundle matches spawner type and we just allocated it
+                    // - I::Item::Effect: NoBundleEffect
+                    unsafe {
+                        spawner.spawn_at(bulk, bundle, self.caller);
+                    }
+                    bulk
+                } else {
+                    // SAFETY:
+                    // - bundle matches spawner type
+                    // - I::Item::Effect: NoBundleEffect
+                    unsafe { spawner.spawn(bundle, self.caller) }
+                }
             }
-            bulk
-        } else {
-            // SAFETY:
-            // - bundle matches spawner type
-            // - I::Item::Effect: NoBundleEffect
-            unsafe { self.spawner.spawn(bundle, self.caller) }
         })
     }
 

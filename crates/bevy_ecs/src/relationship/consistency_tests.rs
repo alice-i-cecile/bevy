@@ -300,7 +300,6 @@ fn one_to_one_evicts() {
 }
 
 #[test]
-#[ignore = "batches add sources to their targets through commands, after observers run"]
 fn batches() {
     let (mut world, log) = watched_world();
     let parent = world.spawn_empty().id();
