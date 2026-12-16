@@ -129,6 +129,18 @@ impl ComponentInfo {
         if self.hooks().on_despawn.is_some() {
             flags.insert(ArchetypeFlags::ON_DESPAWN_HOOK);
         }
+        match self.relationship_accessor() {
+            Some(RelationshipAccessor::Relationship { .. }) => {
+                flags.insert(ArchetypeFlags::RELATIONSHIP);
+            }
+            Some(accessor) => {
+                flags.insert(ArchetypeFlags::RELATIONSHIP_TARGET);
+                if accessor.linked_spawn() {
+                    flags.insert(ArchetypeFlags::LINKED_RELATIONSHIP_TARGET);
+                }
+            }
+            None => {}
+        }
     }
 
     /// Provides a reference to the collection of hooks associated with this [`Component`]

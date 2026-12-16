@@ -1510,6 +1510,9 @@ impl<'w> EntityWorldMut<'w> {
         caller: MaybeLocation,
     ) -> bool {
         let archetype = self.archetype();
+        if !archetype.has_relationships() {
+            return false;
+        }
         let components = self.world.components();
         let present = |id: &&ComponentId| archetype.contains(**id);
         let affects_relationships = component_ids.iter().filter(present).any(|&id| {
@@ -1948,15 +1951,16 @@ impl<'w> EntityWorldMut<'w> {
         let Some(location) = self.location else {
             return;
         };
-        let has_relationships = self.world.archetypes[location.archetype_id]
-            .components()
-            .iter()
-            .any(|&id| self.is_relationship(id));
+        let has_relationships = self.world.archetypes[location.archetype_id].has_relationships();
         if has_relationships {
-            let components = self.world.archetypes[location.archetype_id].components();
-            if let Some(edits) =
-                InPlaceEdits::plan(self.world, self.entity, components.iter().copied(), false)
-            {
+            let archetype = &self.world.archetypes[location.archetype_id];
+            let in_place = (!archetype.has_relationship_targets())
+                .then(|| {
+                    let components = archetype.components().iter().copied();
+                    InPlaceEdits::plan(self.world, self.entity, components, false)
+                })
+                .flatten();
+            if let Some(edits) = in_place {
                 // Observers see the targets still listing this entity, which is removed from them with it.
                 self.trigger_before_despawn(caller);
                 self.despawn_no_free_no_flush_untriggered(caller);

@@ -559,6 +559,9 @@ impl Changeset {
             // Relationships being written, and the target each points to.
             let written: Vec<(ComponentId, NonNull<u8>)> = if changes.spawned {
                 let location = world.entities().get_spawned(source).unwrap();
+                if !world.archetypes[location.archetype_id].has_relationships() {
+                    continue;
+                }
                 world.archetypes[location.archetype_id]
                     .components()
                     .iter()

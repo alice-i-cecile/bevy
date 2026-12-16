@@ -258,18 +258,7 @@ impl World {
     pub(crate) fn linked_subtree(&self, roots: &[Entity]) -> Vec<Entity> {
         let has_linked_target = |entity: Entity| {
             self.entities().get_spawned(entity).is_ok_and(|location| {
-                self.archetypes()[location.archetype_id]
-                    .components()
-                    .iter()
-                    .any(|&id| {
-                        self.components()
-                            .get_info(id)
-                            .and_then(|info| info.relationship_accessor())
-                            .is_some_and(|accessor| {
-                                matches!(accessor, RelationshipAccessor::RelationshipTarget { .. })
-                                    && accessor.linked_spawn()
-                            })
-                    })
+                self.archetypes()[location.archetype_id].has_linked_relationship_targets()
             })
         };
         // Common case: nothing is linked to the roots.
@@ -293,7 +282,11 @@ impl World {
         while let Some(&entity) = subtree.get(next) {
             next += 1;
             let location = self.entities().get_spawned(entity).unwrap();
-            for &id in self.archetypes()[location.archetype_id].components() {
+            let archetype = &self.archetypes()[location.archetype_id];
+            if !archetype.has_linked_relationship_targets() {
+                continue;
+            }
+            for &id in archetype.components() {
                 let Some(&RelationshipAccessor::RelationshipTarget {
                     iter,
                     linked_spawn: true,
@@ -485,6 +478,20 @@ fn plan_sources<T: RelationshipTarget>(
             });
         }
         return Vec::new();
+    }
+
+    // A new collection: every added source is distinct, so only evictions need checking.
+    if current.is_none() && removes.is_empty() {
+        let mut sources = T::Collection::with_capacity(adds.len());
+        for &source in &adds {
+            sources.add(source);
+        }
+        if sources.len() == adds.len() {
+            if !sources.is_empty() {
+                changes.insert_with_id(world, target, id, T::from_collection_risky(sources));
+            }
+            return Vec::new();
+        }
     }
 
     // Otherwise, simulate the edit so that collections with limited capacity
