@@ -707,23 +707,11 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
     context: &mut ComponentCloneCtx,
 ) {
     if context.linked_cloning() && T::LINKED_SPAWN {
-        // Each clone relates itself to this entity's clone as it is cloned, in order.
+        // The clone starts with no sources: each cloned source adds itself as it is cloned, in order.
+        context.write_target_component(cloned);
         for entity in component.iter() {
             context.queue_entity_clone(entity);
         }
-        // Once they have, the target gets the rest of its value, listing the same sources.
-        let target = context.target();
-        context.queue_finalizer(move |world| {
-            let Some(sources) = world.get::<T>(target) else {
-                return;
-            };
-            let mut cloned = cloned;
-            let collection = cloned.collection_mut_risky();
-            for source in sources.iter() {
-                collection.add(source);
-            }
-            world.entity_mut(target).insert(cloned);
-        });
     } else if context.moving() {
         // Moving a target moves its sources with it, as one operation once the entity is otherwise cloned.
         let (source, target) = (context.source(), context.target());

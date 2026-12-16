@@ -1479,7 +1479,8 @@ mod tests {
         let mut cloner = builder.finish();
         let clone = cloner.spawn_clone(&mut world, parent);
 
-        assert!(!world.entity(clone).contains::<Children>());
+        // As on main, the clone keeps its (empty) target.
+        assert!(world.entity(clone).get::<Children>().unwrap().is_empty());
     }
 
     #[test]
