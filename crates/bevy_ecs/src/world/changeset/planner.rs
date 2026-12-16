@@ -58,6 +58,8 @@ pub(super) struct Plan {
     /// Sources losing their relationship because the target `.2` loses its relationship target.
     detached: Vec<(Entity, ComponentId, Entity)>,
     inserted_targets: Vec<((Entity, ComponentId), InsertedTarget)>,
+    /// The inserted target each listed source and relationship ends up with: the last one listing it.
+    claims: HashMap<(Entity, ComponentId), usize>,
     /// Index of each inserted target in `inserted_targets`.
     inserted_indices: HashMap<(Entity, ComponentId), usize>,
 }
@@ -77,6 +79,7 @@ impl Plan {
         self.detached.clear();
         self.inserted_targets.clear();
         self.inserted_indices.clear();
+        self.claims.clear();
     }
 
     fn delta(
@@ -182,15 +185,11 @@ impl Changeset {
     /// Inserted relationships pointing to missing entities, or to their own entity when not allowed, are dropped with a warning.
     pub(crate) fn plan_relationships(&mut self, world: &World) {
         self.stage_required_relationships(world);
-        let mut plan = core::mem::take(&mut self.scratch_mut().plan);
+        let mut plan = self.scratch_mut().plan.take().unwrap_or_default();
         self.gather(world, &mut plan);
-        // Changes made while planning are only stored compactly while nothing else is recorded,
-        // so that they trigger in the order they are made either way.
-        self.planning = true;
         self.stage_plan(world, &mut plan);
-        self.planning = false;
         plan.clear();
-        self.scratch_mut().plan = plan;
+        self.scratch_mut().plan = Some(plan);
     }
 
     /// Returns true if `entity` is despawned by this changeset.
@@ -199,6 +198,14 @@ impl Changeset {
             || self
                 .index_of(entity)
                 .is_some_and(|index| self.entries[index].despawn)
+    }
+
+    /// Returns true if `entity` was just spawned.
+    fn spawns(&self, entity: Entity) -> bool {
+        matches!(self.scratch().lane.get(entity), Some(SourceWrite::Spawned))
+            || self
+                .index_of(entity)
+                .is_some_and(|index| self.entries[index].spawned)
     }
 
     /// Returns true if `entity` loses the component `id`, or is despawned.
@@ -591,36 +598,32 @@ impl Changeset {
         );
         let mut attach = Vec::new();
         let mut reject = Vec::new();
-        for &source in listed.iter().filter(|s| !existing.contains(s)) {
-            if world.entities().get_spawned(source).is_err() {
-                warn!(
-                    "{}The {} on entity {target} lists entity {source}, which does not exist. It has been dropped.",
-                    self.caller.map(|location| format!("{location}: ")).unwrap_or_default(),
-                    world.components().get_name(id).unwrap(),
-                );
-                reject.push(source);
-                continue;
-            }
-            if !allow_self_referential && source == target {
-                reject.push(source);
-                continue;
-            }
-            let staged = self.staged_target(source, relationship, entity_field_offset);
-            let previous = current_target(world, source, relationship, entity_field_offset);
-            if staged == Some(target) || (staged.is_none() && previous == Some(target)) {
-                continue;
-            }
-            // A relationship inserted in the same operation wins over the target's list.
-            if staged.is_some() {
-                reject.push(source);
-                continue;
-            }
-            if let Some(previous) = previous
-                && previous != target
+        let index = plan.inserted_targets.len();
+        for &source in &listed {
+            if !existing.contains(&source)
+                && !self.gather_listed_source(
+                    world,
+                    plan,
+                    target,
+                    id,
+                    source,
+                    relationship,
+                    entity_field_offset,
+                    allow_self_referential,
+                    &mut attach,
+                )
             {
-                plan.remove_source(world, source, relationship, id, previous);
+                reject.push(source);
+                continue;
             }
-            attach.push(source);
+            // The source ends up listed here: a target listing it earlier in this operation loses it.
+            if let Some(earlier) = plan.claims.insert((source, relationship), index)
+                && earlier != index
+            {
+                let earlier = &mut plan.inserted_targets[earlier].1;
+                earlier.attach.retain(|&attached| attached != source);
+                earlier.reject.push(source);
+            }
         }
         plan.inserted_indices
             .insert((target, id), plan.inserted_targets.len());
@@ -637,14 +640,74 @@ impl Changeset {
         ));
     }
 
+    /// Gathers `source`, listed by `target`'s inserted relationship target `id` without being one of its sources yet.
+    ///
+    /// Returns false if it cannot be related.
+    fn gather_listed_source(
+        &self,
+        world: &World,
+        plan: &mut Plan,
+        target: Entity,
+        id: ComponentId,
+        source: Entity,
+        relationship: ComponentId,
+        entity_field_offset: usize,
+        allow_self_referential: bool,
+        attach: &mut Vec<Entity>,
+    ) -> bool {
+        if world.entities().get_spawned(source).is_err() {
+            warn!(
+                "{}The {} on entity {target} lists entity {source}, which does not exist. It has been dropped.",
+                self.caller.map(|location| format!("{location}: ")).unwrap_or_default(),
+                world.components().get_name(id).unwrap(),
+            );
+            return false;
+        }
+        if !allow_self_referential && source == target {
+            return false;
+        }
+        // A spawned source's relationship was written with it: it is staged, and it had none before.
+        let spawned = self.spawns(source);
+        let current = current_target(world, source, relationship, entity_field_offset);
+        let (staged, previous) = if spawned {
+            (current, None)
+        } else {
+            (
+                self.staged_target(source, relationship, entity_field_offset),
+                current,
+            )
+        };
+        if staged == Some(target) || (staged.is_none() && previous == Some(target)) {
+            return true;
+        }
+        // A relationship inserted in the same operation wins over the target's list.
+        if staged.is_some() {
+            return false;
+        }
+        if let Some(previous) = previous
+            && previous != target
+        {
+            plan.remove_source(world, source, relationship, id, previous);
+        }
+        attach.push(source);
+        true
+    }
+
     /// Stages the changes `plan` calls for.
     fn stage_plan(&mut self, world: &World, plan: &mut Plan) {
+        // Before anything demotes the lane.
+        for entity in plan.cancelled.drain(..) {
+            self.scratch_mut().lane.cancel(entity);
+        }
         for (entity, id) in plan.invalid.drain(..) {
             self.remove_by_id(entity, id);
             // An invalid insert must leave the entity's existing components untouched,
             // but spawned entities already hold the invalid value, which must be removed.
             let had_component = world.entity(entity).contains_id(id);
             let changes = self.entry(entity);
+            changes
+                .edits
+                .retain(|edit| !(edit.replaces == Some(id) && edit.retargets.is_some()));
             if !changes.spawned {
                 changes.removes.retain(|removed| *removed != id);
                 // A component requiring the relationship must not bring it back.
@@ -652,9 +715,6 @@ impl Changeset {
                     changes.suppressed.push(id);
                 }
             }
-        }
-        for entity in plan.cancelled.drain(..) {
-            self.scratch_mut().lane.cancel(entity);
         }
         for (source, relationship, target) in plan.detached.drain(..) {
             let Some(&RelationshipAccessor::Relationship {

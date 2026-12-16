@@ -304,11 +304,16 @@ fn plan_sources<T: RelationshipTarget>(
     // Every removed source is in the collection, and added sources are only added once, so the final size
     // is at least the size of the collection after removals.
     // A collection is known to hold many sources if it already does; otherwise only one may be added.
+    // Several changes may remove the same source.
+    let removes_all = |current: &T| {
+        removes.len() >= current.len()
+            && removes.iter().copied().collect::<EntityHashSet>().len() == current.len()
+    };
     if let Some(current) = current
         && current.collection().source_to_remove_before_add().is_none()
         && (adds.len() <= 1 || current.len() > 1)
     {
-        if adds.is_empty() && current.len() == removes.len() {
+        if adds.is_empty() && removes_all(current) {
             changes.remove_relationship(target, id);
         } else {
             changes.edit_target(target, id, edit_in_place::<T>, removes, adds);

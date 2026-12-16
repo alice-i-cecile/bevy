@@ -17,7 +17,7 @@ use crate::{
     event::GlobalTrigger,
     world::{
         entity_access::write_dynamic_bundle, unsafe_world_cell::UnsafeWorldCell, DeferredWorld,
-        EntityMut, World,
+        EntityMut, World, WorldId,
     },
 };
 
@@ -94,6 +94,8 @@ pub(crate) struct RelationshipWrites {
     sources: Vec<Entity>,
     /// The single-component bundle of each relationship changed, kept across changesets of the same world.
     bundles: SmallVec<[(ComponentId, BundleId); 2]>,
+    /// The world `bundles` belong to.
+    bundles_world: Option<WorldId>,
     created: Vec<ArchetypeId>,
 }
 
@@ -238,6 +240,10 @@ impl RelationshipWrites {
         world: &mut World,
         caller: MaybeLocation,
     ) -> Result<(), EntityNotSpawnedError> {
+        if self.bundles_world != Some(world.id()) {
+            self.bundles.clear();
+            self.bundles_world = Some(world.id());
+        }
         for staged in &mut self.staged {
             let old = world.entities().get_spawned(staged.entity)?.archetype_id;
             staged.old = old;

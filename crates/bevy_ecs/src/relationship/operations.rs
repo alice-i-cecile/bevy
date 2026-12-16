@@ -148,7 +148,9 @@ impl World {
                 }),
             }
         }
-        // Planning keeps existing sources in place and appends new ones: set the order when it differs.
+        changes.plan_relationships(self);
+        // Planning keeps existing sources in place and appends new ones: set the order when it differs,
+        // after any edit planning made.
         if (edit.clear || arranged) && !sources.is_empty() {
             changes.edit(target, None, move |mut entity| {
                 if let Some(mut relationship_target) = entity.get_mut::<R::RelationshipTarget>() {
@@ -156,7 +158,6 @@ impl World {
                 }
             });
         }
-        changes.plan_relationships(self);
         // Every entity was validated above, and nothing has run since.
         changes.apply(self).expect("entities were validated");
         Ok(())
@@ -1224,6 +1225,127 @@ mod tests {
                 || world.entity(a).get::<LikedBy>().unwrap().0.is_empty()
         );
         assert_eq!(world.entity(x).get::<LikedBy>().unwrap().0, vec![a, b]);
+    }
+
+    /// Asserts that every [`ChildOf`] is listed by its parent's [`Children`], and every listed child points back.
+    fn assert_hierarchy_consistent(world: &mut World) {
+        let pairs: Vec<(Entity, Entity)> = world
+            .query::<(Entity, &ChildOf)>()
+            .iter(world)
+            .map(|(child, child_of)| (child, child_of.parent()))
+            .collect();
+        for (child, parent) in pairs {
+            let listed = world
+                .get::<Children>(parent)
+                .is_some_and(|children| children.contains(&child));
+            assert!(listed, "{child} points at {parent}, which does not list it");
+        }
+        let lists: Vec<(Entity, Vec<Entity>)> = world
+            .query::<(Entity, &Children)>()
+            .iter(world)
+            .map(|(parent, children)| (parent, children.to_vec()))
+            .collect();
+        for (parent, children) in lists {
+            for child in children {
+                assert_eq!(
+                    world.get::<ChildOf>(child).map(ChildOf::parent),
+                    Some(parent),
+                    "{parent} lists {child}, which does not point at it"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arranged_edits_keep_their_order() -> Result {
+        let mut world = World::new();
+        let [p, k, x, y] = core::array::from_fn(|_| world.spawn_empty().id());
+        world.entity_mut(p).add_child(k)?;
+        world.entity_mut(p).insert_related::<ChildOf>(0, &[x, y])?;
+        assert_eq!(&**world.entity(p).get::<Children>().unwrap(), &[x, y, k]);
+
+        let q = world.spawn_empty().id();
+        world.entity_mut(q).add_child(k)?;
+        world.entity_mut(q).replace_related::<ChildOf>(&[x, k, y])?;
+        assert_eq!(&**world.entity(q).get::<Children>().unwrap(), &[x, k, y]);
+        assert_hierarchy_consistent(&mut world);
+        Ok(())
+    }
+
+    #[test]
+    fn relationships_with_required_components_keep_their_order() -> Result {
+        #[derive(Component, Default)]
+        struct Tag;
+
+        #[derive(Component)]
+        #[relationship(relationship_target = LikedBy)]
+        #[require(Tag)]
+        struct Likes(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Likes)]
+        struct LikedBy(Vec<Entity>);
+
+        let mut world = World::new();
+        let [t, u, a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+        world.entity_mut(b).insert(Likes(u));
+        world.entity_mut(t).add_related::<Likes>(&[a, b])?;
+        assert_eq!(world.entity(t).get::<LikedBy>().unwrap().0, vec![a, b]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_inserted_target_listing_a_source_wins() {
+        let mut world = World::new();
+        let p = world.spawn_empty().id();
+        let kids: Vec<Entity> = (0..3).map(|_| world.spawn(ChildOf(p)).id()).collect();
+        let targets: Vec<Entity> = world
+            .spawn_batch([
+                Children::from_collection_risky(vec![kids[0]]),
+                Children::from_collection_risky(vec![kids[0], kids[1]]),
+            ])
+            .collect();
+
+        assert_eq!(world.get::<ChildOf>(kids[0]).unwrap().parent(), targets[1]);
+        assert_eq!(&**world.entity(p).get::<Children>().unwrap(), &kids[2..]);
+        assert_hierarchy_consistent(&mut world);
+    }
+
+    #[test]
+    fn spawned_relationships_win_over_spawned_targets() {
+        let mut world = World::new();
+        let [p, q] = core::array::from_fn(|_| world.spawn_empty().id());
+        // The first entity spawned is listed by the second. Nothing was despawned, so it takes the next index.
+        let first = Entity::from_raw_u32(q.index_u32() + 1).unwrap();
+        let spawned: Vec<Entity> = world
+            .spawn_batch([
+                (ChildOf(p), Children::from_collection_risky(vec![])),
+                (ChildOf(q), Children::from_collection_risky(vec![first])),
+            ])
+            .collect();
+        assert_eq!(spawned[0], first);
+
+        assert_eq!(world.get::<ChildOf>(first).unwrap().parent(), p);
+        assert_hierarchy_consistent(&mut world);
+    }
+
+    #[test]
+    fn invalid_retargets_change_nothing() {
+        for general in [false, true] {
+            crate::world::changeset::GENERAL_PATH_ONLY.set(general);
+            let mut world = World::new();
+            let p = world.spawn_empty().id();
+            let k = world.spawn(ChildOf(p)).id();
+            let child_of = world.register_component::<ChildOf>();
+            let mut changes = Changeset::new(MaybeLocation::caller());
+            changes.retarget_relationship(&world, k, child_of, k);
+            changes.plan_relationships(&world);
+            changes.apply(&mut world).unwrap();
+            crate::world::changeset::GENERAL_PATH_ONLY.set(false);
+
+            assert_eq!(world.get::<ChildOf>(k).unwrap().parent(), p);
+            assert_hierarchy_consistent(&mut world);
+        }
     }
 
     #[test]

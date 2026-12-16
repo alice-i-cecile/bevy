@@ -54,8 +54,6 @@ pub(crate) struct Changeset {
     buffers: Option<Box<ChangesetScratch>>,
     /// Whether changes may be stored in the lane.
     compact: bool,
-    /// Whether relationships are being planned: changes are then only stored in `lane` while `entries` is empty.
-    planning: bool,
     caller: MaybeLocation,
 }
 
@@ -69,7 +67,7 @@ pub(crate) struct ChangesetScratch {
     /// Any other change to one of their entities moves all of them into `entries`, first and in order.
     lane: RelationshipWrites,
     /// What relationship planning found, kept for its capacity.
-    plan: Box<planner::Plan>,
+    plan: Option<Box<planner::Plan>>,
 }
 
 struct EntityChanges {
@@ -189,7 +187,6 @@ impl Changeset {
             indices: EntityHashMap::default(),
             buffers: Some(Box::default()),
             compact: relationship_writes::compact_writes_allowed(),
-            planning: false,
             caller,
         }
     }
@@ -213,10 +210,11 @@ impl Changeset {
             .expect("only taken once applied")
     }
 
-    /// Returns true if `entity` can be changed compactly: nothing else is recorded for it.
+    /// Returns true if `entity` can be changed compactly: nothing else is recorded, so the lane's triggers,
+    /// which come first, keep the order changes were made in.
     fn compact_for(&self, entity: Entity) -> bool {
         self.compact
-            && !(self.planning && !self.entries.is_empty())
+            && self.entries.is_empty()
             && self.index_of(entity).is_none()
             && !self.scratch().lane.contains(entity)
     }
@@ -547,7 +545,6 @@ impl Changeset {
             indices: EntityHashMap::default(),
             buffers: Some(world.changeset_scratch.get().take().unwrap_or_default()),
             compact: relationship_writes::compact_writes_allowed(),
-            planning: false,
             caller,
         }
     }
