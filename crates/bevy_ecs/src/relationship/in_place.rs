@@ -33,13 +33,15 @@ impl InPlaceEdits {
         }
     }
 
-    /// Plans unrelating `entity` from the targets of its relationship components among `components`.
+    /// Plans relating `entity` to the targets of its relationship components among `components` (`adding`),
+    /// or unrelating it from them.
     ///
-    /// Returns `None` if any target would lose its last source, or if `entity` has a relationship target among `components`.
-    pub(crate) fn plan_removal(
+    /// Returns `None` if any target needs more than an in-place edit, or if `entity` has a relationship target among `components`.
+    pub(crate) fn plan(
         world: &World,
         entity: Entity,
         components: impl IntoIterator<Item = ComponentId>,
+        adding: bool,
     ) -> Option<Self> {
         let mut edits = Self::none(entity);
         for id in components {
@@ -52,7 +54,7 @@ impl InPlaceEdits {
                     let ptr = world.get_by_id(entity, id)?;
                     // SAFETY: `ptr` points to the component `id`, whose `Entity` field is at `entity_field_offset`.
                     let target = unsafe { *ptr.byte_add(entity_field_offset).deref::<Entity>() };
-                    edits.push(world, relationship_target, target, false)?;
+                    edits.push(world, relationship_target, target, adding)?;
                 }
                 Some(RelationshipAccessor::RelationshipTarget { .. }) => return None,
                 None => {}

@@ -1547,7 +1547,7 @@ impl<'w> EntityWorldMut<'w> {
         let ids: SmallVec<[ComponentId; 4]> = present.iter().map(|&(id, _)| id).collect();
         if compact_writes_allowed()
             && let Some(edits) =
-                InPlaceEdits::plan_removal(self.world, self.entity, ids.iter().copied())
+                InPlaceEdits::plan(self.world, self.entity, ids.iter().copied(), false)
         {
             self.remove_with_in_place_edits(&ids, edits, caller);
             return true;
@@ -1632,11 +1632,21 @@ impl<'w> EntityWorldMut<'w> {
         let bundle_id = self.world.register_bundle_info::<T>();
         // SAFETY: `bundle_id` was just registered.
         let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        let mut in_place = None;
         if bundle_info.has_relationships && self.archetype().has_relationships() {
-            let ids: SmallVec<[ComponentId; 4]> =
-                bundle_info.explicit_components().iter().copied().collect();
-            if self.remove_relationships(&ids, caller) {
-                return self;
+            if compact_writes_allowed() {
+                let archetype = self.archetype();
+                let present = bundle_info
+                    .iter_explicit_components()
+                    .filter(|&id| archetype.contains(id));
+                in_place = InPlaceEdits::plan(self.world, self.entity, present, false);
+            }
+            if in_place.is_none() {
+                let ids: SmallVec<[ComponentId; 4]> =
+                    bundle_info.explicit_components().iter().copied().collect();
+                if self.remove_relationships(&ids, caller) {
+                    return self;
+                }
             }
         }
         let change_tick = self.world.change_tick();
@@ -1661,6 +1671,10 @@ impl<'w> EntityWorldMut<'w> {
         .0;
 
         self.location = Some(new_location);
+        // Discard and Remove observers saw the targets still listing this entity; they stop listing it with the removal.
+        if let Some(edits) = in_place {
+            edits.apply(self.world);
+        }
         self.world.flush();
         self.update_location();
         self
@@ -2024,10 +2038,11 @@ impl<'w> EntityWorldMut<'w> {
         // Common case: only relationships whose targets keep other sources, and nothing related to this entity.
         if has_relationships
             && compact_writes_allowed()
-            && let Some(edits) = InPlaceEdits::plan_removal(
+            && let Some(edits) = InPlaceEdits::plan(
                 self.world,
                 self.entity,
                 archetype.components().iter().copied(),
+                false,
             )
         {
             // Despawn observers see the targets still listing this entity, which is removed from them with it.
