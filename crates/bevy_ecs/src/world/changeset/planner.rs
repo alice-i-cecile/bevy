@@ -292,6 +292,8 @@ impl Changeset {
             .iter()
             .filter(|changes| changes.despawn)
             .map(|changes| changes.entity);
+        // The last target known to be kept, as despawned entities usually share one.
+        let mut kept: Option<Entity> = None;
         for source in lane_despawns.chain(entry_despawns) {
             let location = world.entities().get_spawned(source).unwrap();
             let archetype = &world.archetypes[location.archetype_id];
@@ -310,8 +312,9 @@ impl Changeset {
                     }) => {
                         if let Some(previous) =
                             current_target(world, source, id, entity_field_offset)
-                            && !self.despawns(previous)
+                            && (kept == Some(previous) || !self.despawns(previous))
                         {
+                            kept = Some(previous);
                             plan.remove_source(world, source, id, relationship_target, previous);
                         }
                     }
