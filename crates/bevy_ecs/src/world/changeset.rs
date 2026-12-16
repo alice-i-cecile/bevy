@@ -509,12 +509,17 @@ impl Changeset {
                     };
                     if target == entity
                         || world.entities().get_spawned(target).is_err()
-                        || !(ops.can_add_in_place)(world, target, relationship_target, entity)
+                        || !world
+                            .get_by_id(target, relationship_target)
+                            .is_some_and(|sources| (ops.can_add_in_place)(sources, world, entity))
                     {
                         return false;
                     }
                     if let Some(previous) = current {
-                        if !(ops.can_remove_in_place)(world, previous, relationship_target) {
+                        if !world
+                            .get_by_id(previous, relationship_target)
+                            .is_some_and(ops.can_remove_in_place)
+                        {
                             return false;
                         }
                         edits.push((previous, relationship_target, ops, false));

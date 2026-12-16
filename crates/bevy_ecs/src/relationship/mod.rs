@@ -327,10 +327,23 @@ impl World {
 /// When possible, this skips planning a [`Changeset`]: the entity's own change is made as usual,
 /// and the targets are edited before any [`Add`](crate::lifecycle::Add) or [`Insert`](crate::lifecycle::Insert)
 /// is triggered, keeping both sides consistent for observers.
+/// The operations of the relationship target component `id`.
+#[inline]
+fn target_ops(world: &World, id: ComponentId) -> RelationshipTargetOps {
+    match world
+        .components()
+        .get_info(id)
+        .and_then(|info| info.relationship_accessor())
+    {
+        Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) => ops,
+        _ => unreachable!("planned targets are relationship targets"),
+    }
+}
+
 pub(crate) struct InPlaceEdits {
     entity: Entity,
-    /// Each target, its relationship target component and operations, and whether `entity` is added to (or removed from) it.
-    targets: SmallVec<[(Entity, ComponentId, RelationshipTargetOps, bool); 2]>,
+    /// Each target, its relationship target component, and whether `entity` is added to (or removed from) it.
+    targets: SmallVec<[(Entity, ComponentId, bool); 1]>,
 }
 
 impl InPlaceEdits {
@@ -416,20 +429,20 @@ impl InPlaceEdits {
         else {
             return None;
         };
+        let target_ref = world.get_entity(target).ok()?;
+        let sources = target_ref.get_by_id(relationship_target).ok()?;
         let in_place = if adding {
-            (ops.can_add_in_place)(world, target, relationship_target, self.entity)
+            (ops.can_add_in_place)(sources, world, self.entity)
         } else {
-            (ops.can_remove_in_place)(world, target, relationship_target)
+            (ops.can_remove_in_place)(sources)
         };
-        in_place.then(|| {
-            self.targets
-                .push((target, relationship_target, ops, adding));
-        })
+        in_place.then(|| self.targets.push((target, relationship_target, adding)))
     }
 
     /// Edits the targets, without triggering any lifecycle event.
     pub(crate) fn apply(self, world: &mut World) {
-        for (target, id, ops, adding) in self.targets {
+        for (target, id, adding) in self.targets {
+            let ops = target_ops(world, id);
             let target = world.entity_mut(target).into();
             if adding {
                 (ops.add_in_place)(target, id, self.entity);
@@ -445,8 +458,8 @@ impl InPlaceEdits {
 /// When possible, this skips planning a [`Changeset`]: every lifecycle event is triggered while the whole subtree
 /// is intact, then the subtree is despawned and the outside targets edited.
 pub(crate) struct SubtreeDespawn {
-    /// Outside targets, their relationship target component and operations, and the source to remove from each.
-    edits: Vec<(Entity, ComponentId, RelationshipTargetOps, Entity)>,
+    /// Outside targets, their relationship target component, and the source to remove from each.
+    edits: Vec<(Entity, ComponentId, Entity)>,
 }
 
 impl SubtreeDespawn {
@@ -492,7 +505,7 @@ impl SubtreeDespawn {
                         if is_member(target) || world.entities().get_spawned(target).is_err() {
                             continue;
                         }
-                        let Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) = world
+                        let Some(RelationshipAccessor::RelationshipTarget { .. }) = world
                             .components()
                             .get_info(relationship_target)
                             .and_then(|info| info.relationship_accessor())
@@ -500,7 +513,7 @@ impl SubtreeDespawn {
                             return None;
                         };
                         removed.entry(target).or_insert((relationship_target, 0)).1 += 1;
-                        edits.push((target, relationship_target, ops, entity));
+                        edits.push((target, relationship_target, entity));
                     }
                     Some(&RelationshipAccessor::RelationshipTarget { iter, .. }) => {
                         let ptr = world.get_by_id(entity, id)?;
@@ -546,7 +559,8 @@ impl SubtreeDespawn {
             entity.despawn_no_free_no_flush_untriggered(caller);
             despawned.push(entity.id());
         }
-        for (target, id, ops, source) in self.edits {
+        for (target, id, source) in self.edits {
+            let ops = target_ops(world, id);
             (ops.remove_in_place)(world.entity_mut(target).into(), id, source);
         }
         despawned
@@ -913,10 +927,11 @@ pub struct RelationshipTargetOps {
     pub(crate) edit_inserted: fn(&mut Changeset, Entity, Vec<Entity>, Vec<Entity>),
     /// Whether `source` can be added to `target`'s existing collection in place:
     /// the collection holds many sources, and `source` cannot already be listed.
-    pub(crate) can_add_in_place: fn(&World, Entity, ComponentId, Entity) -> bool,
-    /// Whether a source can be removed from the target's collection (with the given component id) in place,
-    /// without emptying it.
-    pub(crate) can_remove_in_place: fn(&World, Entity, ComponentId) -> bool,
+    ///
+    /// Takes the target's relationship target component.
+    pub(crate) can_add_in_place: fn(Ptr<'_>, &World, Entity) -> bool,
+    /// Whether a source can be removed from the given relationship target component in place, without emptying it.
+    pub(crate) can_remove_in_place: fn(Ptr<'_>) -> bool,
     /// Adds the given source to the target's collection (with the given component id),
     /// which [`Self::can_add_in_place`] must allow.
     pub(crate) add_in_place: fn(EntityMut<'_>, ComponentId, Entity),
@@ -932,21 +947,17 @@ impl RelationshipTargetOps {
             plan_sources: plan_sources::<T>,
             attach_sources: attach_sources::<T>,
             edit_inserted: edit_inserted::<T>,
-            can_add_in_place: |world, target, id, source| {
-                world.get_by_id(target, id).is_some_and(|sources| {
-                    // SAFETY: `id` is the component `T`.
-                    let sources = unsafe { sources.deref::<T>() };
-                    // A non-empty collection that never evicts holds many sources.
-                    !sources.is_empty()
-                        && sources.collection().source_to_remove_before_add().is_none()
-                }) && !world.unresolved_relationship_sources.contains(&source)
+            can_add_in_place: |sources, world, source| {
+                // SAFETY: callers pass a `T`.
+                let sources = unsafe { sources.deref::<T>() };
+                // A non-empty collection that never evicts holds many sources.
+                !sources.is_empty()
+                    && sources.collection().source_to_remove_before_add().is_none()
+                    && (world.unresolved_relationship_sources.is_empty()
+                        || !world.unresolved_relationship_sources.contains(&source))
             },
-            can_remove_in_place: |world, target, id| {
-                world.get_by_id(target, id).is_some_and(|sources| {
-                    // SAFETY: `id` is the component `T`.
-                    unsafe { sources.deref::<T>() }.len() > 1
-                })
-            },
+            // SAFETY: callers pass a `T`.
+            can_remove_in_place: |sources| unsafe { sources.deref::<T>() }.len() > 1,
             add_in_place: |mut target, id, source| {
                 if let Ok(sources) = target.get_mut_by_id(id) {
                     // SAFETY: `id` is the component `T`.
