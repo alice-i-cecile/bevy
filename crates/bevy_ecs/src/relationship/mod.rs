@@ -221,37 +221,6 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
 }
 
 impl World {
-    /// Removes the sources listed by `target`'s `T` that do not relate to it.
-    pub(crate) fn drop_unrelated_sources<T: RelationshipTarget>(&mut self, target: Entity) {
-        let Some(sources) = self.get::<T>(target) else {
-            return;
-        };
-        let unrelated: Vec<Entity> = sources
-            .iter()
-            .filter(|&source| {
-                self.get::<T::Relationship>(source).map(Relationship::get) != Some(target)
-            })
-            .collect();
-        if unrelated.is_empty() {
-            return;
-        }
-        for source in &unrelated {
-            self.unresolved_relationship_sources.remove(*source);
-        }
-        let Some(sources) = self.get::<T>(target) else {
-            return;
-        };
-        if unrelated.len() == sources.len() {
-            self.entity_mut(target).remove::<T>();
-            return;
-        }
-        let mut sources = self.get_mut::<T>(target).unwrap();
-        let collection = sources.collection_mut_risky();
-        for source in unrelated {
-            collection.remove(source);
-        }
-    }
-
     /// Returns `roots` and every entity linked to them through a [`RelationshipTarget`] with
     /// [`LINKED_SPAWN`](RelationshipTarget::LINKED_SPAWN), breadth-first with roots first.
     ///
@@ -441,10 +410,7 @@ impl InPlaceEdits {
         let target_ref = world.get_entity(target).ok()?;
         let sources = target_ref.get_by_id(relationship_target).ok()?;
         let (in_place, edit) = if adding {
-            (
-                (ops.can_add_in_place)(sources, world, self.entity),
-                ops.add_in_place,
-            )
+            ((ops.can_add_in_place)(sources), ops.add_in_place)
         } else {
             ((ops.can_remove_in_place)(sources), ops.remove_in_place)
         };
@@ -610,14 +576,6 @@ fn plan_sources<T: RelationshipTarget>(
         if adds.is_empty() && current.len() == removes.len() {
             changes.remove_by_id(target, id);
         } else {
-            // A target inserted directly may already list sources that only relate to it later.
-            let mut unresolved = Vec::new();
-            for &source in &adds {
-                if world.unresolved_relationship_sources.contains(&source) {
-                    unresolved.push(source);
-                    changes.resolve_source(source);
-                }
-            }
             changes.edit(target, None, move |mut entity| {
                 if let Ok(relationship_target) = entity.get_mut_by_id(id) {
                     // SAFETY: `id` is the component `T`.
@@ -627,11 +585,6 @@ fn plan_sources<T: RelationshipTarget>(
                         collection.remove(source);
                     }
                     for source in adds {
-                        if unresolved.contains(&source)
-                            && collection.iter().any(|listed| listed == source)
-                        {
-                            continue;
-                        }
                         collection.add(source);
                     }
                 }
@@ -750,19 +703,27 @@ fn edit_inserted<T: RelationshipTarget>(
 /// to spawn recursively.
 pub fn clone_relationship_target<T: RelationshipTarget>(
     component: &T,
-    mut cloned: T,
+    cloned: T,
     context: &mut ComponentCloneCtx,
 ) {
     if context.linked_cloning() && T::LINKED_SPAWN {
-        let collection = cloned.collection_mut_risky();
+        // Each clone relates itself to this entity's clone as it is cloned, in order.
         for entity in component.iter() {
-            collection.add(entity);
             context.queue_entity_clone(entity);
         }
-        context.write_target_component(cloned);
-        // Clones that end up without the relationship, such as when it is filtered out, are not sources.
+        // Once they have, the target gets the rest of its value, listing the same sources.
         let target = context.target();
-        context.queue_finalizer(move |world| world.drop_unrelated_sources::<T>(target));
+        context.queue_finalizer(move |world| {
+            let Some(sources) = world.get::<T>(target) else {
+                return;
+            };
+            let mut cloned = cloned;
+            let collection = cloned.collection_mut_risky();
+            for source in sources.iter() {
+                collection.add(source);
+            }
+            world.entity_mut(target).insert(cloned);
+        });
     } else if context.moving() {
         // Moving a target moves its sources with it, as one operation once the entity is otherwise cloned.
         let (source, target) = (context.source(), context.target());
@@ -948,11 +909,11 @@ pub struct RelationshipTargetOps {
     pub(crate) attach_sources: fn(&World, &mut Changeset, Entity, ComponentId, &[Entity]),
     /// Edits a target whose new value is being inserted: removes and then adds sources.
     pub(crate) edit_inserted: fn(&mut Changeset, Entity, ComponentId, Vec<Entity>, Vec<Entity>),
-    /// Whether `source` can be added to `target`'s existing collection in place:
-    /// the collection holds many sources, and `source` cannot already be listed.
+    /// Whether a source can be added to the given relationship target component in place:
+    /// the collection holds many sources. Sources not yet related are never listed.
     ///
     /// Takes the target's relationship target component.
-    pub(crate) can_add_in_place: fn(Ptr<'_>, &World, Entity) -> bool,
+    pub(crate) can_add_in_place: fn(Ptr<'_>) -> bool,
     /// Whether a source can be removed from the given relationship target component in place, without emptying it.
     pub(crate) can_remove_in_place: fn(Ptr<'_>) -> bool,
     /// Adds the given source to the target's collection (with the given component id),
@@ -970,14 +931,11 @@ impl RelationshipTargetOps {
             plan_sources: plan_sources::<T>,
             attach_sources: attach_sources::<T>,
             edit_inserted: edit_inserted::<T>,
-            can_add_in_place: |sources, world, source| {
+            can_add_in_place: |sources| {
                 // SAFETY: callers pass a `T`.
                 let sources = unsafe { sources.deref::<T>() };
                 // A non-empty collection that never evicts holds many sources.
-                !sources.is_empty()
-                    && sources.collection().source_to_remove_before_add().is_none()
-                    && (world.unresolved_relationship_sources.is_empty()
-                        || !world.unresolved_relationship_sources.contains(&source))
+                !sources.is_empty() && sources.collection().source_to_remove_before_add().is_none()
             },
             // SAFETY: callers pass a `T`.
             can_remove_in_place: |sources| unsafe { sources.deref::<T>() }.len() > 1,

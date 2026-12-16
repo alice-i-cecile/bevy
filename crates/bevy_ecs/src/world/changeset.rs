@@ -51,10 +51,6 @@ pub(crate) struct Changeset {
     indices: EntityHashMap<usize>,
     /// Backing storage for pending component values.
     alloc: Bump,
-    /// Sources listed by an inserted target before they existed.
-    unresolved_sources: Vec<Entity>,
-    /// Previously unresolved sources that now relate to their target.
-    resolved_sources: Vec<Entity>,
     caller: MaybeLocation,
 }
 
@@ -138,15 +134,8 @@ impl Changeset {
             entries: Vec::new(),
             indices: EntityHashMap::default(),
             alloc: Bump::new(),
-            unresolved_sources: Vec::new(),
-            resolved_sources: Vec::new(),
             caller,
         }
-    }
-
-    /// Records that `source`, previously listed by a target before it existed, now relates to it.
-    pub(crate) fn resolve_source(&mut self, source: Entity) {
-        self.resolved_sources.push(source);
     }
 
     /// Reserves space for changes to `additional` more entities.
@@ -527,7 +516,7 @@ impl Changeset {
                         || world.entities().get_spawned(target).is_err()
                         || !world
                             .get_by_id(target, relationship_target)
-                            .is_some_and(|sources| (ops.can_add_in_place)(sources, world, entity))
+                            .is_some_and(|sources| (ops.can_add_in_place)(sources))
                     {
                         return false;
                     }
@@ -609,7 +598,6 @@ impl Changeset {
 
         let mut deltas: IndexMap<(Entity, ComponentId), TargetDelta, FixedHasher> =
             IndexMap::default();
-        let mut unresolved = Vec::new();
         let mut invalid: Vec<(Entity, ComponentId)> = Vec::new();
         // Sources losing their relationship because the target `.2` loses its relationship target.
         let mut detached: Vec<(Entity, ComponentId, Entity)> = Vec::new();
@@ -801,9 +789,13 @@ impl Changeset {
                     let mut attach = Vec::new();
                     let mut reject = Vec::new();
                     for &listed_source in listed.iter().filter(|s| !existing.contains(s)) {
-                        // Sources that do not exist yet, such as clones spawned later, relate themselves.
                         if world.entities().get_spawned(listed_source).is_err() {
-                            unresolved.push(listed_source);
+                            warn!(
+                                "{}The {} on entity {source} lists entity {listed_source}, which does not exist. It has been dropped.",
+                                self.caller.map(|location| format!("{location}: ")).unwrap_or_default(),
+                                components.get_name(id).unwrap(),
+                            );
+                            reject.push(listed_source);
                             continue;
                         }
                         if !allow_self_referential && listed_source == source {
@@ -999,7 +991,6 @@ impl Changeset {
                 self.remove_by_id(source, relationship);
             }
         }
-        self.unresolved_sources.append(&mut unresolved);
         for ((target, relationship_target), mut delta) in deltas {
             let target_removed = self.index_of(target).is_some_and(|index| {
                 let changes = &self.entries[index];
@@ -1140,12 +1131,6 @@ impl Changeset {
         for changes in &self.entries {
             world.entities().get_spawned(changes.entity)?;
         }
-        for source in self.resolved_sources.drain(..) {
-            world.unresolved_relationship_sources.remove(&source);
-        }
-        world
-            .unresolved_relationship_sources
-            .extend(self.unresolved_sources.drain(..));
         alongside.trigger_created(world);
         let plans = self.plan(world);
         self.trigger_despawned(world, &plans);

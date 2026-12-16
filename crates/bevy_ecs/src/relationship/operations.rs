@@ -1356,6 +1356,48 @@ mod tests {
     }
 
     #[test]
+    fn linked_clones_keep_their_order() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let children: Vec<Entity> = (0..3).map(|_| world.spawn(ChildOf(parent)).id()).collect();
+        world
+            .entity_mut(parent)
+            .insert_related::<ChildOf>(0, &[children[2]])
+            .unwrap();
+
+        let clone = world.spawn_empty().id();
+        let mut cloner = crate::entity::EntityCloner::build_opt_out(&mut world);
+        cloner.linked_cloning(true);
+        cloner.finish().clone_entity(&mut world, parent, clone);
+
+        let originals = &**world.entity(parent).get::<Children>().unwrap();
+        let clones = &**world.entity(clone).get::<Children>().unwrap();
+        assert_eq!(clones.len(), 3);
+        for (original, cloned) in originals.iter().zip(clones) {
+            // Clones are spawned in order, so their order matches the originals'.
+            assert!(cloned.index() > original.index());
+            assert_eq!(world.get::<ChildOf>(*cloned).unwrap().parent(), clone);
+        }
+        assert!(clones.is_sorted_by_key(|e| e.index()));
+    }
+
+    #[test]
+    fn targets_listing_missing_sources_drop_them() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let child = world.spawn_empty().id();
+        let missing = world.spawn_empty().id();
+        world.despawn(missing);
+
+        world
+            .entity_mut(parent)
+            .insert(Children::from_collection_risky(vec![missing, child]));
+
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[child]);
+        assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), parent);
+    }
+
+    #[test]
     fn inserted_targets_are_deduplicated() {
         let mut world = World::new();
         let parent = world.spawn_empty().id();

@@ -29,7 +29,6 @@ pub use entity_fetch::{EntityFetcher, WorldEntityFetch};
 pub use identifier::WorldId;
 pub use spawn_batch::*;
 
-use crate::entity::EntityHashSet;
 use crate::{
     archetype::{ArchetypeCreated, ArchetypeFlags, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
     bundle::{
@@ -110,9 +109,6 @@ pub struct World {
     pub(crate) bundles: Bundles,
     pub(crate) observers: Observers,
     pub(crate) removed_components: RemovedComponentMessages,
-    /// Entities listed by an inserted [`RelationshipTarget`](crate::relationship::RelationshipTarget)
-    /// before they existed, which may already be listed when they relate themselves.
-    pub(crate) unresolved_relationship_sources: EntityHashSet,
     /// Scratch space reused by [`Changeset`]s for pending component values.
     pub(crate) changeset_scratch: SyncCell<bumpalo::Bump>,
     pub(crate) change_tick: AtomicU32,
@@ -147,7 +143,6 @@ impl Default for World {
             bundles: Default::default(),
             observers: Observers::default(),
             removed_components: Default::default(),
-            unresolved_relationship_sources: Default::default(),
             changeset_scratch: SyncCell::new(bumpalo::Bump::new()),
             // Default value is `1`, and `last_change_tick`s default to `0`, such that changes
             // are detected on first system runs and for direct world queries.
