@@ -3,6 +3,7 @@
 mod planner;
 mod relationship_writes;
 
+pub(crate) use relationship_writes::compact_writes_allowed;
 #[cfg(test)]
 pub(crate) use relationship_writes::GENERAL_PATH_ONLY;
 use relationship_writes::{RelationshipWrites, SourceWrite};
@@ -187,7 +188,7 @@ impl Changeset {
             entries: Vec::new(),
             indices: EntityHashMap::default(),
             buffers: Some(Box::default()),
-            compact: relationship_writes::compact_writes_allowed(),
+            compact: compact_writes_allowed(),
             caller,
         }
     }
@@ -578,7 +579,7 @@ impl Changeset {
             entries: Vec::new(),
             indices: EntityHashMap::default(),
             buffers: Some(world.changeset_scratch.get().take().unwrap_or_default()),
-            compact: relationship_writes::compact_writes_allowed(),
+            compact: compact_writes_allowed(),
             caller,
         }
     }

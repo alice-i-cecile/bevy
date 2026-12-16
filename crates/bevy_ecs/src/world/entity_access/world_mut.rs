@@ -1,7 +1,8 @@
 use crate::{
     archetype::Archetype,
     bundle::{
-        Bundle, BundleFromComponents, BundleInserter, BundleRemover, DynamicBundle, InsertMode,
+        Bundle, BundleFromComponents, BundleId, BundleInserter, BundleRemover, DynamicBundle,
+        InsertMode,
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{Component, ComponentId, Components, Mutable, StorageType},
@@ -12,12 +13,15 @@ use crate::{
         has_conflicts, QueryAccessError, ReadOnlyQueryData, ReleaseStateQueryData,
         SingleEntityQueryData,
     },
+    relationship::{InPlaceEdits, RelationshipAccessor},
     resource::{Resource, ResourceEntities},
     storage::{SparseSets, Table},
     system::EntityCommands,
     template::{SceneEntityReferences, Template, TemplateContext},
     world::{
-        changeset::Changeset, error::EntityComponentError, unsafe_world_cell::UnsafeEntityCell,
+        changeset::{compact_writes_allowed, Changeset},
+        error::EntityComponentError,
+        unsafe_world_cell::UnsafeEntityCell,
         ComponentEntry, DynamicComponentFetch, EntityMut, EntityRef, FilteredEntityMut,
         FilteredEntityRef, Mut, OccupiedComponentEntry, Ref, VacantComponentEntry, World,
     },
@@ -1043,7 +1047,12 @@ impl<'w> EntityWorldMut<'w> {
         let bundle_id = self.world.register_bundle_info::<T>();
         // SAFETY: `bundle_id` was just registered.
         let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
-        if bundle_info.has_relationships {
+        let in_place = if bundle_info.has_relationships && compact_writes_allowed() {
+            self.plan_lone_relationship_in_place::<T>(&bundle, bundle_id, mode)
+        } else {
+            None
+        };
+        if bundle_info.has_relationships && in_place.is_none() {
             let ids: Vec<ComponentId> = bundle_info.explicit_components().to_vec();
             let entity = self.entity;
             // A lone relationship is inserted compactly.
@@ -1100,7 +1109,19 @@ impl<'w> EntityWorldMut<'w> {
         //   and the caller ensures that the value is not accessed or dropped after this function
         //   returns.
         let (bundle, location) = bundle.partial_move(|bundle| unsafe {
-            bundle_inserter.insert(self.entity, location, bundle, mode, caller)
+            match in_place {
+                None => bundle_inserter.insert(self.entity, location, bundle, mode, caller),
+                // Discard observers see the old targets, and Add and Insert observers the new ones.
+                Some(edits) => {
+                    bundle_inserter.trigger_before_insert(self.entity, mode, caller);
+                    let location =
+                        bundle_inserter.write(self.entity, location, bundle, mode, caller);
+                    // Editing target collections in place makes no structural change.
+                    edits.apply(bundle_inserter.world_mut());
+                    bundle_inserter.trigger_after_insert(self.entity, mode, caller);
+                    location
+                }
+            }
         });
         self.location = Some(location);
         self.world.flush();
@@ -1203,6 +1224,51 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     /// Returns whether `component_id` is part of a relationship.
+    /// Plans inserting `bundle` by editing its target collections in place,
+    /// if it is a lone relationship component and each target it leaves or joins can be edited in place.
+    fn plan_lone_relationship_in_place<T: Bundle>(
+        &self,
+        bundle: &MovingPtr<'_, T>,
+        bundle_id: BundleId,
+        mode: InsertMode,
+    ) -> Option<InPlaceEdits> {
+        // SAFETY: `bundle_id` is registered.
+        let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        // Required components may bring relationships of their own.
+        let &[id] = bundle_info.contributed_components() else {
+            return None;
+        };
+        let info = self.world.components().get_info(id)?;
+        if info.type_id() != Some(TypeId::of::<T>()) {
+            return None;
+        }
+        let &RelationshipAccessor::Relationship {
+            entity_field_offset,
+            ..
+        } = info.relationship_accessor()?
+        else {
+            return None;
+        };
+        let current = self.world.get_by_id(self.entity, id).map(|ptr| {
+            // SAFETY: `entity_field_offset` points to the `Entity` field of the component `id`.
+            unsafe { *ptr.byte_add(entity_field_offset).deref::<Entity>() }
+        });
+        if mode == InsertMode::Keep && current.is_some() {
+            return Some(InPlaceEdits::none(self.entity));
+        }
+        // SAFETY: `T` is the component `id`, whose `Entity` field is at `entity_field_offset`.
+        let target = unsafe {
+            *core::ptr::from_ref::<T>(&**bundle)
+                .cast::<u8>()
+                .add(entity_field_offset)
+                .cast::<Entity>()
+        };
+        if current == Some(target) {
+            return Some(InPlaceEdits::none(self.entity));
+        }
+        InPlaceEdits::plan_change(self.world, self.entity, id, current, target)
+    }
+
     fn is_relationship(&self, component_id: ComponentId) -> bool {
         self.world
             .components()
@@ -1478,6 +1544,14 @@ impl<'w> EntityWorldMut<'w> {
         if !present.iter().any(|&(_, related)| related) {
             return false;
         }
+        let ids: SmallVec<[ComponentId; 4]> = present.iter().map(|&(id, _)| id).collect();
+        if compact_writes_allowed()
+            && let Some(edits) =
+                InPlaceEdits::plan_removal(self.world, self.entity, ids.iter().copied())
+        {
+            self.remove_with_in_place_edits(&ids, edits, caller);
+            return true;
+        }
         let entity = self.entity;
         let mut changes = Changeset::new_in(self.world, caller);
         // Relationships alone are removed compactly; any other component makes this an ordinary record.
@@ -1496,6 +1570,48 @@ impl<'w> EntityWorldMut<'w> {
         changes.apply(self.world).expect("planned entities exist");
         self.update_location();
         true
+    }
+
+    /// Removes `ids`, which this entity has, then edits the targets it leaves in place.
+    ///
+    /// Discard and Remove observers see the targets still listing this entity.
+    fn remove_with_in_place_edits(
+        &mut self,
+        ids: &[ComponentId],
+        edits: InPlaceEdits,
+        caller: MaybeLocation,
+    ) {
+        let location = self.location();
+        let bundle_id = self.world.bundles.init_dynamic_info(
+            &mut self.world.storages,
+            &self.world.components,
+            ids,
+        );
+        let change_tick = self.world.change_tick();
+        // SAFETY: `bundle_id` was just initialized, and the archetype is valid, since this entity is in it.
+        if let Some(mut remover) = unsafe {
+            BundleRemover::new_with_id(
+                self.world,
+                location.archetype_id,
+                bundle_id,
+                change_tick,
+                false,
+            )
+        } {
+            // SAFETY: `location` is this entity's current location, in the remover's archetype.
+            let (location, ()) = unsafe {
+                remover.remove(
+                    self.entity,
+                    location,
+                    caller,
+                    BundleRemover::empty_pre_remove,
+                )
+            };
+            self.location = Some(location);
+        }
+        edits.apply(self.world);
+        self.world.flush();
+        self.update_location();
     }
 
     /// Removes any components in the [`Bundle`] from the entity.
@@ -1903,7 +2019,24 @@ impl<'w> EntityWorldMut<'w> {
         let Some(location) = self.location else {
             return;
         };
-        let has_relationships = self.world.archetypes[location.archetype_id].has_relationships();
+        let archetype = &self.world.archetypes[location.archetype_id];
+        let has_relationships = archetype.has_relationships();
+        // Common case: only relationships whose targets keep other sources, and nothing related to this entity.
+        if has_relationships
+            && compact_writes_allowed()
+            && let Some(edits) = InPlaceEdits::plan_removal(
+                self.world,
+                self.entity,
+                archetype.components().iter().copied(),
+            )
+        {
+            // Despawn observers see the targets still listing this entity, which is removed from them with it.
+            self.trigger_before_despawn(caller);
+            self.despawn_no_free_no_flush_untriggered(caller);
+            edits.apply(self.world);
+            self.location = None;
+            return;
+        }
         if has_relationships {
             let mut changes = Changeset::new_in(self.world, caller);
             if self.world.archetypes[location.archetype_id].has_linked_relationship_targets() {

@@ -1,5 +1,6 @@
 //! This module provides functionality to link entities to each other using specialized components called "relationships". See the [`Relationship`] trait for more info.
 
+mod in_place;
 mod operations;
 mod related_methods;
 mod relationship_query;
@@ -10,6 +11,7 @@ use bevy_platform::sync::Arc;
 use bevy_ptr::{OwningPtr, Ptr, PtrMut};
 use core::{any::TypeId, marker::PhantomData};
 
+pub(crate) use in_place::InPlaceEdits;
 pub(crate) use operations::RelatedEdit;
 pub use operations::RelationshipError;
 pub use related_methods::*;
