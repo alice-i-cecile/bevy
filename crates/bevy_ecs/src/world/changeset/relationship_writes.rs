@@ -138,6 +138,19 @@ impl RelationshipWrites {
             .map(|staged| (staged.entity, &staged.write))
     }
 
+    /// Returns true if nothing is staged.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.staged.is_empty()
+    }
+
+    /// Reserves capacity for `additional` more staged changes.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.staged.reserve(additional);
+        if self.staged.len() + additional > Self::INDEXED_LEN {
+            self.indices.reserve(self.staged.len() + additional);
+        }
+    }
+
     /// Stages `write` for `entity`, which must not have a staged change.
     pub(crate) fn stage(&mut self, entity: Entity, write: SourceWrite) {
         debug_assert!(!self.contains(entity));

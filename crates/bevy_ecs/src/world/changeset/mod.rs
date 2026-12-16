@@ -540,6 +540,26 @@ impl Changeset {
         }
     }
 
+    /// Records despawning each of `entities`, which must be distinct.
+    pub(crate) fn despawn_all(&mut self, entities: &[Entity]) {
+        // Nothing staged yet: no entity can have a change, so each is staged directly.
+        if entities.len() > 1
+            && self.compact
+            && self.entries.is_empty()
+            && self.scratch().lane.is_empty()
+        {
+            let lane = &mut self.scratch_mut().lane;
+            lane.reserve(entities.len());
+            for &entity in entities {
+                lane.stage(entity, SourceWrite::Despawn);
+            }
+            return;
+        }
+        for &entity in entities {
+            self.despawn(entity);
+        }
+    }
+
     /// Creates an empty changeset, reusing the world's scratch space for pending values.
     pub(crate) fn new_in(world: &mut World, caller: MaybeLocation) -> Self {
         Self {

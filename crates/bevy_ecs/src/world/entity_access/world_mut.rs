@@ -1907,8 +1907,9 @@ impl<'w> EntityWorldMut<'w> {
         if has_relationships {
             let subtree = self.world.linked_subtree(&[self.entity]);
             let mut changes = Changeset::new_in(self.world, caller);
-            for &entity in &subtree {
-                changes.despawn(entity);
+            match subtree[..] {
+                [entity] => changes.despawn(entity),
+                _ => changes.despawn_all(&subtree),
             }
             changes.plan_relationships(self.world);
             // Every despawned entity exists, and other entities are only planned if they exist.

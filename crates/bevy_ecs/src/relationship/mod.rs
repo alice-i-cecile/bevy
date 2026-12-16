@@ -270,6 +270,9 @@ impl World {
                 let ptr = self.get_by_id(entity, id).unwrap();
                 // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
                 unsafe {
+                    let len = (ops.len)(ptr);
+                    visited.reserve(len);
+                    subtree.reserve(len);
                     (ops.for_each)(ptr, &mut |source| {
                         if spawned(source) && visited.insert(source) {
                             subtree.push(source);
