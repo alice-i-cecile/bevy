@@ -319,6 +319,122 @@ impl Changeset {
         self.entry(entity).take = Some(take);
     }
 
+    /// Records that `entity`, distinct from every entity already recorded, was just spawned like [`Self::spawned`].
+    ///
+    /// [`Self::reindex`] must be called before looking up any entity.
+    pub(crate) fn push_spawned(&mut self, entity: Entity) {
+        self.entries.push(EntityChanges {
+            entity,
+            inserts: Vec::new(),
+            removes: Vec::new(),
+            edits: Vec::new(),
+            despawn: false,
+            spawned: true,
+            take: None,
+            keep_existing: false,
+            suppressed: Vec::new(),
+        });
+    }
+
+    /// Rebuilds the index of recorded entities, after [`Self::push_spawned`].
+    pub(crate) fn reindex(&mut self) {
+        if self.entries.len() > Self::INDEXED_LEN {
+            self.indices = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, changes)| (changes.entity, index))
+                .collect();
+        }
+    }
+
+    /// Plans the relationships of entities that were all just spawned, by grouping them by target.
+    ///
+    /// Returns `false`, planning nothing, if the general planner is needed:
+    /// when a target is itself spawned here, does not exist, or a relationship points to its own entity.
+    pub(crate) fn plan_spawned_relationships(&mut self, world: &World) -> bool {
+        struct Group {
+            relationship: ComponentId,
+            ops: RelationshipTargetOps,
+            sources: Vec<Entity>,
+        }
+        if !self.entries.iter().all(|changes| changes.spawned) {
+            return false;
+        }
+        let components = world.components();
+        let mut groups: IndexMap<(Entity, ComponentId), Group, FixedHasher> = IndexMap::default();
+        // The relationships of the last archetype seen: spawned entities usually share one.
+        let mut cached: Option<(ArchetypeId, Vec<(ComponentId, usize, ComponentId)>)> = None;
+        for changes in &self.entries {
+            let source = changes.entity;
+            let Ok(location) = world.entities().get_spawned(source) else {
+                return false;
+            };
+            if cached
+                .as_ref()
+                .is_none_or(|(id, _)| *id != location.archetype_id)
+            {
+                let relationships = world.archetypes[location.archetype_id]
+                    .components()
+                    .iter()
+                    .filter_map(
+                        |&id| match components.get_info(id)?.relationship_accessor()? {
+                            &RelationshipAccessor::Relationship {
+                                entity_field_offset,
+                                relationship_target,
+                                ..
+                            } => Some(Ok((id, entity_field_offset, relationship_target))),
+                            RelationshipAccessor::RelationshipTarget { .. } => Some(Err(())),
+                        },
+                    )
+                    .collect::<Result<Vec<_>, ()>>();
+                // Spawned targets need the general planner.
+                let Ok(relationships) = relationships else {
+                    return false;
+                };
+                cached = Some((location.archetype_id, relationships));
+            }
+            for &(id, offset, relationship_target) in &cached.as_ref().unwrap().1 {
+                let Some(ptr) = world.get_by_id(source, id) else {
+                    return false;
+                };
+                // SAFETY: `offset` points to the `Entity` field of the component `id`.
+                let target = unsafe { *ptr.byte_add(offset).deref::<Entity>() };
+                if target == source
+                    || world.entities().get_spawned(target).is_err()
+                    || self.index_of(target).is_some()
+                {
+                    return false;
+                }
+                let group = match groups.entry((target, relationship_target)) {
+                    indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
+                    indexmap::map::Entry::Vacant(entry) => {
+                        let Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) =
+                            components
+                                .get_info(relationship_target)
+                                .and_then(|info| info.relationship_accessor())
+                        else {
+                            return false;
+                        };
+                        entry.insert(Group {
+                            relationship: id,
+                            ops,
+                            sources: Vec::new(),
+                        })
+                    }
+                };
+                group.sources.push(source);
+            }
+        }
+        for ((target, _), group) in groups {
+            let evicted = (group.ops.plan_sources)(world, self, target, Vec::new(), group.sources);
+            for source in evicted {
+                self.remove_by_id(source, group.relationship);
+            }
+        }
+        true
+    }
+
     /// Records despawning `entity`. Discards any other changes recorded for it.
     pub(crate) fn despawn(&mut self, entity: Entity) {
         let changes = self.entry(entity);

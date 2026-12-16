@@ -43,7 +43,11 @@ where
         spawner.reserve_storage(length);
         let allocator = spawner.allocator().alloc_many(length as u32);
 
-        let relationships = spawner.has_relationships().then(|| Changeset::new(caller));
+        let relationships = spawner.has_relationships().then(|| {
+            let mut changes = Changeset::new(caller);
+            changes.reserve(length);
+            changes
+        });
         Self {
             inner: iter,
             allocator,
@@ -69,7 +73,10 @@ where
         if let Some(mut changes) = self.relationships.take() {
             // SAFETY: `self.spawner` is not used again.
             let world = unsafe { self.spawner.world_mut() };
-            changes.plan_relationships(world);
+            changes.reindex();
+            if !changes.plan_spawned_relationships(world) {
+                changes.plan_relationships(world);
+            }
             // Spawned entities exist, and other entities are only planned if they exist.
             changes.apply(world).expect("planned entities exist");
             return;
@@ -101,7 +108,7 @@ where
             unsafe {
                 self.spawner.write(entity, bundle, self.caller);
             }
-            changes.spawned(entity);
+            changes.push_spawned(entity);
             return Some(entity);
         }
         Some(if let Some(bulk) = self.allocator.next() {
