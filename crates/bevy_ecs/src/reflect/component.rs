@@ -183,7 +183,7 @@ impl ReflectComponent {
     /// Immutable components and components that are part of a relationship
     /// (such as [`ChildOf`](crate::hierarchy::ChildOf) and [`Children`](crate::hierarchy::Children))
     /// are cloned, edited, then inserted if `f` returns `true`, so their hooks run and relationships stay in sync.
-    /// Cloning uses [`Reflect::reflect_clone`], so their reflected clone must be exact.
+    /// Cloning uses [`PartialReflect::reflect_clone`](bevy_reflect::PartialReflect::reflect_clone), so their reflected clone must be exact.
     ///
     /// # Errors
     ///
