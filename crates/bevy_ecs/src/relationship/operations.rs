@@ -1785,6 +1785,37 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "Relationship targets must be mutable")]
+    fn untyped_targets_must_be_mutable() {
+        use crate::{
+            component::{ComponentCloneBehavior, ComponentDescriptor, StorageType},
+            relationship::{RelationshipAccessorInitializer, RelationshipTargetOps},
+        };
+        use bevy_platform::sync::Arc;
+        use core::alloc::Layout;
+
+        // SAFETY: the descriptor is rejected before it is used.
+        _ = unsafe {
+            ComponentDescriptor::new_with_layout(
+                "RelatedBy",
+                StorageType::Table,
+                Layout::new::<Vec<Entity>>(),
+                None,
+                false,
+                false,
+                ComponentCloneBehavior::Ignore,
+                Some(RelationshipAccessorInitializer::RelationshipTarget {
+                    linked_spawn: false,
+                    allow_self_referential: false,
+                    relationship_getter: Arc::new(|_| None),
+                    register_counterpart: None,
+                    ops: RelationshipTargetOps::new::<Children>(),
+                }),
+            )
+        };
+    }
+
+    #[test]
     fn untyped_relationships_are_kept_in_sync() {
         use crate::{
             component::{ComponentDescriptor, ComponentId, StorageType},

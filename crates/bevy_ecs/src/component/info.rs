@@ -298,12 +298,14 @@ impl ComponentDescriptor {
     ///
     /// # Panics
     ///
-    /// Panics if `layout` does not have a `size()` that is a multiple of its `alignment()`.
+    /// Panics if `layout` does not have a `size()` that is a multiple of its `alignment()`,
+    /// or if `relationship_accessor` describes a relationship target and `mutable` is false.
     ///
     /// # Safety
     /// - the `drop` fn must be usable on a pointer with a value of the layout `layout`
     /// - the component type must be safe to access from any thread (Send + Sync in rust terms)
-    /// - `relationship_accessor` must be valid for this component type if not `None`
+    /// - `relationship_accessor` must be valid for this component type if not `None`:
+    ///   see [`RelationshipAccessorInitializer`] for what that requires
     pub unsafe fn new_with_layout(
         name: impl Into<Cow<'static, str>>,
         storage_type: StorageType,
@@ -322,6 +324,14 @@ impl ComponentDescriptor {
         assert!(
             !summary_tick || matches!(storage_type, StorageType::Table),
             "Summary ticks are only supported for table components"
+        );
+        assert!(
+            mutable
+                || !matches!(
+                    relationship_accessor,
+                    Some(RelationshipAccessorInitializer::RelationshipTarget { .. })
+                ),
+            "Relationship targets must be mutable, so that their sources can be kept in sync"
         );
 
         Self {

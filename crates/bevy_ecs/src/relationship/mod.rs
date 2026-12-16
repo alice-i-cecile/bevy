@@ -646,6 +646,22 @@ impl RelationshipTargetCloneBehaviorHierarchy
 }
 
 /// Initializer enum for [`RelationshipAccessor`] that allows to configure relationship for dynamic components.
+///
+/// The engine keeps both sides of a relationship in sync using only these fields, so they must describe the component exactly.
+///
+/// # Safety
+///
+/// Passed to [`ComponentDescriptor::new_with_layout`](crate::component::ComponentDescriptor::new_with_layout), which requires:
+/// - `entity_field_offset` points to an [`Entity`] field within the relationship's layout.
+/// - `from` and [`RelationshipTargetOps::from_sources`] pass the callback an [`OwningPtr`] to a value of the component's layout,
+///   whose drop function can drop it. `from` stores the given entity at `entity_field_offset`.
+/// - Every [`RelationshipTargetOps`] function behaves as documented for a value of the target's layout,
+///   and does not panic: a panic midway through an edit leaves the relationship out of sync.
+///
+/// Breaking these is not undefined behavior, but leaves the relationship out of sync:
+/// - `from` and `from_sources` call the callback exactly once.
+/// - `len` matches the number of sources `for_each` yields, and `single` matches how `add` behaves.
+/// - If `register_counterpart` is `None`, both components are registered before either is added to an entity.
 #[derive(Clone)]
 pub enum RelationshipAccessorInitializer {
     /// Describes a [`Relationship`] component.
@@ -716,6 +732,8 @@ pub struct RelationshipTargetOps {
     /// Dynamic equivalent of [`RelationshipTarget::from_collection_risky`].
     pub from_sources: fn(&[Entity], &mut dyn FnMut(OwningPtr<'_>)),
     /// Whether the component lists at most one source: listing another one replaces it.
+    ///
+    /// Otherwise, the component may list any number of sources.
     pub single: bool,
 }
 
