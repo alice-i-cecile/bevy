@@ -200,14 +200,14 @@ use bevy_ptr::OwningPtr;
     note = "consider annotating `{Self}` with `#[derive(Component)]` or `#[derive(Bundle)]`"
 )]
 pub unsafe trait Bundle: DynamicBundle + Send + Sync + 'static {
-    /// Whether [`DynamicBundle::get_components`] only passes `func` pointers into the bundle's own value,
-    /// which stay valid until that value's storage is freed.
+    /// Whether [`DynamicBundle::get_components`] does nothing but pass `func` pointers into the bundle's own value.
     ///
+    /// The values can then be read before the bundle is written, by visiting it again.
     /// Otherwise, the pointers may be to values made while visiting the bundle, which are only valid during each call.
     ///
     /// # Safety
-    /// This may only be `true` if every pointer [`DynamicBundle::get_components`] passes to `func` points into the value
-    /// it is given, to a value that nothing else overwrites before that storage is freed.
+    /// This may only be `true` if [`DynamicBundle::get_components`] passes `func` pointers into the value it is given,
+    /// the same ones each time, and does nothing else: in particular, it neither moves nor drops anything.
     #[doc(hidden)]
     const VALUES_IN_PLACE: bool = false;
 

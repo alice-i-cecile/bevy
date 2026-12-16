@@ -136,14 +136,15 @@ pub fn derive_bundle(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let struct_name = &ast.ident;
 
+    let no_ignored_fields = inactive_field_members.is_empty();
     let bundle_impl = quote! {
         // SAFETY:
         // - ComponentId is returned in field-definition-order. [get_components] uses field-definition-order
         // - `Bundle::get_components` is exactly once for each member. Rely's on the Component -> Bundle implementation to properly pass
         //   the correct `StorageType` into the callback.
         unsafe impl #impl_generics #ecs_path::bundle::Bundle for #struct_name #ty_generics #where_clause {
-            // `get_components` visits each field in place.
-            const VALUES_IN_PLACE: bool = true #(&& <#active_field_types as #ecs_path::bundle::Bundle>::VALUES_IN_PLACE)*;
+            // `get_components` visits each field in place, and drops ignored fields.
+            const VALUES_IN_PLACE: bool = #no_ignored_fields #(&& <#active_field_types as #ecs_path::bundle::Bundle>::VALUES_IN_PLACE)*;
 
             fn component_ids(
                 components: &mut #ecs_path::component::ComponentsRegistrator,

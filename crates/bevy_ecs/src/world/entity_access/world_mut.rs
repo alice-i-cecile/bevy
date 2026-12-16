@@ -17,8 +17,9 @@ use crate::{
     },
     relationship::{
         sync::{
-            construct_required_relationships, invalid_target, linked_subtree, relate_inserted,
-            reset_bundle_values, take_bundle_values, valid_sources, BundleValues, RelatedChanges,
+            bundle_values, construct_required_relationships, invalid_target, linked_subtree,
+            relate_inserted, release_bundle, reset_bundle_values, valid_sources, BundleValues,
+            PendingBundle, RelatedChanges,
         },
         RelationshipAccessor,
     },
@@ -1060,10 +1061,10 @@ impl<'w> EntityWorldMut<'w> {
             let (bundle, ()) = bundle.partial_move(|bundle| {
                 // SAFETY:
                 // - `bundle_id` is the bundle of `T`, and `bundle` is only used afterwards to apply its effect.
-                // - `insert_relating` takes ownership of every value.
+                // - `insert_relating` takes ownership of every value, writing or releasing the returned bundle.
                 unsafe {
-                    let values = take_bundle_values(self.world, bundle_id, bundle);
-                    self.insert_relating(bundle_id, values, mode, caller);
+                    let (values, typed) = bundle_values(self.world, bundle_id, bundle);
+                    self.insert_relating(bundle_id, values, typed, mode, caller);
                 }
             });
             // SAFETY: This is called exactly once after `get_components`, on the same bundle.
@@ -1317,16 +1318,17 @@ impl<'w> EntityWorldMut<'w> {
     /// # Safety
     /// - `bundle_id` must be registered in this entity's world.
     /// - Each value must point to a value of its component, stored as the given storage type, which this takes ownership of.
-    unsafe fn insert_relating(
+    unsafe fn insert_relating<B: Bundle>(
         &mut self,
         bundle_id: BundleId,
         mut values: BundleValues,
+        typed: Option<MovingPtr<'_, B>>,
         mode: InsertMode,
         caller: MaybeLocation,
     ) {
         let location = self.location();
         let entity = self.entity;
-        // SAFETY: Forwarded from the caller.
+        let original_bundle_id = bundle_id;
         let first_required = values.len();
         // SAFETY: Forwarded from the caller.
         let (bundle_id, changes) = unsafe {
@@ -1342,18 +1344,23 @@ impl<'w> EntityWorldMut<'w> {
                 caller,
             )
         };
-        if values.is_empty() {
+        let bundle = match typed {
+            Some(typed) if bundle_id == original_bundle_id => PendingBundle::Typed(typed),
+            typed => {
+                if let Some(typed) = typed {
+                    // SAFETY: The values were taken from where they are, and are written or were dropped.
+                    unsafe { release_bundle(typed) };
+                }
+                PendingBundle::Values(values)
+            }
+        };
+        if let PendingBundle::Values(values) = &bundle
+            && values.is_empty()
+        {
             reset_bundle_values(self.world);
             return;
         }
         let change_tick = self.world.change_tick();
-        let bundle = DynamicInsertBundle::new(
-            values
-                .into_iter()
-                // SAFETY: The caller ensures this owns each value.
-                .map(|(storage_type, value)| (storage_type, unsafe { OwningPtr::new(value) })),
-        );
-        move_as_ptr!(bundle);
         // SAFETY: `bundle_id` is registered, and the archetype is valid, since this entity is in it.
         let mut inserter = unsafe {
             BundleInserter::new_with_id(self.world, location.archetype_id, bundle_id, change_tick)
@@ -1363,7 +1370,8 @@ impl<'w> EntityWorldMut<'w> {
             // SAFETY:
             // - `location` is this entity's current location, in the inserter's archetype.
             // - `bundle` holds a value of each of the bundle's explicit components, in order.
-            self.location = Some(unsafe { inserter.write(entity, location, bundle, mode, caller) });
+            self.location =
+                Some(unsafe { bundle.insert(&mut inserter, entity, location, mode, caller) });
             // SAFETY: Editing collections in place makes no structural change.
             changes.edit_in_place(unsafe { inserter.world_mut() });
             inserter.trigger_after_insert(entity, mode, caller);
@@ -1379,7 +1387,8 @@ impl<'w> EntityWorldMut<'w> {
                 )
             };
             // SAFETY: As above.
-            self.location = Some(unsafe { inserter.write(entity, location, bundle, mode, caller) });
+            self.location =
+                Some(unsafe { bundle.insert(&mut inserter, entity, location, mode, caller) });
             let created = changes.write(self.world, caller);
             // SAFETY: As above; this only triggers the insertion from `location`.
             let inserter = unsafe {
@@ -1458,6 +1467,7 @@ impl<'w> EntityWorldMut<'w> {
                         (storage_type, NonNull::new_unchecked(component.as_ptr())),
                         1,
                     ),
+                    None::<MovingPtr<()>>,
                     mode,
                     caller,
                 );
@@ -1551,6 +1561,7 @@ impl<'w> EntityWorldMut<'w> {
                 self.insert_relating(
                     bundle_id,
                     values,
+                    None::<MovingPtr<()>>,
                     InsertMode::Replace,
                     MaybeLocation::caller(),
                 );

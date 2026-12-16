@@ -18,7 +18,9 @@ use smallvec::SmallVec;
 
 use crate::{
     archetype::ArchetypeId,
-    bundle::{Bundle, BundleId, BundleInserter, BundleRemover, InsertMode},
+    bundle::{
+        Bundle, BundleId, BundleInserter, BundleRemover, BundleSpawner, DynamicBundle, InsertMode,
+    },
     change_detection::{DetectChangesMut, MaybeLocation},
     component::{ComponentId, StorageType},
     entity::{Entity, EntityHashSet, EntityLocation},
@@ -499,19 +501,20 @@ impl<'a> RelatedChanges<'a> {
 /// Values of the explicit components of a bundle, in order, each with its storage type.
 pub(crate) type BundleValues = SmallVec<[(StorageType, NonNull<u8>); 8]>;
 
-/// Takes ownership of the explicit components of `bundle`, in order.
+/// The explicit components of `bundle`, in order, and the bundle itself if it can still be written as is.
 ///
-/// Values the bundle keeps in place are used where they are, and others are moved into `world`'s scratch space.
-/// The values stay valid until the bundle's storage is freed or the scratch space is reset with [`reset_bundle_values`].
+/// Bundles that keep their values in place are only read, and returned: they are written as is, unless planning changes
+/// what is written, in which case they must be released with [`release_bundle`] instead.
+/// The values of other bundles are moved into `world`'s scratch space, and stay valid until it is reset with [`reset_bundle_values`].
 ///
 /// # Safety
 /// - `bundle_id` must be the bundle of `T`, registered in `world`.
-/// - `bundle` must not be used afterwards, other than to apply its effect.
-pub(crate) unsafe fn take_bundle_values<T: Bundle>(
+/// - If `bundle` is not returned, it must not be used afterwards, other than to apply its effect.
+pub(crate) unsafe fn bundle_values<'a, T: Bundle>(
     world: &mut World,
     bundle_id: BundleId,
-    bundle: MovingPtr<'_, T>,
-) -> BundleValues {
+    mut bundle: MovingPtr<'a, T>,
+) -> (BundleValues, Option<MovingPtr<'a, T>>) {
     let World {
         bundles,
         components,
@@ -520,26 +523,106 @@ pub(crate) unsafe fn take_bundle_values<T: Bundle>(
     } = world;
     // SAFETY: The caller ensures `bundle_id` is registered.
     let ids = unsafe { bundles.get_unchecked(bundle_id) }.explicit_components();
-    let scratch = scratch.get();
     let mut values = BundleValues::with_capacity(ids.len());
+    if T::VALUES_IN_PLACE {
+        // SAFETY: Visiting a bundle that keeps its values in place only finds where they are,
+        // so `bundle` can still be visited again to write it. The values may be changed in place before then.
+        unsafe {
+            let read = MovingPtr::new(NonNull::from(&mut *bundle));
+            T::get_components(read, &mut |storage_type, value| {
+                values.push((storage_type, NonNull::new_unchecked(value.as_ptr())));
+            });
+        }
+        return (values, Some(bundle));
+    }
+    let scratch = scratch.get();
     let mut ids = ids.iter();
     // SAFETY:
     // - Values are yielded in the order of the bundle's explicit components.
-    // - Each is taken ownership of: kept in place when `T` guarantees it stays valid, or moved into the scratch space.
+    // - Each is taken ownership of, by moving it into the scratch space.
     unsafe {
         T::get_components(bundle, &mut |storage_type, value| {
             let id = *ids.next().unwrap();
-            if T::VALUES_IN_PLACE {
-                values.push((storage_type, NonNull::new_unchecked(value.as_ptr())));
-                return;
-            }
             let layout = components.get_info_unchecked(id).layout();
             let moved = scratch.alloc_layout(layout);
             core::ptr::copy_nonoverlapping(value.as_ptr(), moved.as_ptr(), layout.size());
             values.push((storage_type, moved));
         });
     }
-    values
+    (values, None)
+}
+
+/// Gives up `bundle`, a bundle that keeps its values in place, after its values were taken from where they are.
+///
+/// # Safety
+/// `T::VALUES_IN_PLACE` must be true, and every value of `bundle` must have been moved out or dropped.
+pub(crate) unsafe fn release_bundle<T: Bundle>(bundle: MovingPtr<'_, T>) {
+    // SAFETY: Visiting the bundle passes `func` its values, which are not used, and does nothing else.
+    unsafe { T::get_components(bundle, &mut |_, _| {}) };
+}
+
+/// A bundle about to be written: the typed bundle itself, or its values, in the order of its explicit components.
+pub(crate) enum PendingBundle<'a, T> {
+    Typed(MovingPtr<'a, T>),
+    Values(BundleValues),
+}
+
+impl<T: DynamicBundle> PendingBundle<'_, T> {
+    /// Writes the bundle to `entity` with `inserter`, without triggering anything.
+    ///
+    /// # Safety
+    /// As [`BundleInserter::write`], for the bundle the inserter was made for.
+    pub(crate) unsafe fn insert(
+        self,
+        inserter: &mut BundleInserter,
+        entity: Entity,
+        location: EntityLocation,
+        mode: InsertMode,
+        caller: MaybeLocation,
+    ) -> EntityLocation {
+        match self {
+            // SAFETY: Forwarded from the caller.
+            Self::Typed(bundle) => unsafe {
+                inserter.write(entity, location, bundle, mode, caller)
+            },
+            Self::Values(values) => {
+                let bundle =
+                    DynamicInsertBundle::new(values.into_iter().map(|(storage_type, value)| {
+                        // SAFETY: The values are owned, per the caller.
+                        (storage_type, unsafe { OwningPtr::new(value) })
+                    }));
+                bevy_ptr::move_as_ptr!(bundle);
+                // SAFETY: Forwarded from the caller.
+                unsafe { inserter.write(entity, location, bundle, mode, caller) }
+            }
+        }
+    }
+
+    /// Spawns `entity` with the bundle with `spawner`, without triggering anything.
+    ///
+    /// # Safety
+    /// As [`BundleSpawner::write`], for the bundle the spawner was made for.
+    pub(crate) unsafe fn spawn(
+        self,
+        spawner: &mut BundleSpawner,
+        entity: Entity,
+        caller: MaybeLocation,
+    ) -> EntityLocation {
+        match self {
+            // SAFETY: Forwarded from the caller.
+            Self::Typed(bundle) => unsafe { spawner.write(entity, bundle, caller) },
+            Self::Values(values) => {
+                let bundle =
+                    DynamicInsertBundle::new(values.into_iter().map(|(storage_type, value)| {
+                        // SAFETY: The values are owned, per the caller.
+                        (storage_type, unsafe { OwningPtr::new(value) })
+                    }));
+                bevy_ptr::move_as_ptr!(bundle);
+                // SAFETY: Forwarded from the caller.
+                unsafe { spawner.write(entity, bundle, caller) }
+            }
+        }
+    }
 }
 
 /// Frees `world`'s scratch space for bundle values, whose values must all have been moved out or dropped.

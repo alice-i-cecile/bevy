@@ -57,8 +57,8 @@ use crate::{
     relationship::{
         is_relationship,
         sync::{
-            construct_required_relationships, relate_inserted, reset_bundle_values,
-            take_bundle_values, BundleValues, RelatedChanges,
+            bundle_values, construct_required_relationships, relate_inserted, release_bundle,
+            reset_bundle_values, BundleValues, PendingBundle, RelatedChanges,
         },
         warn_relationship_mutation_refused,
     },
@@ -1157,8 +1157,8 @@ impl World {
                 // - `bundle_id` is the bundle of `B`, and `bundle` is only used afterwards to apply its effect.
                 // - `entity` is allocated but non-existent, and `spawn_relating` takes ownership of every value.
                 unsafe {
-                    let values = take_bundle_values(self, bundle_id, bundle);
-                    self.spawn_relating(entity, bundle_id, values, caller)
+                    let (values, typed) = bundle_values(self, bundle_id, bundle);
+                    self.spawn_relating(entity, bundle_id, values, typed, caller)
                 }
             })
         } else {
@@ -1203,13 +1203,15 @@ impl World {
     /// - `entity` must be allocated but not spawned.
     /// - `bundle_id` must be registered.
     /// - Each value must point to a value of its component, stored as the given storage type, which this takes ownership of.
-    unsafe fn spawn_relating(
+    unsafe fn spawn_relating<B: Bundle>(
         &mut self,
         entity: Entity,
         bundle_id: BundleId,
         mut values: BundleValues,
+        typed: Option<MovingPtr<'_, B>>,
         caller: MaybeLocation,
     ) -> EntityLocation {
+        let original_bundle_id = bundle_id;
         let first_required = values.len();
         // SAFETY: Forwarded from the caller.
         let (bundle_id, changes) = unsafe {
@@ -1224,13 +1226,16 @@ impl World {
                 caller,
             )
         };
-        let bundle = DynamicInsertBundle::new(
-            values
-                .into_iter()
-                // SAFETY: The caller ensures this owns each value.
-                .map(|(storage_type, value)| (storage_type, unsafe { OwningPtr::new(value) })),
-        );
-        move_as_ptr!(bundle);
+        let bundle = match typed {
+            Some(typed) if bundle_id == original_bundle_id => PendingBundle::Typed(typed),
+            typed => {
+                if let Some(typed) = typed {
+                    // SAFETY: The values were taken from where they are, and are written or were dropped.
+                    unsafe { release_bundle(typed) };
+                }
+                PendingBundle::Values(values)
+            }
+        };
         let change_tick = self.change_tick();
         if changes.is_in_place() {
             // SAFETY: `bundle_id` is registered.
@@ -1238,7 +1243,7 @@ impl World {
             // SAFETY:
             // - `entity` is allocated but not spawned.
             // - `bundle` holds a value of each of the bundle's explicit components, in order.
-            let location = unsafe { spawner.write(entity, bundle, caller) };
+            let location = unsafe { bundle.spawn(&mut spawner, entity, caller) };
             // SAFETY: Editing collections in place makes no structural change.
             changes.edit_in_place(unsafe { spawner.world_mut() });
             spawner.trigger_after_spawn(entity, caller);
@@ -1249,7 +1254,7 @@ impl World {
         // SAFETY: As above.
         let mut spawner = unsafe { BundleSpawner::new_with_id(self, bundle_id, change_tick) };
         // SAFETY: As above.
-        unsafe { spawner.write(entity, bundle, caller) };
+        unsafe { bundle.spawn(&mut spawner, entity, caller) };
         let created = changes.write(self, caller);
         // SAFETY: As above; this only triggers the spawn.
         let spawner = unsafe { BundleSpawner::new_with_id(self, bundle_id, change_tick) };
