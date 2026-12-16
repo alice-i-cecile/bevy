@@ -146,7 +146,10 @@ impl RelationshipWrites {
         let additional = additional + 1;
         self.staged.reserve(additional);
         if self.staged.len() + additional > Self::INDEXED_LEN {
-            self.indices.reserve(self.staged.len() + additional);
+            // `reserve` counts from the entries already indexed.
+            let indexed = self.indices.len();
+            self.indices
+                .reserve((self.staged.len() + additional).saturating_sub(indexed));
         }
     }
 
