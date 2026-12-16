@@ -301,6 +301,11 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
         self.state.deferred_commands.push_back(Box::new(deferred));
     }
 
+    /// Queues an operation to run with exclusive [`World`] access once every queued entity has been cloned.
+    pub(crate) fn queue_finalizer(&mut self, finalizer: impl FnOnce(&mut World) + 'static) {
+        self.state.finalizers.push(Box::new(finalizer));
+    }
+
     /// Marks component as moved and it's `drop` won't run.
     fn move_component(&mut self) {
         self.target_component_moved = true;
@@ -524,6 +529,9 @@ impl EntityCloner {
         while let Some(queued) = state.clone_queue.pop_front() {
             Self::clone_entity_internal(state, filter, world, queued, mapper);
         }
+        for finalizer in core::mem::take(&mut state.finalizers) {
+            finalizer(world);
+        }
         for (source, components) in core::mem::take(&mut state.pending_removals) {
             let Ok(mut source_entity) = world.get_entity_mut(source) else {
                 continue;
@@ -741,6 +749,8 @@ struct EntityClonerState {
     clone_behavior_overrides: HashMap<ComponentId, ComponentCloneBehavior>,
     /// Cloned components to remove from their source entities once cloning is done, when moving.
     pending_removals: Vec<(Entity, Vec<ComponentId>)>,
+    /// Operations to run once every queued entity has been cloned.
+    finalizers: Vec<Box<dyn FnOnce(&mut World)>>,
     move_components: bool,
     linked_cloning: bool,
     default_clone_fn: ComponentCloneFn,
@@ -756,6 +766,7 @@ impl Default for EntityClonerState {
             default_clone_fn: ComponentCloneBehavior::global_default_fn(),
             clone_behavior_overrides: Default::default(),
             pending_removals: Vec::new(),
+            finalizers: Vec::new(),
             clone_queue: Default::default(),
             deferred_commands: Default::default(),
         }

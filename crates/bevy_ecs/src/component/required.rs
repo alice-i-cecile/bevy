@@ -25,6 +25,8 @@ pub struct RequiredComponent {
 pub struct RequiredComponentConstructor(
     // Note: this function makes `unsafe` assumptions, so it cannot be public.
     Arc<dyn Fn(&mut Table, &mut SparseSets, Tick, TableRow, Entity, MaybeLocation)>,
+    /// Constructs a value and passes ownership of it to the given function.
+    Arc<dyn Fn(&mut dyn FnMut(OwningPtr<'_>))>,
 );
 
 impl RequiredComponentConstructor {
@@ -37,57 +39,70 @@ impl RequiredComponentConstructor {
         component_id: ComponentId,
         constructor: impl Fn() -> C + 'static,
     ) -> Self {
-        RequiredComponentConstructor({
-            // `portable-atomic-util` `Arc` is not able to coerce an unsized
-            // type like `std::sync::Arc` can. Creating a `Box` first does the
-            // coercion.
-            //
-            // This would be resolved by https://github.com/rust-lang/rust/issues/123430
+        // `portable-atomic-util` `Arc` is not able to coerce an unsized
+        // type like `std::sync::Arc` can. Creating a `Box` first does the
+        // coercion.
+        //
+        // This would be resolved by https://github.com/rust-lang/rust/issues/123430
 
-            #[cfg(not(target_has_atomic = "ptr"))]
-            use alloc::boxed::Box;
+        #[cfg(not(target_has_atomic = "ptr"))]
+        use alloc::boxed::Box;
 
-            type Constructor = dyn for<'a, 'b> Fn(
-                &'a mut Table,
-                &'b mut SparseSets,
-                Tick,
-                TableRow,
-                Entity,
-                MaybeLocation,
-            );
+        type Constructor = dyn for<'a, 'b> Fn(
+            &'a mut Table,
+            &'b mut SparseSets,
+            Tick,
+            TableRow,
+            Entity,
+            MaybeLocation,
+        );
+        type Make = dyn Fn(&mut dyn FnMut(OwningPtr<'_>));
 
-            #[cfg(not(target_has_atomic = "ptr"))]
-            type Intermediate<T> = Box<T>;
+        #[cfg(not(target_has_atomic = "ptr"))]
+        type Intermediate<T> = Box<T>;
 
-            #[cfg(target_has_atomic = "ptr")]
-            type Intermediate<T> = Arc<T>;
+        #[cfg(target_has_atomic = "ptr")]
+        type Intermediate<T> = Arc<T>;
 
-            let boxed: Intermediate<Constructor> = Intermediate::new(
-                move |table, sparse_sets, change_tick, table_row, entity, caller| {
-                    OwningPtr::make(constructor(), |ptr| {
-                        // SAFETY: This will only be called in the context of `BundleInfo::write_components`, which will
-                        // pass in a valid table_row and entity requiring a C constructor
-                        // C::STORAGE_TYPE is the storage type associated with `component_id` / `C`
-                        // `ptr` points to valid `C` data, which matches the type associated with `component_id`
-                        unsafe {
-                            BundleInfo::initialize_required_component(
-                                table,
-                                sparse_sets,
-                                change_tick,
-                                table_row,
-                                entity,
-                                component_id,
-                                C::STORAGE_TYPE,
-                                ptr,
-                                caller,
-                            );
-                        }
-                    });
-                },
-            );
+        let constructor = Arc::new(constructor);
+        let make_constructor = constructor.clone();
 
-            Arc::from(boxed)
-        })
+        let boxed: Intermediate<Constructor> = Intermediate::new(
+            move |table, sparse_sets, change_tick, table_row, entity, caller| {
+                OwningPtr::make(constructor(), |ptr| {
+                    // SAFETY: This will only be called in the context of `BundleInfo::write_components`, which will
+                    // pass in a valid table_row and entity requiring a C constructor
+                    // C::STORAGE_TYPE is the storage type associated with `component_id` / `C`
+                    // `ptr` points to valid `C` data, which matches the type associated with `component_id`
+                    unsafe {
+                        BundleInfo::initialize_required_component(
+                            table,
+                            sparse_sets,
+                            change_tick,
+                            table_row,
+                            entity,
+                            component_id,
+                            C::STORAGE_TYPE,
+                            ptr,
+                            caller,
+                        );
+                    }
+                });
+            },
+        );
+        let make: Intermediate<Make> =
+            Intermediate::new(move |f: &mut dyn FnMut(OwningPtr<'_>)| {
+                OwningPtr::make(make_constructor(), |ptr| f(ptr));
+            });
+
+        RequiredComponentConstructor(Arc::from(boxed), Arc::from(make))
+    }
+
+    /// Constructs a value of the required component, passing ownership of it to `f`.
+    ///
+    /// The value is of the component this constructor was created for.
+    pub(crate) fn make(&self, f: &mut dyn FnMut(OwningPtr<'_>)) {
+        (self.1)(f);
     }
 
     /// # Safety

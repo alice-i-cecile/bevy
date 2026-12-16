@@ -215,6 +215,31 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
 }
 
 impl World {
+    /// Removes the sources listed by `target`'s `T` that do not relate to it.
+    pub(crate) fn drop_unrelated_sources<T: RelationshipTarget>(&mut self, target: Entity) {
+        let Some(sources) = self.get::<T>(target) else {
+            return;
+        };
+        let unrelated: Vec<Entity> = sources
+            .iter()
+            .filter(|&source| {
+                self.get::<T::Relationship>(source).map(Relationship::get) != Some(target)
+            })
+            .collect();
+        if unrelated.is_empty() {
+            return;
+        }
+        if unrelated.len() == sources.len() {
+            self.entity_mut(target).remove::<T>();
+            return;
+        }
+        let mut sources = self.get_mut::<T>(target).unwrap();
+        let collection = sources.collection_mut_risky();
+        for source in unrelated {
+            collection.remove(source);
+        }
+    }
+
     /// Returns `roots` and every entity linked to them through a [`RelationshipTarget`] with
     /// [`LINKED_SPAWN`](RelationshipTarget::LINKED_SPAWN), breadth-first with roots first.
     ///
@@ -405,6 +430,9 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
             context.queue_entity_clone(entity);
         }
         context.write_target_component(cloned);
+        // Clones that end up without the relationship, such as when it is filtered out, are not sources.
+        let target = context.target();
+        context.queue_finalizer(move |world| world.drop_unrelated_sources::<T>(target));
     } else if context.moving() {
         // Moving a target moves its sources with it, as one operation once the entity is otherwise cloned.
         let (source, target) = (context.source(), context.target());

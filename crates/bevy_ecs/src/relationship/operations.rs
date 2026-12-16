@@ -997,4 +997,60 @@ mod tests {
         assert_eq!(world.entity(b).get::<ChildOf>().unwrap().parent(), a);
         assert_eq!(&**world.entity(a).get::<Children>().unwrap(), &[b]);
     }
+
+    #[test]
+    fn required_relationships_inserted_later_are_kept_in_sync() -> Result {
+        #[derive(Component)]
+        struct Adopted;
+
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        world.register_required_components_with::<Adopted, ChildOf>(move || ChildOf(parent));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let o = observed.clone();
+        world.add_observer(move |on: On<Add<ChildOf>>, children: Query<&Children>| {
+            o.lock()
+                .unwrap()
+                .push(children.get(parent).is_ok_and(|c| c.contains(&on.entity)));
+        });
+
+        let child = world.spawn_empty().id();
+        world.entity_mut(child).insert(Adopted);
+
+        assert_eq!(*observed.lock().unwrap(), vec![true]);
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[child]);
+        Ok(())
+    }
+
+    #[test]
+    fn inserted_targets_without_valid_sources_are_removed() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+
+        world
+            .entity_mut(parent)
+            .insert(Children::from_collection_risky(vec![parent]));
+
+        assert!(!world.entity(parent).contains::<Children>());
+        assert!(!world.entity(parent).contains::<ChildOf>());
+    }
+
+    #[test]
+    fn linked_clones_only_list_related_clones() {
+        use crate::entity::EntityCloner;
+
+        #[derive(Component, Clone)]
+        struct Marker;
+
+        let mut world = World::new();
+        let parent = world.spawn(Marker).id();
+        world.spawn((Marker, ChildOf(parent)));
+
+        let mut builder = EntityCloner::build_opt_out(&mut world);
+        builder.linked_cloning(true).deny::<ChildOf>();
+        let mut cloner = builder.finish();
+        let clone = cloner.spawn_clone(&mut world, parent);
+
+        assert!(!world.entity(clone).contains::<Children>());
+    }
 }

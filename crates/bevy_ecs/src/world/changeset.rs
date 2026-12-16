@@ -272,6 +272,52 @@ impl Changeset {
     ///
     /// Inserted relationships pointing to missing entities, or to their own entity when not allowed, are dropped with a warning.
     pub(crate) fn plan_relationships(&mut self, world: &World) {
+        self.stage_required_relationships(world);
+        self.plan_staged_relationships(world);
+    }
+
+    /// Stages relationships that inserted components require and the entity lacks,
+    /// so that they are planned like any other relationship instead of being constructed during the write.
+    fn stage_required_relationships(&mut self, world: &World) {
+        let components = world.components();
+        let mut required = Vec::new();
+        for changes in &self.entries {
+            if changes.despawn || changes.spawned {
+                continue;
+            }
+            let Ok(entity) = world.get_entity(changes.entity) else {
+                continue;
+            };
+            let mut seen: Vec<ComponentId> = changes.inserts.iter().map(|value| value.id).collect();
+            for value in &changes.inserts {
+                // SAFETY: staged components are registered.
+                let info = unsafe { components.get_info_unchecked(value.id) };
+                for (&id, component) in &info.required_components().all {
+                    if seen.contains(&id) || entity.contains_id(id) {
+                        continue;
+                    }
+                    seen.push(id);
+                    let is_relationship = matches!(
+                        components
+                            .get_info(id)
+                            .and_then(|info| info.relationship_accessor()),
+                        Some(RelationshipAccessor::Relationship { .. })
+                    );
+                    if is_relationship {
+                        required.push((changes.entity, id, component.constructor.clone()));
+                    }
+                }
+            }
+        }
+        for (entity, id, constructor) in required {
+            constructor.make(&mut |ptr| {
+                // SAFETY: the constructor makes a value of the component `id`, which is registered.
+                unsafe { self.insert_by_id(world, entity, id, ptr) };
+            });
+        }
+    }
+
+    fn plan_staged_relationships(&mut self, world: &World) {
         struct TargetDelta {
             relationship: ComponentId,
             ops: RelationshipTargetOps,
@@ -288,8 +334,13 @@ impl Changeset {
         // and the listed sources that cannot be related.
         struct InsertedTarget {
             ops: RelationshipTargetOps,
+            /// The listed sources, without duplicates.
+            listed: Vec<Entity>,
             attach: Vec<Entity>,
+            /// Listed sources that cannot be related.
             reject: Vec<Entity>,
+            /// Extra entries of sources listed more than once.
+            duplicates: Vec<Entity>,
         }
         let mut inserted_targets: IndexMap<(Entity, ComponentId), InsertedTarget, FixedHasher> =
             IndexMap::default();
@@ -419,7 +470,7 @@ impl Changeset {
                             .map(|&s| (s, relationship, source)),
                     );
                     let mut attach = Vec::new();
-                    let mut reject = duplicates;
+                    let mut reject = Vec::new();
                     for &listed_source in listed.iter().filter(|s| !existing.contains(s)) {
                         // Sources that do not exist yet, such as clones spawned later, relate themselves.
                         if world.entities().get_spawned(listed_source).is_err() {
@@ -463,8 +514,10 @@ impl Changeset {
                         (source, id),
                         InsertedTarget {
                             ops,
+                            listed,
                             attach,
                             reject,
+                            duplicates,
                         },
                     );
                     continue;
@@ -590,7 +643,22 @@ impl Changeset {
             // A target whose value is being inserted already lists its sources; merge into it instead.
             if let Some(inserted) = inserted_targets.get_mut(&(target, relationship_target)) {
                 delta.removes.append(&mut inserted.reject);
-                (delta.ops.edit_inserted)(self, target, delta.removes, delta.adds);
+                let remaining = inserted
+                    .listed
+                    .iter()
+                    .filter(|listed| !delta.removes.contains(listed))
+                    .count()
+                    + delta
+                        .adds
+                        .iter()
+                        .filter(|added| !inserted.listed.contains(added))
+                        .count();
+                if remaining == 0 {
+                    self.remove_by_id(target, relationship_target);
+                } else {
+                    delta.removes.append(&mut inserted.duplicates);
+                    (delta.ops.edit_inserted)(self, target, delta.removes, delta.adds);
+                }
                 continue;
             }
             let evicted =
@@ -599,10 +667,19 @@ impl Changeset {
                 self.remove_by_id(source, delta.relationship);
             }
         }
-        for ((target, _), inserted) in inserted_targets {
+        for ((target, relationship_target), inserted) in inserted_targets {
             (inserted.ops.attach_sources)(world, self, target, &inserted.attach);
-            if !inserted.reject.is_empty() {
-                (inserted.ops.edit_inserted)(self, target, inserted.reject, Vec::new());
+            let remaining = inserted
+                .listed
+                .iter()
+                .filter(|listed| !inserted.reject.contains(listed))
+                .count();
+            if remaining == 0 && !inserted.listed.is_empty() {
+                self.remove_by_id(target, relationship_target);
+            } else if !inserted.reject.is_empty() || !inserted.duplicates.is_empty() {
+                let mut removes = inserted.reject;
+                removes.extend(inserted.duplicates);
+                (inserted.ops.edit_inserted)(self, target, removes, Vec::new());
             }
         }
     }
