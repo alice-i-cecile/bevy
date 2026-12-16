@@ -57,8 +57,7 @@ use crate::{
     relationship::{
         is_relationship,
         sync::{
-            bundle_values, construct_required_relationships, relate_inserted, release_bundle,
-            reset_bundle_values, BundleValues, PendingBundle, RelatedChanges,
+            bundle_values, plan_inserted, reset_bundle_values, BundleValues, RelatedChanges,
         },
         warn_relationship_mutation_refused,
     },
@@ -1157,8 +1156,9 @@ impl World {
                 // - `bundle_id` is the bundle of `B`, and `bundle` is only used afterwards to apply its effect.
                 // - `entity` is allocated but non-existent, and `spawn_relating` takes ownership of every value.
                 unsafe {
-                    let (values, typed) = bundle_values(self, bundle_id, bundle);
-                    self.spawn_relating(entity, bundle_id, values, typed, caller)
+                    let mut values = BundleValues::new();
+                    let typed = bundle_values(self, bundle_id, bundle, &mut values);
+                    self.spawn_relating(entity, bundle_id, &mut values, typed, caller)
                 }
             })
         } else {
@@ -1207,34 +1207,23 @@ impl World {
         &mut self,
         entity: Entity,
         bundle_id: BundleId,
-        mut values: BundleValues,
+        values: &mut BundleValues,
         typed: Option<MovingPtr<'_, B>>,
         caller: MaybeLocation,
     ) -> EntityLocation {
-        let original_bundle_id = bundle_id;
-        let first_required = values.len();
+        let mut changes = RelatedChanges::default();
         // SAFETY: Forwarded from the caller.
-        let (bundle_id, changes) = unsafe {
-            let bundle_id = construct_required_relationships(self, entity, bundle_id, &mut values);
-            relate_inserted(
+        let (bundle_id, bundle) = unsafe {
+            plan_inserted(
                 self,
                 entity,
                 bundle_id,
-                &mut values,
-                first_required,
+                values,
+                typed,
                 false,
                 caller,
+                &mut changes,
             )
-        };
-        let bundle = match typed {
-            Some(typed) if bundle_id == original_bundle_id => PendingBundle::Typed(typed),
-            typed => {
-                if let Some(typed) = typed {
-                    // SAFETY: The values were taken from where they are, and are written or were dropped.
-                    unsafe { release_bundle(typed) };
-                }
-                PendingBundle::Values(values)
-            }
         };
         let change_tick = self.change_tick();
         if changes.is_in_place() {

@@ -501,7 +501,8 @@ impl<'a> RelatedChanges<'a> {
 /// Values of the explicit components of a bundle, in order, each with its storage type.
 pub(crate) type BundleValues = SmallVec<[(StorageType, NonNull<u8>); 8]>;
 
-/// The explicit components of `bundle`, in order, and the bundle itself if it can still be written as is.
+/// Appends the explicit components of `bundle` to `values`, in order, and returns the bundle itself if it can still be
+/// written as is.
 ///
 /// Bundles that keep their values in place are only read, and returned: they are written as is, unless planning changes
 /// what is written, in which case they must be released with [`release_bundle`] instead.
@@ -514,7 +515,8 @@ pub(crate) unsafe fn bundle_values<'a, T: Bundle>(
     world: &mut World,
     bundle_id: BundleId,
     mut bundle: MovingPtr<'a, T>,
-) -> (BundleValues, Option<MovingPtr<'a, T>>) {
+    values: &mut BundleValues,
+) -> Option<MovingPtr<'a, T>> {
     let World {
         bundles,
         components,
@@ -523,7 +525,7 @@ pub(crate) unsafe fn bundle_values<'a, T: Bundle>(
     } = world;
     // SAFETY: The caller ensures `bundle_id` is registered.
     let ids = unsafe { bundles.get_unchecked(bundle_id) }.explicit_components();
-    let mut values = BundleValues::with_capacity(ids.len());
+    values.reserve(ids.len());
     if T::VALUES_IN_PLACE {
         // SAFETY: Visiting a bundle that keeps its values in place only finds where they are,
         // so `bundle` can still be visited again to write it. The values may be changed in place before then.
@@ -533,7 +535,7 @@ pub(crate) unsafe fn bundle_values<'a, T: Bundle>(
                 values.push((storage_type, NonNull::new_unchecked(value.as_ptr())));
             });
         }
-        return (values, Some(bundle));
+        return Some(bundle);
     }
     let scratch = scratch.get();
     let mut ids = ids.iter();
@@ -549,25 +551,25 @@ pub(crate) unsafe fn bundle_values<'a, T: Bundle>(
             values.push((storage_type, moved));
         });
     }
-    (values, None)
+    None
 }
 
 /// Gives up `bundle`, a bundle that keeps its values in place, after its values were taken from where they are.
 ///
 /// # Safety
 /// `T::VALUES_IN_PLACE` must be true, and every value of `bundle` must have been moved out or dropped.
-pub(crate) unsafe fn release_bundle<T: Bundle>(bundle: MovingPtr<'_, T>) {
+unsafe fn release_bundle<T: Bundle>(bundle: MovingPtr<'_, T>) {
     // SAFETY: Visiting the bundle passes `func` its values, which are not used, and does nothing else.
     unsafe { T::get_components(bundle, &mut |_, _| {}) };
 }
 
 /// A bundle about to be written: the typed bundle itself, or its values, in the order of its explicit components.
-pub(crate) enum PendingBundle<'a, T> {
+pub(crate) enum PendingBundle<'a, 'v, T> {
     Typed(MovingPtr<'a, T>),
-    Values(BundleValues),
+    Values(&'v mut BundleValues),
 }
 
-impl<T: DynamicBundle> PendingBundle<'_, T> {
+impl<T: DynamicBundle> PendingBundle<'_, '_, T> {
     /// Writes the bundle to `entity` with `inserter`, without triggering anything.
     ///
     /// # Safety
@@ -587,7 +589,7 @@ impl<T: DynamicBundle> PendingBundle<'_, T> {
             },
             Self::Values(values) => {
                 let bundle =
-                    DynamicInsertBundle::new(values.into_iter().map(|(storage_type, value)| {
+                    DynamicInsertBundle::new(values.drain(..).map(|(storage_type, value)| {
                         // SAFETY: The values are owned, per the caller.
                         (storage_type, unsafe { OwningPtr::new(value) })
                     }));
@@ -613,7 +615,7 @@ impl<T: DynamicBundle> PendingBundle<'_, T> {
             Self::Typed(bundle) => unsafe { spawner.write(entity, bundle, caller) },
             Self::Values(values) => {
                 let bundle =
-                    DynamicInsertBundle::new(values.into_iter().map(|(storage_type, value)| {
+                    DynamicInsertBundle::new(values.drain(..).map(|(storage_type, value)| {
                         // SAFETY: The values are owned, per the caller.
                         (storage_type, unsafe { OwningPtr::new(value) })
                     }));
@@ -638,7 +640,7 @@ pub(crate) fn reset_bundle_values(world: &mut World) {
 /// # Safety
 /// - `bundle_id` must be registered.
 /// - `values` must hold the explicit components of `bundle_id`, in order.
-pub(crate) unsafe fn construct_required_relationships(
+unsafe fn construct_required_relationships(
     world: &mut World,
     entity: Entity,
     bundle_id: BundleId,
@@ -696,14 +698,14 @@ pub(crate) unsafe fn construct_required_relationships(
 /// Relationships pointing to an entity that does not exist, or to `entity` when not allowed, are dropped from `values`
 /// with a warning. Relationship targets list each source once, dropping sources that cannot be related with a warning.
 /// Values from `first_required` on are required components, which the returned bundle does not construct if they are dropped.
-/// Returns the bundle of the remaining values, and the changes.
+/// Returns the bundle of the remaining values, recording the changes in `changes`.
 ///
 /// If `keep_existing` is true, components `entity` already has are not replaced.
 ///
 /// # Safety
 /// - `bundle_id` must be registered.
 /// - Each value must point to a value of its component, which `values` owns.
-pub(crate) unsafe fn relate_inserted(
+unsafe fn relate_inserted(
     world: &mut World,
     entity: Entity,
     bundle_id: BundleId,
@@ -711,8 +713,8 @@ pub(crate) unsafe fn relate_inserted(
     first_required: usize,
     keep_existing: bool,
     caller: MaybeLocation,
-) -> (BundleId, RelatedChanges<'static>) {
-    let mut changes = RelatedChanges::default();
+    changes: &mut RelatedChanges<'static>,
+) -> BundleId {
     let mut invalid = SmallVec::<[usize; 1]>::new();
     // SAFETY: The caller ensures `bundle_id` is registered.
     let bundle_info = unsafe { world.bundles.get_unchecked(bundle_id) };
@@ -780,7 +782,7 @@ pub(crate) unsafe fn relate_inserted(
     }
     if invalid.is_empty() {
         changes.exclude(entity, |id| ids.contains(&id));
-        return (bundle_id, changes);
+        return bundle_id;
     }
     invalid.sort_unstable();
     let remaining: SmallVec<[ComponentId; 8]> = ids
@@ -808,7 +810,55 @@ pub(crate) unsafe fn relate_inserted(
         &excluded,
     );
     changes.exclude(entity, |id| remaining.contains(&id));
-    (bundle_id, changes)
+    bundle_id
+}
+
+/// Works out how inserting `values`, the explicit components of the bundle `bundle_id`, on `entity` changes the entities
+/// it is related to, as [`relate_inserted`] does after constructing the required relationships, recording the changes
+/// in `changes`.
+///
+/// `typed` is the bundle the values were taken from, if [`bundle_values`] returned it. Returns the bundle to write,
+/// and its id.
+///
+/// # Safety
+/// - `bundle_id` must be registered.
+/// - Each value must point to a value of its component, which `values` owns.
+pub(crate) unsafe fn plan_inserted<'a, 'v, T: Bundle>(
+    world: &mut World,
+    entity: Entity,
+    bundle_id: BundleId,
+    values: &'v mut BundleValues,
+    typed: Option<MovingPtr<'a, T>>,
+    keep_existing: bool,
+    caller: MaybeLocation,
+    changes: &mut RelatedChanges<'static>,
+) -> (BundleId, PendingBundle<'a, 'v, T>) {
+    let first_required = values.len();
+    // SAFETY: Forwarded from the caller.
+    let planned = unsafe {
+        let required = construct_required_relationships(world, entity, bundle_id, values);
+        relate_inserted(
+            world,
+            entity,
+            required,
+            values,
+            first_required,
+            keep_existing,
+            caller,
+            changes,
+        )
+    };
+    let bundle = match typed {
+        Some(typed) if planned == bundle_id => PendingBundle::Typed(typed),
+        typed => {
+            if let Some(typed) = typed {
+                // SAFETY: The values were taken from where they are, and are written or were dropped.
+                unsafe { release_bundle(typed) };
+            }
+            PendingBundle::Values(values)
+        }
+    };
+    (planned, bundle)
 }
 
 /// The entities in `listed` that `target`'s relationship target `id` can list as sources, each once, in order.

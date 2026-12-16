@@ -17,9 +17,8 @@ use crate::{
     },
     relationship::{
         sync::{
-            bundle_values, construct_required_relationships, invalid_target, linked_subtree,
-            relate_inserted, release_bundle, reset_bundle_values, valid_sources, BundleValues,
-            PendingBundle, RelatedChanges,
+            bundle_values, invalid_target, linked_subtree, plan_inserted, reset_bundle_values,
+            valid_sources, BundleValues, PendingBundle, RelatedChanges,
         },
         RelationshipAccessor,
     },
@@ -1063,8 +1062,9 @@ impl<'w> EntityWorldMut<'w> {
                 // - `bundle_id` is the bundle of `T`, and `bundle` is only used afterwards to apply its effect.
                 // - `insert_relating` takes ownership of every value, writing or releasing the returned bundle.
                 unsafe {
-                    let (values, typed) = bundle_values(self.world, bundle_id, bundle);
-                    self.insert_relating(bundle_id, values, typed, mode, caller);
+                    let mut values = BundleValues::new();
+                    let typed = bundle_values(self.world, bundle_id, bundle, &mut values);
+                    self.insert_relating(bundle_id, &mut values, typed, mode, caller);
                 }
             });
             // SAFETY: This is called exactly once after `get_components`, on the same bundle.
@@ -1321,38 +1321,26 @@ impl<'w> EntityWorldMut<'w> {
     unsafe fn insert_relating<B: Bundle>(
         &mut self,
         bundle_id: BundleId,
-        mut values: BundleValues,
+        values: &mut BundleValues,
         typed: Option<MovingPtr<'_, B>>,
         mode: InsertMode,
         caller: MaybeLocation,
     ) {
         let location = self.location();
         let entity = self.entity;
-        let original_bundle_id = bundle_id;
-        let first_required = values.len();
+        let mut changes = RelatedChanges::default();
         // SAFETY: Forwarded from the caller.
-        let (bundle_id, changes) = unsafe {
-            let bundle_id =
-                construct_required_relationships(self.world, entity, bundle_id, &mut values);
-            relate_inserted(
+        let (bundle_id, bundle) = unsafe {
+            plan_inserted(
                 self.world,
                 entity,
                 bundle_id,
-                &mut values,
-                first_required,
+                values,
+                typed,
                 mode == InsertMode::Keep,
                 caller,
+                &mut changes,
             )
-        };
-        let bundle = match typed {
-            Some(typed) if bundle_id == original_bundle_id => PendingBundle::Typed(typed),
-            typed => {
-                if let Some(typed) = typed {
-                    // SAFETY: The values were taken from where they are, and are written or were dropped.
-                    unsafe { release_bundle(typed) };
-                }
-                PendingBundle::Values(values)
-            }
         };
         if let PendingBundle::Values(values) = &bundle
             && values.is_empty()
@@ -1463,7 +1451,7 @@ impl<'w> EntityWorldMut<'w> {
             unsafe {
                 self.insert_relating(
                     bundle_id,
-                    SmallVec::from_elem(
+                    &mut SmallVec::from_elem(
                         (storage_type, NonNull::new_unchecked(component.as_ptr())),
                         1,
                     ),
@@ -1546,7 +1534,7 @@ impl<'w> EntityWorldMut<'w> {
         if self.syncs_relationships(bundle_id) {
             // SAFETY: init done above via init_dynamic_info
             let storage_types = unsafe { self.world.bundles.get_storages_unchecked(bundle_id) };
-            let values = storage_types
+            let mut values = storage_types
                 .iter()
                 .zip(iter_components)
                 .map(|(&storage_type, value)| {
@@ -1560,7 +1548,7 @@ impl<'w> EntityWorldMut<'w> {
             unsafe {
                 self.insert_relating(
                     bundle_id,
-                    values,
+                    &mut values,
                     None::<MovingPtr<()>>,
                     InsertMode::Replace,
                     MaybeLocation::caller(),
