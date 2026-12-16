@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::{
     change_detection::MaybeLocation,
     entity::{hash_set::EntityHashSet, Entity},
-    relationship::{Relationship, RelationshipSourceCollection, RelationshipTarget},
+    relationship::{holds_many, Relationship, RelationshipSourceCollection, RelationshipTarget},
     world::{changeset::Changeset, World},
 };
 
@@ -78,6 +78,44 @@ impl World {
             return Err(RelationshipError::SelfReferential(target));
         }
 
+        let relationship = self.register_component::<R>();
+        let relates = |world: &World, source: Entity| {
+            world.get::<R>(source).map(Relationship::get) == Some(target)
+        };
+
+        // Common case: only adding, or only removing, sources on a target that can hold all of them.
+        // Each source is checked on its own side, without looking at the target's whole collection.
+        if !edit.clear
+            && edit.arrange.is_none()
+            && (edit.add.is_empty() || edit.remove.is_empty())
+            && holds_many::<R>()
+        {
+            let mut changes = Changeset::new_in(self, caller);
+            let mut seen = EntityHashSet::default();
+            for &source in edit.add {
+                if edit.add.len() > 1 && !seen.insert(source) {
+                    continue;
+                }
+                match self.get::<R>(source).map(Relationship::get) {
+                    Some(current) if current == target => {}
+                    Some(_) => changes.retarget_relationship(self, source, relationship, target),
+                    None => OwningPtr::make(<R as Relationship>::from(target), |ptr| {
+                        // SAFETY: `ptr` is an `R`, the component `relationship`.
+                        unsafe { changes.insert_relationship(self, source, relationship, ptr) };
+                    }),
+                }
+            }
+            for &source in edit.remove {
+                if relates(self, source) {
+                    changes.remove_relationship(source, relationship);
+                }
+            }
+            changes.plan_relationships(self);
+            // Every entity was validated above, and nothing has run since.
+            changes.apply(self).expect("entities were validated");
+            return Ok(());
+        }
+
         let existing: Vec<Entity> = self
             .get::<R::RelationshipTarget>(target)
             .map(|sources| sources.iter().collect())
@@ -117,15 +155,12 @@ impl World {
             sources.iter().collect()
         };
 
-        let relationship = self.register_component::<R>();
         let mut changes = Changeset::new_in(self, caller);
         // Existing sources that are no longer related.
         // Only sources still relating to `target` lose their relationship: the collection may list sources
         // that were never related to it.
         for &source in &existing {
-            if !kept.contains(&source)
-                && self.get::<R>(source).map(Relationship::get) == Some(target)
-            {
+            if !kept.contains(&source) && relates(self, source) {
                 changes.remove_relationship(source, relationship);
             }
         }
@@ -333,6 +368,32 @@ mod tests {
             ]
         );
         assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b]);
+        Ok(())
+    }
+
+    #[test]
+    fn adding_or_removing_alone_edits_each_source() -> Result {
+        let mut world = World::new();
+        let [parent, other, a, b, c] = core::array::from_fn(|_| world.spawn_empty().id());
+        world.entity_mut(other).add_child(c)?;
+        world
+            .entity_mut(parent)
+            .add_related::<ChildOf>(&[a, b, a])?;
+        // Already related sources stay in place, others are appended in order.
+        world
+            .entity_mut(parent)
+            .add_related::<ChildOf>(&[c, a, c])?;
+        assert_eq!(&**world.get::<Children>(parent).unwrap(), &[a, b, c]);
+        assert!(!world.entity(other).contains::<Children>());
+
+        // Sources related elsewhere, or listed twice, are left alone.
+        world.entity_mut(other).add_child(b)?;
+        world
+            .entity_mut(parent)
+            .remove_related::<ChildOf>(&[a, b, a])?;
+        assert_eq!(&**world.get::<Children>(parent).unwrap(), &[c]);
+        assert_eq!(world.get::<ChildOf>(b).unwrap().parent(), other);
+        assert!(!world.entity(a).contains::<ChildOf>());
         Ok(())
     }
 

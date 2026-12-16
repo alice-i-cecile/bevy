@@ -470,6 +470,13 @@ fn edit_inserted<T: RelationshipTarget>(
     });
 }
 
+/// Returns true if `R`'s targets can each list any number of sources: adding a source never evicts another.
+pub(crate) fn holds_many<R: Relationship>() -> bool {
+    let mut sources = <R::RelationshipTarget as RelationshipTarget>::Collection::with_capacity(1);
+    sources.add(Entity::from_raw_u32(0).unwrap());
+    sources.source_to_remove_before_add().is_none()
+}
+
 /// The "clone behavior" for [`RelationshipTarget`]. The [`RelationshipTarget`] will be populated with the proper components
 /// when the corresponding [`Relationship`] sources of truth are inserted. Cloning the actual entities
 /// in the original [`RelationshipTarget`] would result in duplicates, so we don't do that!
