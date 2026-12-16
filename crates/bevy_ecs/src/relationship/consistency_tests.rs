@@ -96,6 +96,7 @@ fn watched_world() -> (World, Log) {
     watch::<ChildOf>(&mut world, &log);
     watch::<Likes>(&mut world, &log);
     watch::<OwnedBy>(&mut world, &log);
+    watch::<SelfRel>(&mut world, &log);
     (world, log)
 }
 
@@ -106,6 +107,7 @@ fn assert_consistent(world: &mut World, log: &Log) {
     found.extend(current_violations::<ChildOf>(world));
     found.extend(current_violations::<Likes>(world));
     found.extend(current_violations::<OwnedBy>(world));
+    found.extend(current_violations::<SelfRel>(world));
     assert!(found.is_empty(), "{found:#?}");
 }
 
@@ -136,6 +138,15 @@ struct OwnedBy(Entity);
 #[derive(Component)]
 #[relationship_target(relationship = OwnedBy)]
 struct Owner(Entity);
+
+/// A relationship that may point at its own entity.
+#[derive(Component)]
+#[relationship(relationship_target = SelfTargets, allow_self_referential)]
+struct SelfRel(Entity);
+
+#[derive(Component)]
+#[relationship_target(relationship = SelfRel)]
+struct SelfTargets(Vec<Entity>);
 
 #[derive(Component, Clone)]
 struct Marker;
@@ -403,4 +414,56 @@ fn linked_despawn_frees_entities() {
     // Freed entities are reused, so indices stay small.
     let last = world.spawn_empty().id();
     assert!(last.index_u32() < 100, "{last} was never reused");
+}
+
+#[test]
+fn sources_leaving_and_joining_one_target() {
+    let (mut world, log) = watched_world();
+    let parent = world.spawn_empty().id();
+    let child = world.spawn(ChildOf(parent)).id();
+    // `child` leaves `parent` as `adopter` joins it, in one operation.
+    let adopter = world
+        .spawn((
+            ChildOf(parent),
+            Children::from_collection_risky(vec![child]),
+        ))
+        .id();
+    assert_eq!(&**world.get::<Children>(parent).unwrap(), &[adopter]);
+
+    let owner = world.spawn_empty().id();
+    let owned = world.spawn(OwnedBy(owner)).id();
+    // `owned` would be evicted from `owner`, but is taken over by `new_owner` instead.
+    let new_owner = world.spawn((OwnedBy(owner), Owner(owned))).id();
+    assert_consistent(&mut world, &log);
+    assert_eq!(world.get::<OwnedBy>(owned).unwrap().0, new_owner);
+    assert_eq!(world.get::<Owner>(owner).unwrap().0, new_owner);
+}
+
+#[test]
+fn self_referential_relationships() {
+    let (mut world, log) = watched_world();
+    let other = world.spawn_empty().id();
+    let entity = world.spawn_empty().id();
+    world
+        .entity_mut(entity)
+        .insert((SelfRel(entity), SelfTargets(vec![other])));
+    // An entity pointing at itself stays listed by its own target.
+    assert_eq!(
+        world.get::<SelfTargets>(entity).unwrap().0,
+        vec![other, entity]
+    );
+    events(&log);
+    world.entity_mut(entity).remove::<(SelfRel, SelfTargets)>();
+    assert_consistent(&mut world, &log);
+    let removed: Vec<String> = events(&log)
+        .into_iter()
+        .filter(|event| event.contains("SelfTargets"))
+        .collect();
+    assert_eq!(
+        removed,
+        vec![
+            format!("Discard SelfTargets {entity}"),
+            format!("Remove SelfTargets {entity}")
+        ]
+    );
 }

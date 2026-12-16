@@ -1272,6 +1272,7 @@ impl<'w> EntityWorldMut<'w> {
         for &id in bundle_info.explicit_components() {
             changes.unrelate(world, entity, id);
         }
+        changes.exclude(entity, |id| bundle_info.explicit_components().contains(&id));
         let change_tick = self.world.change_tick();
         // SAFETY: The caller ensures `bundle_id` is registered, and the archetype is valid, since this entity is in it.
         let mut remover = unsafe {
@@ -1949,6 +1950,7 @@ impl<'w> EntityWorldMut<'w> {
         for &id in archetype.components() {
             changes.unrelate(world, self.entity, id);
         }
+        changes.exclude(self.entity, |_| true);
         self.trigger_before_despawn(caller);
         changes.trigger_before(self.world, caller);
         self.despawn_no_free_no_flush_untriggered(caller);

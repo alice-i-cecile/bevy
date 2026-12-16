@@ -72,8 +72,8 @@ pub(crate) struct RelatedChanges<'a> {
     /// Entities about to be despawned by the same operation, which keep relationship targets that end up empty.
     despawning: Option<&'a EntityHashSet>,
     edits: SmallVec<[Edit; 2]>,
-    /// How many sources leave each target, by target and relationship target component.
-    leaving: SmallVec<[(Entity, ComponentId, usize); 1]>,
+    /// How many sources leave and join each target, by target and relationship target component.
+    counts: SmallVec<[(Entity, ComponentId, usize, usize); 1]>,
     /// Components other entities lose: targets losing their last source, and sources losing their relationship.
     removes: SmallVec<[(Entity, ComponentId); 1]>,
     retargets: SmallVec<[Retarget; 1]>,
@@ -87,6 +87,34 @@ impl<'a> RelatedChanges<'a> {
             despawning: Some(despawning),
             ..Self::default()
         }
+    }
+
+    /// The number of sources leaving and joining `target`'s relationship target `id`.
+    fn count(&mut self, target: Entity, id: ComponentId) -> (&mut usize, &mut usize) {
+        let index = match self
+            .counts
+            .iter()
+            .position(|&(counted, counted_id, ..)| counted == target && counted_id == id)
+        {
+            Some(index) => index,
+            None => {
+                self.counts.push((target, id, 0, 0));
+                self.counts.len() - 1
+            }
+        };
+        let (_, _, leaving, joining) = &mut self.counts[index];
+        (leaving, joining)
+    }
+
+    /// Forgets the changes to `entity`'s components for which `excluded` returns true,
+    /// as the operation on `entity` makes those itself.
+    pub(crate) fn exclude(&mut self, entity: Entity, excluded: impl Fn(ComponentId) -> bool) {
+        let kept = |other: Entity, id: ComponentId| other != entity || !excluded(id);
+        self.edits.retain(|edit| kept(edit.target, edit.id));
+        self.removes.retain(|&mut (other, id)| kept(other, id));
+        self.retargets
+            .retain(|retarget| kept(retarget.source, retarget.id));
+        self.gains.retain(|gain| kept(gain.entity, gain.id));
     }
 
     /// Returns true if the changes only edit existing collections in place, without any structural change or trigger.
@@ -136,12 +164,22 @@ impl<'a> RelatedChanges<'a> {
                     // SAFETY: `listed` is the component `relationship_target`, which `ops` were registered for.
                     unsafe {
                         (ops.for_each)(listed, &mut |evicted| {
-                            if evicted != source {
+                            // An evicted source pointed elsewhere by the same operation keeps its relationship.
+                            if evicted != source
+                                && !self
+                                    .retargets
+                                    .iter()
+                                    .any(|retarget| retarget.source == evicted && retarget.id == id)
+                            {
                                 self.removes.push((evicted, id));
                             }
                         });
                     }
                 }
+                *self.count(target, relationship_target).1 += 1;
+                // The target does not end up empty after all.
+                self.removes
+                    .retain(|&mut removed| removed != (target, relationship_target));
                 self.edits.push(Edit {
                     target,
                     id: relationship_target,
@@ -173,33 +211,22 @@ impl<'a> RelatedChanges<'a> {
         else {
             return;
         };
-        // Sources leaving this target in the same operation, this one included.
-        let leaving = match self
-            .leaving
-            .iter_mut()
-            .find(|(leaving, leaving_id, _)| *leaving == target && *leaving_id == id)
-        {
-            Some((.., count)) => {
-                *count += 1;
-                *count
-            }
-            None => {
-                self.leaving.push((target, id, 1));
-                1
-            }
-        };
+        let (leaving, joining) = self.count(target, id);
+        *leaving += 1;
+        // Sources leaving and joining this target in the same operation, this one included.
+        let (leaving, joining) = (*leaving, *joining);
+        self.edits.push(Edit {
+            target,
+            id,
+            source,
+            edit: ops.remove,
+        });
         let despawning = self
             .despawning
             .is_some_and(|despawning| despawning.contains(&target));
         // SAFETY: `listed` is the component `id`, which `ops` were registered for.
-        if despawning || unsafe { (ops.len)(listed) } > leaving {
-            self.edits.push(Edit {
-                target,
-                id,
-                source,
-                edit: ops.remove,
-            });
-        } else if !self.removes.contains(&(target, id)) {
+        let len = unsafe { (ops.len)(listed) };
+        if !despawning && len + joining <= leaving && !self.removes.contains(&(target, id)) {
             self.removes.push((target, id));
         }
     }
@@ -324,6 +351,12 @@ impl<'a> RelatedChanges<'a> {
         };
         let ops = target_ops(world, id);
         let kept: EntityHashSet = sources.iter().copied().collect();
+        // A source listed by the same operation is not evicted.
+        if !self.removes.is_empty() {
+            self.removes.retain(|&mut (removed, removed_id)| {
+                removed_id != relationship || !kept.contains(&removed)
+            });
+        }
         for &source in previous {
             if !kept.contains(&source) && source != target {
                 self.removes.push((source, relationship));
@@ -624,7 +657,22 @@ pub(crate) unsafe fn relate_inserted(
         let mut listed = Vec::new();
         // SAFETY: The caller ensures the value points to a value of the component `id`, which `ops` were registered for.
         unsafe { (ops.for_each)(Ptr::new(values[index].1), &mut |source| listed.push(source)) };
-        let sources = valid_sources(world, entity, id, &listed, caller);
+        let mut sources = valid_sources(world, entity, id, &listed, caller);
+        // An entity pointing at itself in the same bundle stays listed.
+        if let Some(&RelationshipAccessor::RelationshipTarget { relationship, .. }) = world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+            && let Some(&own) = bundle_info
+                .relationships
+                .iter()
+                .find(|&&own| ids[own] == relationship && !invalid.contains(&own))
+            // SAFETY: The caller ensures the value points to a value of the component `relationship`.
+            && unsafe { target_of(world, relationship, Ptr::new(values[own].1)) } == Some(entity)
+            && !sources.contains(&entity)
+        {
+            sources.push(entity);
+        }
         if sources != listed {
             // SAFETY: `values` owns the value, of the component `id`, which `ops` were registered for.
             unsafe {
@@ -643,6 +691,7 @@ pub(crate) unsafe fn relate_inserted(
         changes.set_sources(world, entity, id, &previous_sources, &sources);
     }
     if invalid.is_empty() {
+        changes.exclude(entity, |id| ids.contains(&id));
         return (bundle_id, changes);
     }
     invalid.sort_unstable();
@@ -670,6 +719,7 @@ pub(crate) unsafe fn relate_inserted(
         &remaining,
         &excluded,
     );
+    changes.exclude(entity, |id| remaining.contains(&id));
     (bundle_id, changes)
 }
 
