@@ -1534,10 +1534,12 @@ impl<'w> EntityWorldMut<'w> {
                 .is_some_and(|info| info.relationship_accessor().is_some())
         }
         let archetype = self.archetype();
-        if !(archetype.has_relationships()
-            && component_ids
-                .iter()
-                .any(|&id| archetype.contains(id) && related(self.world, id)))
+        if !archetype.has_relationships() {
+            return false;
+        }
+        if !component_ids
+            .iter()
+            .any(|&id| archetype.contains(id) && related(self.world, id))
         {
             return false;
         }
