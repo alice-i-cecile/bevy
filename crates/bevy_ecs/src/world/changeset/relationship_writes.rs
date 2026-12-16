@@ -74,10 +74,24 @@ struct Staged {
 struct TargetEdit {
     target: Entity,
     id: ComponentId,
-    ops: RelationshipCollectionOps,
+    edit: TargetEditKind,
     /// The sources to remove, then add, in [`RelationshipWrites::sources`].
     removes: Range<usize>,
     adds: Range<usize>,
+}
+
+/// Removes, then adds, sources to an index-backed relationship target component.
+///
+/// It must not trigger hooks or observers, nor change any entity's archetype:
+/// edits run back to back while relationship writes are applied.
+/// [`RelatedSources`](crate::relationship::RelatedSources) relies on the index being written only with exclusive world access.
+pub(crate) type TargetEditFn = fn(&mut World, Entity, ComponentId, &[Entity], &[Entity]);
+
+/// How a relationship target's sources are edited: in its collection, or in the world's index.
+#[derive(Clone, Copy)]
+pub(crate) enum TargetEditKind {
+    Collection(RelationshipCollectionOps),
+    Index(TargetEditFn),
 }
 
 /// Relationship changes that need no per-entity record: changes that only insert, remove or retarget
@@ -272,7 +286,7 @@ impl RelationshipWrites {
         &mut self,
         target: Entity,
         id: ComponentId,
-        ops: RelationshipCollectionOps,
+        edit: TargetEditKind,
         removes: &[Entity],
         adds: &[Entity],
     ) {
@@ -283,7 +297,7 @@ impl RelationshipWrites {
         self.target_edits.push(TargetEdit {
             target,
             id,
-            ops,
+            edit,
             removes: start..middle,
             adds: middle..self.sources.len(),
         });
@@ -637,14 +651,19 @@ impl RelationshipWrites {
     /// Makes every in-place target edit, without triggering any lifecycle event.
     fn edit_targets(&self, world: &mut World) {
         for edit in &self.target_edits {
-            if let Ok(target) = world.get_entity_mut(edit.target) {
-                edit_in_place(
-                    target.into(),
-                    edit.id,
-                    &edit.ops,
-                    &self.sources[edit.removes.clone()],
-                    &self.sources[edit.adds.clone()],
-                );
+            let (removes, adds) = (
+                &self.sources[edit.removes.clone()],
+                &self.sources[edit.adds.clone()],
+            );
+            match edit.edit {
+                TargetEditKind::Collection(ops) => {
+                    if let Ok(target) = world.get_entity_mut(edit.target) {
+                        edit_in_place(target.into(), edit.id, &ops, removes, adds);
+                    }
+                }
+                TargetEditKind::Index(edit_index) => {
+                    edit_index(world, edit.target, edit.id, removes, adds);
+                }
             }
         }
     }

@@ -110,6 +110,8 @@ pub struct World {
     pub(crate) removed_components: RemovedComponentMessages,
     /// Scratch space reused by [`Changeset`]s for pending component values.
     pub(crate) changeset_scratch: SyncCell<Option<alloc::boxed::Box<changeset::ChangesetScratch>>>,
+    /// The sources of index-backed relationship targets.
+    pub(crate) relationship_index: crate::relationship::RelationshipIndex,
     pub(crate) change_tick: AtomicU32,
     pub(crate) last_change_tick: Tick,
     pub(crate) last_check_tick: Tick,
@@ -143,6 +145,7 @@ impl Default for World {
             observers: Observers::default(),
             removed_components: Default::default(),
             changeset_scratch: SyncCell::new(Default::default()),
+            relationship_index: Default::default(),
             // Default value is `1`, and `last_change_tick`s default to `0`, such that changes
             // are detected on first system runs and for direct world queries.
             change_tick: AtomicU32::new(1),
@@ -3573,6 +3576,7 @@ impl World {
         self.archetypes.clear_entities();
         self.entities.clear();
         self.entity_allocator.restart();
+        self.relationship_index = Default::default();
     }
 
     /// Clears all resources in this [`World`].

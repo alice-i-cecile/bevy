@@ -1,5 +1,6 @@
 //! This module provides functionality to link entities to each other using specialized components called "relationships". See the [`Relationship`] trait for more info.
 
+mod index;
 mod operations;
 mod related_methods;
 mod relationship_query;
@@ -10,6 +11,8 @@ use bevy_platform::sync::Arc;
 use bevy_ptr::{OwningPtr, Ptr, PtrMut};
 use core::{any::TypeId, marker::PhantomData};
 
+pub(crate) use index::{forget_target, plan_indexed_sources, RelationshipIndex};
+pub use index::{IndexedSources, RelatedSources};
 pub(crate) use operations::RelatedEdit;
 pub use operations::RelationshipError;
 pub use related_methods::*;
@@ -234,6 +237,35 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
 }
 
 impl World {
+    /// Calls `f` with each source listed by `target`'s relationship target component `id`, wherever they are stored.
+    pub(crate) fn for_each_source(
+        &self,
+        target: Entity,
+        id: ComponentId,
+        f: &mut dyn FnMut(Entity),
+    ) {
+        match self
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        {
+            Some(&RelationshipAccessor::RelationshipTarget { indexed: true, .. }) => {
+                self.relationship_index
+                    .sources(id, target)
+                    .iter()
+                    .copied()
+                    .for_each(f);
+            }
+            Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) => {
+                if let Some(ptr) = self.get_by_id(target, id) {
+                    // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
+                    unsafe { (ops.for_each)(ptr, f) };
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Returns `roots` and every entity linked to them through a [`RelationshipTarget`] with
     /// [`LINKED_SPAWN`](RelationshipTarget::LINKED_SPAWN), breadth-first with roots first.
     ///
@@ -295,6 +327,7 @@ impl World {
             let Some(&RelationshipAccessor::RelationshipTarget {
                 ops,
                 linked_spawn: true,
+                indexed,
                 ..
             }) = self
                 .components()
@@ -303,6 +336,13 @@ impl World {
             else {
                 continue;
             };
+            if indexed {
+                let sources = self.relationship_index.sources(id, entity);
+                f(sources.len(), &mut |visit| {
+                    sources.iter().copied().for_each(&mut *visit)
+                });
+                continue;
+            }
             let ptr = self.get_by_id(entity, id).unwrap();
             // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
             let len = unsafe { (ops.len)(ptr) };
@@ -533,9 +573,15 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
 ) {
     if context.linked_cloning() && T::LINKED_SPAWN {
         // The clone starts with no sources: each cloned source adds itself as it is cloned, in order.
-        context.write_target_component(cloned);
-        for entity in component.iter() {
-            context.queue_entity_clone(entity);
+        if T::Collection::INDEXED {
+            for entity in context.indexed_sources().to_vec() {
+                context.queue_entity_clone(entity);
+            }
+        } else {
+            context.write_target_component(cloned);
+            for entity in component.iter() {
+                context.queue_entity_clone(entity);
+            }
         }
     } else if context.moving() {
         // Moving a target moves its sources with it, as one operation once the entity is otherwise cloned.
@@ -550,7 +596,7 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
                 MaybeLocation::caller(),
             );
         });
-    } else {
+    } else if !T::Collection::INDEXED {
         context.write_target_component(cloned);
     }
 }
@@ -721,6 +767,8 @@ pub enum RelationshipAccessorInitializer {
         register_counterpart: Option<fn(&mut ComponentsRegistrator) -> ComponentId>,
         /// Type-erased operations on this [`RelationshipTarget`].
         ops: RelationshipCollectionOps,
+        /// Whether the sources are kept in the world's relationship index; see [`IndexedSources`].
+        indexed: bool,
     },
 }
 
@@ -951,6 +999,7 @@ impl core::fmt::Debug for RelationshipAccessorInitializer {
                 relationship_getter: _,
                 register_counterpart: _,
                 ops,
+                indexed: _,
             } => f
                 .debug_struct("RelationshipTarget")
                 .field("ops", ops)
@@ -1042,6 +1091,7 @@ impl MaybeRelationshipAccessor {
                 ref relationship_getter,
                 register_counterpart: _,
                 ops,
+                indexed,
             } => {
                 let relationship = mapper(relationship_getter.as_ref())?;
                 RelationshipAccessor::RelationshipTarget {
@@ -1049,6 +1099,7 @@ impl MaybeRelationshipAccessor {
                     allow_self_referential,
                     relationship,
                     ops,
+                    indexed,
                 }
             }
         })
@@ -1094,6 +1145,8 @@ pub enum RelationshipAccessor {
         relationship: ComponentId,
         /// Type-erased operations on this [`RelationshipTarget`].
         ops: RelationshipCollectionOps,
+        /// Whether the sources are kept in the world's relationship index; see [`IndexedSources`].
+        indexed: bool,
     },
 }
 
@@ -1201,6 +1254,7 @@ impl<C> ComponentRelationshipAccessor<C> {
                     components.register_component::<C::Relationship>()
                 }),
                 ops: RelationshipCollectionOps::for_target::<C>(),
+                indexed: C::Collection::INDEXED,
             },
             phantom: Default::default(),
         }

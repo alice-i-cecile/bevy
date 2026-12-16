@@ -70,6 +70,10 @@ pub trait RelationshipSourceCollection {
         self.len() == 0
     }
 
+    /// Whether this collection keeps its sources in the world's relationship index instead of itself.
+    /// See [`IndexedSources`](crate::relationship::IndexedSources).
+    const INDEXED: bool = false;
+
     /// For one-to-one relationships, returns the entity that should be removed before adding a new one.
     /// Returns `None` for one-to-many relationships or when no entity needs to be removed.
     ///

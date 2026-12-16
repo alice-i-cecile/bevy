@@ -1,3 +1,4 @@
+use crate::relationship::RelationshipIndex;
 use crate::{
     archetype::Archetype,
     bundle::{Bundle, BundleRemover, InsertMode},
@@ -84,6 +85,7 @@ pub struct ComponentCloneCtx<'a, 'b> {
     bundle_scratch: &'a mut BundleScratchSpace<'b>,
     bundle_scratch_allocator: &'b Bump,
     allocator: &'a EntityAllocator,
+    relationship_index: &'a RelationshipIndex,
     source: Entity,
     target: Entity,
     component_info: &'a ComponentInfo,
@@ -110,6 +112,7 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
         bundle_scratch_allocator: &'b Bump,
         bundle_scratch: &'a mut BundleScratchSpace<'b>,
         allocator: &'a EntityAllocator,
+        relationship_index: &'a RelationshipIndex,
         component_info: &'a ComponentInfo,
         entity_cloner: &'a mut EntityClonerState,
         mapper: &'a mut dyn EntityMapper,
@@ -125,6 +128,7 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
             target_component_moved: false,
             bundle_scratch_allocator,
             allocator,
+            relationship_index,
             mapper,
             component_info,
             state: entity_cloner,
@@ -168,6 +172,12 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
     #[inline]
     pub fn linked_cloning(&self) -> bool {
         self.state.linked_cloning
+    }
+
+    /// Returns the sources listed by the source entity's index-backed relationship target being cloned.
+    pub(crate) fn indexed_sources(&self) -> &[Entity] {
+        self.relationship_index
+            .sources(self.component_id, self.source)
     }
 
     /// Returns this context's [`EntityMapper`].
@@ -584,6 +594,8 @@ impl EntityCloner {
             let app_registry = Option::<()>::None;
 
             bundle_scratch = BundleScratchSpace::with_capacity(source_archetype.component_count());
+            // SAFETY: the relationship index is world metadata, and nothing writes it while cloning.
+            let relationship_index = unsafe { &world.world_metadata().relationship_index };
 
             let target_archetype = LazyCell::new(|| {
                 world
@@ -640,6 +652,7 @@ impl EntityCloner {
                         &bundle_scratch_allocator,
                         &mut bundle_scratch,
                         world.entity_allocator(),
+                        relationship_index,
                         info,
                         state,
                         mapper,

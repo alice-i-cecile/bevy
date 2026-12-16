@@ -3,10 +3,7 @@ use crate::{
     change_detection::MaybeLocation,
     entity::Entity,
     prelude::Children,
-    relationship::{
-        RelatedEdit, Relationship, RelationshipError, RelationshipSourceCollection,
-        RelationshipTarget,
-    },
+    relationship::{RelatedEdit, Relationship, RelationshipError, RelationshipTarget},
     system::{Commands, EntityCommands},
     world::{changeset::Changeset, EntityWorldMut, World},
 };
@@ -263,17 +260,19 @@ impl<'w> EntityWorldMut<'w> {
                 "`newly_related_entities` ({newly_related_entities:?}) wasn't a subset of `entities_to_relate` ({entities_to_relate:?})"
             );
 
-            if let Some(target) = self.get::<R::RelationshipTarget>() {
-                let existing_relationships: EntityHashSet = target.collection().iter().collect();
+            let existing_relationships: EntityHashSet = self
+                .world()
+                .target_sources::<R::RelationshipTarget>(self.id())
+                .into_iter()
+                .collect();
 
-                assert!(
-                    existing_relationships.is_disjoint(&newly_related_entities),
-                    "`newly_related_entities` contains an entity that wouldn't be newly related"
-                );
+            assert!(
+                existing_relationships.is_disjoint(&newly_related_entities),
+                "`newly_related_entities` contains an entity that wouldn't be newly related"
+            );
 
-                newly_related_entities.extend(existing_relationships);
-                newly_related_entities -= &entities_to_unrelate;
-            }
+            newly_related_entities.extend(existing_relationships);
+            newly_related_entities -= &entities_to_unrelate;
 
             assert_eq!(newly_related_entities, entities_to_relate, "`entities_to_relate` ({entities_to_relate:?}) didn't contain all entities that would end up related");
         };
@@ -308,10 +307,11 @@ impl<'w> EntityWorldMut<'w> {
     /// This entity will not be despawned.
     #[track_caller]
     pub fn despawn_related<S: RelationshipTarget>(&mut self) -> &mut Self {
-        let Some(sources) = self.get::<S>() else {
+        let target = self.id();
+        let sources = self.world().target_sources::<S>(target);
+        if sources.is_empty() {
             return self;
-        };
-        let sources = sources.iter().collect::<Vec<_>>();
+        }
         let caller = MaybeLocation::caller();
         self.world_scope(|world| {
             let mut changes = Changeset::new_in(world, caller);
@@ -346,15 +346,13 @@ impl<'w> EntityWorldMut<'w> {
         bundle: impl Bundle + Clone,
     ) -> &mut Self {
         self.insert(bundle.clone());
-        if let Some(relationship_target) = self.get::<S>() {
-            let related_vec: Vec<Entity> = relationship_target.iter().collect();
-            for related in related_vec {
-                self.world_scope(|world| {
-                    world
-                        .entity_mut(related)
-                        .insert_recursive::<S>(bundle.clone());
-                });
-            }
+        let related_vec: Vec<Entity> = self.world().target_sources::<S>(self.id());
+        for related in related_vec {
+            self.world_scope(|world| {
+                world
+                    .entity_mut(related)
+                    .insert_recursive::<S>(bundle.clone());
+            });
         }
 
         self
@@ -369,13 +367,11 @@ impl<'w> EntityWorldMut<'w> {
     /// Any cycles will cause this method to loop infinitely.
     pub fn remove_recursive<S: RelationshipTarget, B: Bundle>(&mut self) -> &mut Self {
         self.remove::<B>();
-        if let Some(relationship_target) = self.get::<S>() {
-            let related_vec: Vec<Entity> = relationship_target.iter().collect();
-            for related in related_vec {
-                self.world_scope(|world| {
-                    world.entity_mut(related).remove_recursive::<S, B>();
-                });
-            }
+        let related_vec: Vec<Entity> = self.world().target_sources::<S>(self.id());
+        for related in related_vec {
+            self.world_scope(|world| {
+                world.entity_mut(related).remove_recursive::<S, B>();
+            });
         }
 
         self

@@ -26,6 +26,8 @@ struct TargetDelta {
     relationship_target: ComponentId,
     relationship: ComponentId,
     ops: RelationshipCollectionOps,
+    /// Whether the sources are kept in the world's relationship index.
+    indexed: bool,
     removes: SmallVec<[Entity; 2]>,
     adds: SmallVec<[Entity; 2]>,
 }
@@ -62,6 +64,8 @@ pub(super) struct Plan {
     invalid_edges: Vec<(Entity, ComponentId, Entity)>,
     /// Relationships written with repeated targets, whose repeats are dropped.
     repeated: Vec<(Entity, ComponentId)>,
+    /// Index-backed targets that are despawned or lose their marker, whose sources the index forgets.
+    forgotten: Vec<(Entity, ComponentId)>,
     /// Sources losing their relationship because the target `.2` loses its relationship target.
     detached: Vec<(Entity, ComponentId, Entity)>,
     inserted_targets: Vec<((Entity, ComponentId), InsertedTarget)>,
@@ -88,6 +92,7 @@ impl Plan {
         self.cancelled.clear();
         self.invalid_edges.clear();
         self.repeated.clear();
+        self.forgotten.clear();
         self.detached.clear();
         self.inserted_targets.clear();
         if !self.inserted_indices.is_empty() {
@@ -133,6 +138,7 @@ impl Plan {
                         relationship_target,
                         relationship,
                         ops: target_ops(world, relationship_target),
+                        indexed: is_indexed(world, relationship_target),
                         removes: SmallVec::new(),
                         adds: SmallVec::new(),
                     });
@@ -176,6 +182,17 @@ impl Plan {
 }
 
 /// The operations of the relationship target component `id`.
+/// Whether the relationship target component `id` keeps its sources in the world's relationship index.
+fn is_indexed(world: &World, id: ComponentId) -> bool {
+    matches!(
+        world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor()),
+        Some(RelationshipAccessor::RelationshipTarget { indexed: true, .. })
+    )
+}
+
 fn target_ops(world: &World, id: ComponentId) -> RelationshipCollectionOps {
     match world
         .components()
@@ -396,16 +413,17 @@ impl Changeset {
                         }
                     }
                     Some(&RelationshipAccessor::RelationshipTarget {
-                        ops, relationship, ..
+                        relationship,
+                        indexed,
+                        ..
                     }) => {
-                        let ptr = world.get_by_id(source, id).unwrap();
-                        // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
-                        unsafe {
-                            (ops.for_each)(ptr, &mut |s| {
-                                if !self.despawns(s) {
-                                    plan.detached.push((s, relationship, source));
-                                }
-                            });
+                        world.for_each_source(source, id, &mut |s| {
+                            if !self.despawns(s) {
+                                plan.detached.push((s, relationship, source));
+                            }
+                        });
+                        if indexed {
+                            plan.forgotten.push((source, id));
                         }
                     }
                     None => {}
@@ -531,10 +549,12 @@ impl Changeset {
                 let targets = unsafe { targets.collect(Ptr::new(ptr)) };
                 self.gather_relationship(world, plan, source, id, &targets, spawned);
             }
+            // Index-backed targets are markers: inserting one lists no sources.
             Some(&RelationshipAccessor::RelationshipTarget {
                 relationship,
                 allow_self_referential,
                 ops,
+                indexed: false,
                 ..
             }) => {
                 self.gather_inserted_target(
@@ -550,7 +570,7 @@ impl Changeset {
                     spawned,
                 );
             }
-            None => {}
+            Some(RelationshipAccessor::RelationshipTarget { .. }) | None => {}
         }
     }
 
@@ -675,13 +695,15 @@ impl Changeset {
                 }
             }
             Some(&RelationshipAccessor::RelationshipTarget {
-                ops, relationship, ..
+                relationship,
+                indexed,
+                ..
             }) => {
-                if let Some(ptr) = world.get_by_id(source, id) {
-                    // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
-                    unsafe {
-                        (ops.for_each)(ptr, &mut |s| plan.detached.push((s, relationship, source)));
-                    }
+                world.for_each_source(source, id, &mut |s| {
+                    plan.detached.push((s, relationship, source));
+                });
+                if indexed {
+                    plan.forgotten.push((source, id));
                 }
             }
             None => {}
@@ -866,6 +888,9 @@ impl Changeset {
                 .collect();
             self.edit_targets(world, entity, id, &invalid, &[]);
         }
+        for (target, id) in plan.forgotten.drain(..) {
+            self.edit_index(target, id, crate::relationship::forget_target, &[], &[]);
+        }
         for (source, relationship, target) in plan.detached.drain(..) {
             let access = targets_access(world, relationship);
             let still_related =
@@ -915,6 +940,18 @@ impl Changeset {
                         delta.adds.to_vec(),
                     );
                 }
+                continue;
+            }
+            if delta.indexed {
+                crate::relationship::plan_indexed_sources(
+                    world,
+                    self,
+                    target,
+                    relationship_target,
+                    delta.ops,
+                    &delta.removes,
+                    &delta.adds,
+                );
                 continue;
             }
             plan_sources(

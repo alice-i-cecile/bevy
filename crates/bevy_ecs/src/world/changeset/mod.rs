@@ -3,9 +3,10 @@
 mod planner;
 mod relationship_writes;
 
+pub(crate) use relationship_writes::TargetEditFn;
 #[cfg(test)]
 pub(crate) use relationship_writes::GENERAL_PATH_ONLY;
-use relationship_writes::{RelationshipWrites, SourceWrite};
+use relationship_writes::{RelationshipWrites, SourceWrite, TargetEditKind};
 
 use alloc::{boxed::Box, vec::Vec};
 use bumpalo::Bump;
@@ -418,9 +419,28 @@ impl Changeset {
         removes: &[Entity],
         adds: &[Entity],
     ) {
+        self.scratch_mut().lane.edit_target(
+            target,
+            id,
+            TargetEditKind::Collection(ops),
+            removes,
+            adds,
+        );
+    }
+
+    /// Records an in-place edit of `target`'s index-backed relationship target component `id`,
+    /// made after every other write by `edit`: it removes `removes`, then adds `adds`.
+    pub(crate) fn edit_index(
+        &mut self,
+        target: Entity,
+        id: ComponentId,
+        edit: TargetEditFn,
+        removes: &[Entity],
+        adds: &[Entity],
+    ) {
         self.scratch_mut()
             .lane
-            .edit_target(target, id, ops, removes, adds);
+            .edit_target(target, id, TargetEditKind::Index(edit), removes, adds);
     }
 
     fn alloc_value(
