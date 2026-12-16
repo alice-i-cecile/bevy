@@ -26,9 +26,6 @@ use crate::{
         Component, ComponentCloneBehavior, ComponentId, Components, ComponentsRegistrator, Mutable,
     },
     entity::{ComponentCloneCtx, Entity},
-    lifecycle::HookContext,
-    system::EntityCommand,
-    world::{DeferredWorld, EntityWorldMut},
 };
 use log::warn;
 
@@ -145,125 +142,10 @@ pub trait Relationship: Component + Sized {
     ///
     /// # Warning
     ///
-    /// This should generally not be called by user code, as modifying the related entity could invalidate the
-    /// relationship. If this method is used, then the hooks [`on_discard`](Relationship::on_discard) have to
-    /// run before and [`on_insert`](Relationship::on_insert) after it.
-    ///
-    /// Prefer to use regular means of insertions when possible.
+    /// This should generally not be called by user code: changing the related entity of a relationship
+    /// that is part of the world leaves its old and new targets out of sync.
+    /// Insert a new value instead, which keeps both sides in sync.
     fn set_risky(&mut self, entity: Entity);
-
-    /// The `on_insert` component hook that maintains the [`Relationship`] / [`RelationshipTarget`] connection.
-    fn on_insert(
-        mut world: DeferredWorld,
-        HookContext {
-            entity,
-            caller,
-            relationship_hook_mode,
-            ..
-        }: HookContext,
-    ) {
-        match relationship_hook_mode {
-            RelationshipHookMode::Run => {}
-            RelationshipHookMode::Skip => return,
-            RelationshipHookMode::RunIfNotLinked => {
-                if <Self::RelationshipTarget as RelationshipTarget>::LINKED_SPAWN {
-                    return;
-                }
-            }
-        }
-        let target_entity = world.entity(entity).get::<Self>().unwrap().get();
-        if !Self::ALLOW_SELF_REFERENTIAL && target_entity == entity {
-            warn!(
-                "{}The {}({target_entity:?}) relationship on entity {entity:?} points to itself. The invalid {} relationship has been removed.\nIf this is intended behavior self-referential relations can be enabled with the allow_self_referential attribute: #[relationship(allow_self_referential)]",
-                caller.map(|location|format!("{location}: ")).unwrap_or_default(),
-                DebugName::type_name::<Self>(),
-                DebugName::type_name::<Self>()
-            );
-            world.commands().entity(entity).remove::<Self>();
-            return;
-        }
-        // For one-to-one relationships, remove existing relationship before adding new one
-        let current_source_to_remove = world
-            .get_entity(target_entity)
-            .ok()
-            .and_then(|target_entity_ref| target_entity_ref.get::<Self::RelationshipTarget>())
-            .and_then(|relationship_target| {
-                relationship_target
-                    .collection()
-                    .source_to_remove_before_add()
-            });
-
-        if let Some(current_source) = current_source_to_remove {
-            world.commands().entity(current_source).try_remove::<Self>();
-        }
-
-        if let Ok(mut entity_commands) = world.commands().get_entity(target_entity) {
-            // Deferring is necessary for batch mode
-            entity_commands
-                .entry::<Self::RelationshipTarget>()
-                .and_modify(move |mut relationship_target| {
-                    relationship_target.collection_mut_risky().add(entity);
-                })
-                .or_insert_with(move || {
-                    let mut target = Self::RelationshipTarget::with_capacity(1);
-                    target.collection_mut_risky().add(entity);
-                    target
-                });
-        } else {
-            warn!(
-                "{}The {}({target_entity:?}) relationship on entity {entity:?} relates to an entity that does not exist. The invalid {} relationship has been removed.",
-                caller.map(|location|format!("{location}: ")).unwrap_or_default(),
-                DebugName::type_name::<Self>(),
-                DebugName::type_name::<Self>()
-            );
-            world.commands().entity(entity).remove::<Self>();
-        }
-    }
-
-    /// The `on_discard` component hook that maintains the [`Relationship`] / [`RelationshipTarget`] connection.
-    // note: think of this as "on_drop"
-    fn on_discard(
-        mut world: DeferredWorld,
-        HookContext {
-            entity,
-            relationship_hook_mode,
-            ..
-        }: HookContext,
-    ) {
-        match relationship_hook_mode {
-            RelationshipHookMode::Run => {}
-            RelationshipHookMode::Skip => return,
-            RelationshipHookMode::RunIfNotLinked => {
-                if <Self::RelationshipTarget as RelationshipTarget>::LINKED_SPAWN {
-                    return;
-                }
-            }
-        }
-        let target_entity = world.entity(entity).get::<Self>().unwrap().get();
-        if let Ok(mut target_entity_mut) = world.get_entity_mut(target_entity)
-            && let Some(mut relationship_target) =
-                target_entity_mut.get_mut::<Self::RelationshipTarget>()
-        {
-            relationship_target.collection_mut_risky().remove(entity);
-            if relationship_target.len() == 0 {
-                let command = |mut entity: EntityWorldMut| {
-                    // this "remove" operation must check emptiness because in the event that an identical
-                    // relationship is inserted on top, this despawn would result in the removal of that identical
-                    // relationship ... not what we want!
-                    if entity
-                        .get::<Self::RelationshipTarget>()
-                        .is_some_and(RelationshipTarget::is_empty)
-                    {
-                        entity.remove::<Self::RelationshipTarget>();
-                    }
-                };
-
-                world
-                    .commands()
-                    .queue_silenced(command.with_entity(target_entity));
-            }
-        }
-    }
 }
 
 /// The iterator type for the source entities in a [`RelationshipTarget`] collection,
@@ -307,30 +189,6 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
     /// This should generally not be called by user code, as constructing the internal collection could invalidate the relationship.
     /// The collection should not contain duplicates.
     fn from_collection_risky(collection: Self::Collection) -> Self;
-
-    /// The `on_discard` component hook that maintains the [`Relationship`] / [`RelationshipTarget`] connection.
-    // note: think of this as "on_drop"
-    fn on_discard(
-        mut world: DeferredWorld,
-        HookContext {
-            entity,
-            relationship_hook_mode,
-            ..
-        }: HookContext,
-    ) {
-        match relationship_hook_mode {
-            RelationshipHookMode::Run => {}
-            // For RelationshipTarget we don't want to run this hook even if it isn't linked, but for Relationship we do.
-            RelationshipHookMode::Skip | RelationshipHookMode::RunIfNotLinked => return,
-        }
-        let (entities, mut commands) = world.entities_and_commands();
-        let relationship_target = entities.get(entity).unwrap().get::<Self>().unwrap();
-        for source_entity in relationship_target.iter() {
-            commands
-                .entity(source_entity)
-                .try_remove::<Self::Relationship>();
-        }
-    }
 
     /// Creates this [`RelationshipTarget`] with the given pre-allocated entity capacity.
     fn with_capacity(capacity: usize) -> Self {
@@ -404,17 +262,6 @@ pub(crate) fn warn_relationship_mutation_refused(
             .map(|location| format!("{location}: "))
             .unwrap_or_default(),
     );
-}
-
-/// Configures the conditions under which the Relationship insert/discard hooks will be run.
-#[derive(Copy, Clone, Debug)]
-pub enum RelationshipHookMode {
-    /// Relationship insert/discard hooks will always run
-    Run,
-    /// Relationship insert/discard hooks will run if [`RelationshipTarget::LINKED_SPAWN`] is false
-    RunIfNotLinked,
-    /// Relationship insert/discard hooks will always be skipped
-    Skip,
 }
 
 /// Wrapper for components clone specialization using autoderef.

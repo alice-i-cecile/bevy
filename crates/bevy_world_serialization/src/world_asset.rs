@@ -9,7 +9,6 @@ use bevy_ecs::{
     entity::{Entity, EntityHashMap, SceneEntityMapper},
     entity_disabling::DefaultQueryFilters,
     reflect::{AppTypeRegistry, ReflectComponent, ReflectResource},
-    relationship::RelationshipHookMode,
     world::World,
 };
 use bevy_reflect::{TypePath, TypeRegistry};
@@ -194,7 +193,6 @@ impl WorldAsset {
                             component.as_partial_reflect(),
                             &type_registry,
                             mapper,
-                            RelationshipHookMode::Skip,
                         );
                     });
                 }

@@ -9,7 +9,6 @@ use bevy_ecs::{
 use bevy_reflect::{PartialReflect, TypePath, TypeRegistry};
 
 use bevy_ecs::component::ComponentCloneBehavior;
-use bevy_ecs::relationship::RelationshipHookMode;
 
 #[cfg(feature = "serialize")]
 use {crate::serde::DynamicWorldSerializer, serde::Serialize};
@@ -151,7 +150,6 @@ impl DynamicWorld {
                         component.as_partial_reflect(),
                         type_registry,
                         mapper,
-                        RelationshipHookMode::Skip,
                     );
                 });
             }
@@ -195,7 +193,6 @@ impl DynamicWorld {
                     resource.as_partial_reflect(),
                     type_registry,
                     mapper,
-                    RelationshipHookMode::Skip,
                 );
             });
         }

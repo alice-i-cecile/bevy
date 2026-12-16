@@ -28,7 +28,6 @@ use crate::{
     message::Message,
     observer::{IntoEntityObserver, IntoObserver},
     query::{QueryData, QueryFilter},
-    relationship::RelationshipHookMode,
     resource::Resource,
     schedule::ScheduleLabel,
     system::{
@@ -1506,12 +1505,7 @@ impl<'a> EntityCommands<'a> {
                 .is_none_or(|old_component| *old_component != component)
             {
                 move_as_ptr!(component);
-                entity.insert_with_caller(
-                    component,
-                    InsertMode::Replace,
-                    caller,
-                    RelationshipHookMode::Run,
-                );
+                entity.insert_with_caller(component, InsertMode::Replace, caller);
             }
         })
     }

@@ -22,7 +22,7 @@ use crate::{
     change_detection::{DetectChangesMut, MaybeLocation},
     component::{ComponentId, StorageType},
     entity::{Entity, EntityHashSet, EntityLocation},
-    relationship::{RelationshipAccessor, RelationshipCollectionOps, RelationshipHookMode},
+    relationship::{RelationshipAccessor, RelationshipCollectionOps},
     world::{DynamicInsertBundle, World},
 };
 
@@ -388,12 +388,7 @@ impl<'a> RelatedChanges<'a> {
     pub(crate) fn trigger_before(&self, world: &mut World, caller: MaybeLocation) {
         for retarget in &self.retargets {
             if let Some((inserter, ..)) = inserter(world, retarget.source, retarget.id) {
-                inserter.trigger_before_insert(
-                    retarget.source,
-                    InsertMode::Replace,
-                    caller,
-                    RelationshipHookMode::Skip,
-                );
+                inserter.trigger_before_insert(retarget.source, InsertMode::Replace, caller);
             }
         }
         for &(entity, id) in &self.removes {
@@ -478,12 +473,7 @@ impl<'a> RelatedChanges<'a> {
             // SAFETY: `bundle` and `old_archetype` were used for the write, so are valid.
             let inserter =
                 unsafe { BundleInserter::new_with_id(world, old_archetype, bundle, change_tick) };
-            inserter.trigger_after_insert(
-                entity,
-                InsertMode::Replace,
-                caller,
-                RelationshipHookMode::Skip,
-            );
+            inserter.trigger_after_insert(entity, InsertMode::Replace, caller);
         }
     }
 }
@@ -789,10 +779,9 @@ fn remover(world: &mut World, entity: Entity, id: ComponentId) -> Option<BundleR
         .init_component_info(&mut world.storages, &world.components, id);
     let change_tick = world.change_tick();
     // SAFETY: `bundle` was just initialized, and `location` is the entity's current location.
-    let mut remover = unsafe {
+    let remover = unsafe {
         BundleRemover::new_with_id(world, location.archetype_id, bundle, change_tick, false)
     }?;
-    remover.relationship_hook_mode = RelationshipHookMode::Skip;
     Some(remover)
 }
 

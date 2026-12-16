@@ -1,6 +1,5 @@
 use crate::{
     component::{Component, ComponentId, Components, ComponentsRegistrator},
-    relationship::RelationshipHookMode,
     world::EntityWorldMut,
 };
 use alloc::vec::Vec;
@@ -88,7 +87,7 @@ impl<'a> BundleWriter<'a> {
     /// # Safety
     ///
     /// `components` must be from the same world that all previous [`Self::push_component`] or [`Self::push_component_by_id`] calls were called with,
-    /// and the _next_ [`Self::write`] or [`Self::write_with_relationship_hook_insert_mode`] call.
+    /// and the _next_ [`Self::write`] call.
     pub unsafe fn push_component<C: Component>(
         &mut self,
         components: &mut ComponentsRegistrator,
@@ -107,7 +106,7 @@ impl<'a> BundleWriter<'a> {
     /// # Safety
     ///
     /// `components` must be from the same world that all previous [`Self::push_component`] or [`Self::push_component_by_id`] calls were called with,
-    /// and the _next_ [`Self::write`] or [`Self::write_with_relationship_hook_insert_mode`] call. `component` must point to a [`Component`] value that matches `id`.
+    /// and the _next_ [`Self::write`] call. `component` must point to a [`Component`] value that matches `id`.
     /// `layout` must correspond to the layout of the [`Component`] type.
     pub unsafe fn push_component_by_id(
         &mut self,
@@ -126,34 +125,12 @@ impl<'a> BundleWriter<'a> {
 
     /// Writes the current contents of the bundle to the given `entity` and clears the scratch space.
     ///
-    /// Runs with [`RelationshipHookMode::Run`] by default.
-    /// Use [`write_with_relationship_hook_insert_mode`](Self::write_with_relationship_hook_insert_mode) if you need more flexibility.
-    ///
     /// # Safety
     ///
     /// `entity` must be from the same world that all [`Self::push_component`] or [`Self::push_component_by_id`] calls since the last
-    /// [`Self::write`] or [`Self::write_with_relationship_hook_insert_mode`] were called with.
+    /// [`Self::write`] were called with.
     #[track_caller]
     pub unsafe fn write(self, entity: &mut EntityWorldMut) {
-        // SAFETY: Same preconditions
-        unsafe { self.write_with_relationship_hook_insert_mode(entity, RelationshipHookMode::Run) };
-    }
-
-    /// Writes the current contents of the bundle to the given `entity` and clears the scratch space.
-    ///
-    /// Also accepts [`RelationshipHookMode`] as an argument. Prefer [`write`](Self::write) to this if
-    /// [`RelationshipHookMode::Run`] by default is enough.
-    ///
-    /// # Safety
-    ///
-    /// `entity` must be from the same world that all [`Self::push_component`] or [`Self::push_component_by_id`] calls since the last
-    ///  [`Self::write`] or [`Self::write_with_relationship_hook_insert_mode`] were called with.
-    #[track_caller]
-    pub unsafe fn write_with_relationship_hook_insert_mode(
-        self,
-        entity: &mut EntityWorldMut,
-        relationship_hook_insert_mode: RelationshipHookMode,
-    ) {
         // SAFETY:
         // - All `component_ids` are from the same world as `entity`
         // - All `component_data_ptrs` are valid types represented by `component_ids`
@@ -164,7 +141,6 @@ impl<'a> BundleWriter<'a> {
                     .component_ptrs
                     .drain(..)
                     .map(|ptr| OwningPtr::new(ptr)),
-                relationship_hook_insert_mode,
             );
         }
         self.0.component_ids.clear();

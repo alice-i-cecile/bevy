@@ -60,7 +60,7 @@ use crate::{
             construct_required_relationships, relate_inserted, reset_bundle_values,
             take_bundle_values, BundleValues, RelatedChanges,
         },
-        warn_relationship_mutation_refused, RelationshipHookMode,
+        warn_relationship_mutation_refused,
     },
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
@@ -1241,7 +1241,7 @@ impl World {
             let location = unsafe { spawner.write(entity, bundle, caller) };
             // SAFETY: Editing collections in place makes no structural change.
             changes.edit_in_place(unsafe { spawner.world_mut() });
-            spawner.trigger_after_spawn(entity, caller, RelationshipHookMode::Skip);
+            spawner.trigger_after_spawn(entity, caller);
             reset_bundle_values(self);
             return location;
         }
@@ -1253,7 +1253,7 @@ impl World {
         let created = changes.write(self, caller);
         // SAFETY: As above; this only triggers the spawn.
         let spawner = unsafe { BundleSpawner::new_with_id(self, bundle_id, change_tick) };
-        spawner.trigger_after_spawn(entity, caller, RelationshipHookMode::Skip);
+        spawner.trigger_after_spawn(entity, caller);
         RelatedChanges::trigger_after(self, &created, caller);
         reset_bundle_values(self);
         // Other entities' changes may have moved this one.
@@ -1547,11 +1547,7 @@ impl World {
 
         let mut world = DeferredWorld::from(&mut *self);
 
-        let result = world.modify_component_with_relationship_hook_mode(
-            entity,
-            RelationshipHookMode::Run,
-            f,
-        )?;
+        let result = world.modify_component_internal(entity, f)?;
 
         self.flush();
         Ok(result)
@@ -1594,12 +1590,7 @@ impl World {
 
         let mut world = DeferredWorld::from(&mut *self);
 
-        let result = world.modify_component_by_id_with_relationship_hook_mode(
-            entity,
-            component_id,
-            RelationshipHookMode::Run,
-            f,
-        )?;
+        let result = world.modify_component_by_id_internal(entity, component_id, f)?;
 
         self.flush();
         Ok(result)
@@ -1663,11 +1654,7 @@ impl World {
         let component_id = self.register_component::<R>();
         if let Some(entity) = self.resource_entities.get(component_id) {
             let mut world = DeferredWorld::from(&mut *self);
-            let result = world.modify_component_with_relationship_hook_mode(
-                entity,
-                RelationshipHookMode::Run,
-                f,
-            )?;
+            let result = world.modify_component_internal(entity, f)?;
 
             self.flush();
             Ok(result)
@@ -1700,12 +1687,7 @@ impl World {
         if let Some(entity) = self.resource_entities.get(component_id) {
             let mut world = DeferredWorld::from(&mut *self);
 
-            let result = world.modify_component_by_id_with_relationship_hook_mode(
-                entity,
-                component_id,
-                RelationshipHookMode::Run,
-                f,
-            )?;
+            let result = world.modify_component_by_id_internal(entity, component_id, f)?;
 
             self.flush();
             Ok(result)
@@ -2192,12 +2174,8 @@ impl World {
             if !entity_ref.contains_id(resource_id) {
                 let resource = func(self);
                 move_as_ptr!(resource);
-                self.entity_mut(entity).insert_with_caller(
-                    resource,
-                    InsertMode::Replace,
-                    caller,
-                    RelationshipHookMode::Run,
-                );
+                self.entity_mut(entity)
+                    .insert_with_caller(resource, InsertMode::Replace, caller);
             }
             return (resource_id, self.entity_mut(entity));
         }
@@ -2779,12 +2757,7 @@ impl World {
                     panic!("error[B0003]: Could not insert a bundle (of type `{}`) for entity {entity} because it does not exist. See: https://bevyengine.org/learn/errors/b0003", core::any::type_name::<B>());
                 };
                 move_as_ptr!(bundle);
-                entity_mut.insert_with_caller(
-                    bundle,
-                    insert_mode,
-                    caller,
-                    RelationshipHookMode::Run,
-                );
+                entity_mut.insert_with_caller(bundle, insert_mode, caller);
             }
             return;
         }
@@ -2818,7 +2791,6 @@ impl World {
                             first_bundle,
                             insert_mode,
                             caller,
-                            RelationshipHookMode::Run,
                         )
                     };
 
@@ -2848,7 +2820,6 @@ impl World {
                                         bundle,
                                         insert_mode,
                                         caller,
-                                        RelationshipHookMode::Run,
                                     )
                                 };
                             }
@@ -2943,12 +2914,7 @@ impl World {
             for (entity, bundle) in batch {
                 if let Ok(mut entity_mut) = self.get_entity_mut(entity) {
                     move_as_ptr!(bundle);
-                    entity_mut.insert_with_caller(
-                        bundle,
-                        insert_mode,
-                        caller,
-                        RelationshipHookMode::Run,
-                    );
+                    entity_mut.insert_with_caller(bundle, insert_mode, caller);
                 } else {
                     invalid_entities.push(entity);
                 }
@@ -2995,7 +2961,6 @@ impl World {
                             first_bundle,
                             insert_mode,
                             caller,
-                            RelationshipHookMode::Run,
                         )
                     };
                     break Some(cache);
@@ -3031,14 +2996,9 @@ impl World {
                     // - `B::Effect: NoBundleEffect`
                     // - `bundle` is not be accessed or dropped after this.
                     unsafe {
-                        cache.inserter.insert(
-                            entity,
-                            location,
-                            bundle,
-                            insert_mode,
-                            caller,
-                            RelationshipHookMode::Run,
-                        )
+                        cache
+                            .inserter
+                            .insert(entity, location, bundle, insert_mode, caller)
                     };
                 } else {
                     invalid_entities.push(entity);
@@ -3200,7 +3160,6 @@ impl World {
                             bundle,
                             InsertMode::Replace,
                             changed_by,
-                            RelationshipHookMode::Run,
                         )
                     });
                     entity_mut.update_location();
@@ -3301,13 +3260,7 @@ impl World {
         };
         // SAFETY: pointer valid for this component id per precondition
         unsafe {
-            entity_mut.insert_by_id_with_caller(
-                component_id,
-                value,
-                InsertMode::Replace,
-                caller,
-                RelationshipHookMode::Run,
-            )
+            entity_mut.insert_by_id_with_caller(component_id, value, InsertMode::Replace, caller)
         };
     }
 

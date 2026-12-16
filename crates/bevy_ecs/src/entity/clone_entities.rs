@@ -4,7 +4,6 @@ use crate::{
     change_detection::MaybeLocation,
     component::{Component, ComponentCloneBehavior, ComponentCloneFn, ComponentId, ComponentInfo},
     entity::{hash_map::EntityHashMap, Entity, EntityAllocator, EntityMapper},
-    relationship::RelationshipHookMode,
     world::World,
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
@@ -428,12 +427,7 @@ impl<'a> BundleScratchSpace<'a> {
     /// # Safety
     /// All [`ComponentId`] values in this instance must come from `world`.
     #[track_caller]
-    pub(crate) unsafe fn write(
-        self,
-        world: &mut World,
-        entity: Entity,
-        relationship_hook_insert_mode: RelationshipHookMode,
-    ) {
+    pub(crate) unsafe fn write(self, world: &mut World, entity: Entity) {
         // SAFETY:
         // - All `component_ids` are from the same world as `entity`
         // - All `component_data_ptrs` are valid types represented by `component_ids`
@@ -441,7 +435,6 @@ impl<'a> BundleScratchSpace<'a> {
             world.entity_mut(entity).insert_by_ids_internal(
                 &self.component_ids,
                 self.component_ptrs.into_iter().map(|ptr| ptr.promote()),
-                relationship_hook_insert_mode,
             );
         }
     }
@@ -527,26 +520,12 @@ impl EntityCloner {
         source: Entity,
         mapper: &mut dyn EntityMapper,
     ) -> Entity {
-        let target = Self::clone_entity_internal(
-            state,
-            filter,
-            world,
-            source,
-            mapper,
-            RelationshipHookMode::Run,
-        );
+        let target = Self::clone_entity_internal(state, filter, world, source, mapper);
         loop {
             let queued = state.clone_queue.pop_front();
             if let Some(queued) = queued {
                 // Linked clones relate themselves to their cloned targets.
-                Self::clone_entity_internal(
-                    state,
-                    filter,
-                    world,
-                    queued,
-                    mapper,
-                    RelationshipHookMode::Run,
-                );
+                Self::clone_entity_internal(state, filter, world, queued, mapper);
             } else {
                 break;
             }
@@ -557,7 +536,6 @@ impl EntityCloner {
                 source.remove_by_ids_with_caller(
                     &components,
                     MaybeLocation::caller(),
-                    RelationshipHookMode::Run,
                     BundleRemover::empty_pre_remove,
                 );
             }
@@ -573,7 +551,6 @@ impl EntityCloner {
         world: &mut World,
         source: Entity,
         mapper: &mut dyn EntityMapper,
-        relationship_hook_insert_mode: RelationshipHookMode,
     ) -> Entity {
         let target = mapper.get_mapped(source);
         // The target may need to be constructed if it hasn't been already.
@@ -707,7 +684,6 @@ impl EntityCloner {
             source_entity.remove_by_ids_with_caller(
                 &moved_components,
                 MaybeLocation::caller(),
-                RelationshipHookMode::Run,
                 |sparse_sets, mut table, components, bundle| {
                     for &component_id in bundle {
                         let Some(component_ptr) = sparse_sets
@@ -751,7 +727,7 @@ impl EntityCloner {
         // SAFETY:
         // - All `component_ids` are from the same world as `target` entity
         // - All `component_data_ptrs` are valid types represented by `component_ids`
-        unsafe { bundle_scratch.write(world, target, relationship_hook_insert_mode) };
+        unsafe { bundle_scratch.write(world, target) };
 
         // The original loses its cloned components once every linked clone is written, so that moved relationships keep their data.
         if state.move_components {

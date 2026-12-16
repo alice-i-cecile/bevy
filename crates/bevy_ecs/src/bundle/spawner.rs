@@ -8,7 +8,6 @@ use crate::{
     change_detection::{MaybeLocation, Tick},
     entity::{Entity, EntityAllocator, EntityLocation},
     event::GlobalTrigger,
-    relationship::RelationshipHookMode,
     storage::Table,
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
@@ -107,7 +106,7 @@ impl<'w> BundleSpawner<'w> {
     ) -> EntityLocation {
         // SAFETY: preconditions forwarded from the caller
         let location = unsafe { self.write(entity, bundle, caller) };
-        self.trigger_after_spawn(entity, caller, RelationshipHookMode::Run);
+        self.trigger_after_spawn(entity, caller);
         location
     }
 
@@ -179,12 +178,7 @@ impl<'w> BundleSpawner<'w> {
     /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert)
     /// for every component that [`Self::write`] spawned `entity` with.
     #[inline]
-    pub(crate) fn trigger_after_spawn(
-        &self,
-        entity: Entity,
-        caller: MaybeLocation,
-        relationship_hook_mode: RelationshipHookMode,
-    ) {
+    pub(crate) fn trigger_after_spawn(&self, entity: Entity, caller: MaybeLocation) {
         // SAFETY: We do not make any structural changes to the archetype graph through self.world so these pointers always remain valid
         let bundle_info = unsafe { self.bundle_info.as_ref() };
         // SAFETY: We have no outstanding mutable references to world.
@@ -207,7 +201,6 @@ impl<'w> BundleSpawner<'w> {
                 entity,
                 bundle_info.contributed_components(),
                 caller,
-                relationship_hook_mode,
             );
         }
     }

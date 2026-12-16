@@ -494,7 +494,7 @@ mod tests {
     use crate::{
         entity::Entity,
         hierarchy::{ChildOf, Children},
-        relationship::{RelationshipHookMode, RelationshipTarget},
+        relationship::RelationshipTarget,
         spawn::{Spawn, SpawnRelated},
         world::World,
     };
@@ -1154,22 +1154,6 @@ mod tests {
             &[],
             &[child_a, child_b],
             &[child_a],
-        );
-    }
-
-    #[test]
-    fn child_replace_hook_skip() {
-        let mut world = World::new();
-        let parent = world.spawn_empty().id();
-        let other = world.spawn_empty().id();
-        let child = world.spawn(ChildOf(parent)).id();
-        world
-            .entity_mut(child)
-            .insert_with_relationship_hook_mode(ChildOf(other), RelationshipHookMode::Skip);
-        assert_eq!(
-            &**world.entity(parent).get::<Children>().unwrap(),
-            &[child],
-            "Children should still have the old value, as on_insert/on_discard didn't run"
         );
     }
 }
