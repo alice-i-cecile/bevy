@@ -148,6 +148,14 @@ impl Changeset {
         self.resolved_sources.push(source);
     }
 
+    /// Reserves space for changes to `additional` more entities.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+        if self.entries.len() + additional > Self::INDEXED_LEN {
+            self.indices.reserve(additional);
+        }
+    }
+
     /// Returns true if no changes have been recorded.
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()

@@ -13,7 +13,7 @@ use crate::{
         has_conflicts, QueryAccessError, ReadOnlyQueryData, ReleaseStateQueryData,
         SingleEntityQueryData,
     },
-    relationship::{InPlaceEdits, RelationshipAccessor},
+    relationship::{InPlaceEdits, RelationshipAccessor, SubtreeDespawn},
     resource::{Resource, ResourceEntities},
     storage::{SparseSets, Table},
     system::EntityCommands,
@@ -1968,15 +1968,23 @@ impl<'w> EntityWorldMut<'w> {
                 self.location = None;
                 return;
             }
-            let mut changes = Changeset::new_in(self.world, caller);
-            for entity in self.world.linked_subtree(&[self.entity]) {
-                changes.despawn(entity);
-            }
-            changes.plan_relationships(self.world);
-            // Every despawned entity exists, and other entities are only planned if they exist.
-            let despawned = changes
-                .apply_without_cleanup(self.world)
-                .expect("planned entities exist");
+            let subtree = self.world.linked_subtree(&[self.entity]);
+            let despawned = match SubtreeDespawn::plan(self.world, &subtree) {
+                // Common case: only in-place edits to targets outside the subtree.
+                Some(plan) => plan.apply(self.world, &subtree, caller),
+                None => {
+                    let mut changes = Changeset::new_in(self.world, caller);
+                    changes.reserve(subtree.len());
+                    for &entity in &subtree {
+                        changes.despawn(entity);
+                    }
+                    changes.plan_relationships(self.world);
+                    // Every despawned entity exists, and other entities are only planned if they exist.
+                    changes
+                        .apply_without_cleanup(self.world)
+                        .expect("planned entities exist")
+                }
+            };
             // This entity comes first; the caller decides whether to free it, but linked entities are always freed.
             self.entity = despawned[0];
             self.location = None;

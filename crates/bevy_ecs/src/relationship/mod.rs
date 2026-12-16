@@ -425,6 +425,110 @@ impl InPlaceEdits {
     }
 }
 
+/// Despawning a linked subtree whose only relationships leaving it can be removed from their targets in place.
+///
+/// When possible, this skips planning a [`Changeset`]: every lifecycle event is triggered while the whole subtree
+/// is intact, then the subtree is despawned and the outside targets edited.
+pub(crate) struct SubtreeDespawn {
+    /// Outside targets, their operations, and the source to remove from each.
+    edits: Vec<(Entity, RelationshipTargetOps, Entity)>,
+}
+
+impl SubtreeDespawn {
+    /// Plans despawning `subtree`, as returned by [`World::linked_subtree`].
+    ///
+    /// Returns `None` if an outside entity relates to the subtree,
+    /// or if removing the subtree from an outside target would empty it.
+    pub(crate) fn plan(world: &World, subtree: &[Entity]) -> Option<Self> {
+        use crate::entity::{EntityHashMap, EntityHashSet};
+
+        let members: EntityHashSet = subtree.iter().copied().collect();
+        let mut edits = Vec::new();
+        // Sources removed from each outside target, to check it is not emptied.
+        let mut removed: EntityHashMap<(ComponentId, usize)> = EntityHashMap::default();
+        for &entity in subtree {
+            let location = world.entities().get_spawned(entity).ok()?;
+            let archetype = &world.archetypes()[location.archetype_id];
+            if !archetype.has_relationships() {
+                continue;
+            }
+            for &id in archetype.components() {
+                match world.components().get_info(id)?.relationship_accessor() {
+                    Some(&RelationshipAccessor::Relationship {
+                        entity_field_offset,
+                        relationship_target,
+                        ..
+                    }) => {
+                        let ptr = world.get_by_id(entity, id)?;
+                        // SAFETY: `ptr` points to the component `id`, whose `Entity` field is at `entity_field_offset`.
+                        let target =
+                            unsafe { *ptr.byte_add(entity_field_offset).deref::<Entity>() };
+                        if members.contains(&target)
+                            || world.entities().get_spawned(target).is_err()
+                        {
+                            continue;
+                        }
+                        let Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) = world
+                            .components()
+                            .get_info(relationship_target)
+                            .and_then(|info| info.relationship_accessor())
+                        else {
+                            return None;
+                        };
+                        removed.entry(target).or_insert((relationship_target, 0)).1 += 1;
+                        edits.push((target, ops, entity));
+                    }
+                    Some(&RelationshipAccessor::RelationshipTarget { iter, .. }) => {
+                        let ptr = world.get_by_id(entity, id)?;
+                        // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
+                        if unsafe { iter(ptr) }.any(|source| !members.contains(&source)) {
+                            return None;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        for (&target, &(relationship_target, count)) in &removed {
+            let Some(&RelationshipAccessor::RelationshipTarget { iter, .. }) = world
+                .components()
+                .get_info(relationship_target)
+                .and_then(|info| info.relationship_accessor())
+            else {
+                return None;
+            };
+            let ptr = world.get_by_id(target, relationship_target)?;
+            // SAFETY: `ptr` points to the component `relationship_target`, which `iter` was registered for.
+            if unsafe { iter(ptr) }.count() <= count {
+                return None;
+            }
+        }
+        Some(Self { edits })
+    }
+
+    /// Triggers every lifecycle event, then despawns `subtree` without freeing it and edits the outside targets.
+    ///
+    /// Returns the despawned entities, in the order of `subtree`.
+    pub(crate) fn apply(
+        self,
+        world: &mut World,
+        subtree: &[Entity],
+        caller: MaybeLocation,
+    ) -> Vec<Entity> {
+        world.trigger_before_despawn_all(subtree, caller);
+        let mut despawned = Vec::with_capacity(subtree.len());
+        for &entity in subtree {
+            let mut entity = world.entity_mut(entity);
+            entity.despawn_no_free_no_flush_untriggered(caller);
+            despawned.push(entity.id());
+        }
+        for (target, ops, source) in self.edits {
+            (ops.remove_in_place)(world.entity_mut(target).into(), source);
+        }
+        despawned
+    }
+}
+
 /// Plans the new sources of `target`'s `T`, after removing `removes` and then adding `adds` in order.
 ///
 /// Returns the sources that end up unrelated without being removed, such as sources evicted from a one-to-one relationship.

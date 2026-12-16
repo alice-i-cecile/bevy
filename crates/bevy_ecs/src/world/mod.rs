@@ -2617,6 +2617,49 @@ impl World {
         self.insert_batch_with_caller(batch, InsertMode::Keep, MaybeLocation::caller());
     }
 
+    /// Triggers [`Despawn`](crate::lifecycle::Despawn), then [`Discard`](crate::lifecycle::Discard), then
+    /// [`Remove`](crate::lifecycle::Remove) for every component of every entity in `entities`, in order,
+    /// before any of them is despawned.
+    pub(crate) fn trigger_before_despawn_all(
+        &mut self,
+        entities: &[Entity],
+        caller: MaybeLocation,
+    ) {
+        let world = self.as_unsafe_world_cell();
+        // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
+        let archetypes = world.archetypes();
+        // Hooks and observers cannot make structural changes, so locations stay valid.
+        let entities_storage = world.entities();
+        // SAFETY: We hold no other references into the world.
+        let mut deferred = unsafe { world.into_deferred() };
+        let archetype = |entity: Entity| {
+            entities_storage
+                .get_spawned(entity)
+                .ok()
+                .map(|location| &archetypes[location.archetype_id])
+        };
+        // SAFETY: All components come from archetypes in this world.
+        unsafe {
+            for &entity in entities {
+                if let Some(archetype) = archetype(entity) {
+                    deferred.trigger_on_despawn(archetype, entity, caller);
+                }
+            }
+            for &entity in entities {
+                if let Some(archetype) = archetype(entity) {
+                    let mut components = archetype.components();
+                    deferred.trigger_on_discard(archetype, None, entity, &mut components, caller);
+                }
+            }
+            for &entity in entities {
+                if let Some(archetype) = archetype(entity) {
+                    let mut components = archetype.components();
+                    deferred.trigger_on_remove(archetype, None, entity, &mut components, caller);
+                }
+            }
+        }
+    }
+
     /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert) for every component of
     /// `entity`, which was just spawned in `archetype_id` without triggering any lifecycle events.
     fn trigger_spawned(
