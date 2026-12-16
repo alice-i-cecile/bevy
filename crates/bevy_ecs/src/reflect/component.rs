@@ -71,6 +71,7 @@ use crate::{
 use alloc::boxed::Box;
 use bevy_reflect::{CreateTypeData, FromReflect, PartialReflect, Reflect, TypePath, TypeRegistry};
 use bevy_utils::prelude::DebugName;
+use log::warn;
 
 /// A struct used to operate on reflected [`Component`] trait of a type.
 ///
@@ -160,6 +161,9 @@ impl ReflectComponent {
     /// Panics if there is no [`Component`] of the given type.
     ///
     /// Will also panic if [`Component`] is immutable.
+    ///
+    /// [`Relationship`](crate::relationship::Relationship) and [`RelationshipTarget`](crate::relationship::RelationshipTarget)
+    /// components are never modified in place: this logs a warning and does nothing. Insert a new value instead.
     pub fn apply<'a>(&self, entity: impl Into<EntityMut<'a>>, component: &dyn PartialReflect) {
         (self.0.apply)(entity.into(), component);
     }
@@ -207,6 +211,9 @@ impl ReflectComponent {
     /// # Panics
     ///
     /// Panics if [`Component`] is immutable.
+    ///
+    /// [`Relationship`](crate::relationship::Relationship) and [`RelationshipTarget`](crate::relationship::RelationshipTarget)
+    /// components are never modified in place: this logs a warning and returns `None`. Insert a new value instead.
     pub fn reflect_mut<'w, 's>(
         &self,
         entity: impl Into<FilteredEntityMut<'w, 's>>,
@@ -223,6 +230,9 @@ impl ReflectComponent {
     /// # Panics
     ///
     /// Panics if [`Component`] is immutable.
+    ///
+    /// [`Relationship`](crate::relationship::Relationship) and [`RelationshipTarget`](crate::relationship::RelationshipTarget)
+    /// components are never modified in place: this logs a warning and returns `None`. Insert a new value instead.
     pub unsafe fn reflect_unchecked_mut<'a>(
         &self,
         entity: UnsafeEntityCell<'a>,
@@ -299,6 +309,20 @@ impl ReflectComponent {
     }
 }
 
+/// Returns true, logging a warning, if `C` is part of a relationship.
+///
+/// Relationships are kept in sync when they are inserted, so reflection never mutates them in place.
+fn refuse_relationship_mutation<C: Component>(method: &str) -> bool {
+    if C::relationship_accessor().is_none() {
+        return false;
+    }
+    warn!(
+        "Cannot call `ReflectComponent::{method}` on component {}: relationship components cannot be modified in place. Insert a new value instead.",
+        DebugName::type_name::<C>().shortname(),
+    );
+    true
+}
+
 impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
     fn create_type_data(_input: ()) -> Self {
         // TODO: Currently we panic if a component is immutable and you use
@@ -310,9 +334,10 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 });
                 entity.insert(component);
             },
-            // TODO(ALICE): DOCUMENT ON `ReflectComponent::apply`: APPLYING TO A RELATIONSHIPTARGET MUTATES ITS COLLECTION
-            // IN PLACE AND CAN DESYNC THE RELATIONSHIP; USE `apply_or_insert_mapped`/`insert`, WHICH KEEP IT IN SYNC.
             apply: |mut entity, reflected_component| {
+                if refuse_relationship_mutation::<C>("apply") {
+                    return;
+                }
                 if !C::Mutability::MUTABLE {
                     let name = DebugName::type_name::<C>();
                     let name = name.shortname();
@@ -369,6 +394,9 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
             },
             reflect: |entity| entity.get::<C>().map(|c| c as &dyn Reflect),
             reflect_mut: |entity| {
+                if refuse_relationship_mutation::<C>("reflect_mut") {
+                    return None;
+                }
                 if !C::Mutability::MUTABLE {
                     let name = DebugName::type_name::<C>();
                     let name = name.shortname();
@@ -383,6 +411,9 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 }
             },
             reflect_unchecked_mut: |entity| {
+                if refuse_relationship_mutation::<C>("reflect_unchecked_mut") {
+                    return None;
+                }
                 if !C::Mutability::MUTABLE {
                     let name = DebugName::type_name::<C>();
                     let name = name.shortname();
@@ -403,5 +434,46 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 Component::map_entities(component, &mut mapper);
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy_reflect::{CreateTypeData, PartialReflect};
+
+    use super::ReflectComponent;
+    use crate::{prelude::*, reflect::AppTypeRegistry, relationship::RelationshipTarget};
+
+    #[test]
+    fn relationships_are_never_modified_in_place() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn_empty().id();
+        let reflect_children = <ReflectComponent as CreateTypeData<Children>>::create_type_data(());
+        let reflect_child_of = <ReflectComponent as CreateTypeData<ChildOf>>::create_type_data(());
+
+        assert!(reflect_children
+            .reflect_mut(world.entity_mut(parent))
+            .is_none());
+        assert!(reflect_child_of.reflect_mut(world.entity_mut(a)).is_none());
+
+        let replacement = Children::from_collection_risky(alloc::vec![b]);
+        reflect_children.apply(world.entity_mut(parent), replacement.as_partial_reflect());
+
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[a]);
+        assert!(!world.entity(b).contains::<ChildOf>());
+
+        // Inserting through reflection keeps both sides in sync.
+        let registry = AppTypeRegistry::default();
+        registry.write().register::<Children>();
+        reflect_children.insert(
+            &mut world.entity_mut(parent),
+            replacement.as_partial_reflect(),
+            &registry.read(),
+        );
+        assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b]);
+        assert!(!world.entity(a).contains::<ChildOf>());
+        assert_eq!(world.entity(b).get::<ChildOf>().unwrap().parent(), parent);
     }
 }

@@ -342,11 +342,17 @@ fn write_field_edit(world: &mut World, edit: &FieldEdit) {
         return;
     }
     let id = world.components().get_id(registration.type_id());
-    let mutable = id
-        .and_then(|id| world.components().get_info(id))
-        .map(ComponentInfo::mutable);
+    let info = id.and_then(|id| world.components().get_info(id));
+    let mutable = info.map(ComponentInfo::mutable);
     if mutable == Some(false) {
         warn!("`{}` is immutable and cannot be edited", edit.component);
+        return;
+    }
+    if info.is_some_and(|info| info.relationship_accessor().is_some()) {
+        warn!(
+            "`{}` is part of a relationship and cannot be edited in place",
+            edit.component
+        );
         return;
     }
 
