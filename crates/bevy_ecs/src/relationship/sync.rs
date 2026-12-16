@@ -220,6 +220,44 @@ impl<'a> RelatedChanges<'a> {
         }
     }
 
+    /// Records `source` pointing its relationship `id` at `target` in place, keeping its other data.
+    ///
+    /// Does nothing if `source` has no such relationship, or it already points at `target`.
+    /// `target` must be valid: see [`invalid_target`].
+    pub(crate) fn retarget(
+        &mut self,
+        world: &World,
+        source: Entity,
+        id: ComponentId,
+        target: Entity,
+    ) {
+        let Some(&RelationshipAccessor::Relationship {
+            entity_field_offset,
+            ..
+        }) = world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        else {
+            return;
+        };
+        let Some(value) = world.get_by_id(source, id) else {
+            return;
+        };
+        // SAFETY: `value` is the relationship, whose `Entity` field is at `entity_field_offset`.
+        let previous = unsafe { *value.byte_add(entity_field_offset).deref::<Entity>() };
+        if previous == target {
+            return;
+        }
+        self.retargets.push(Retarget {
+            source,
+            id,
+            offset: entity_field_offset,
+            target,
+        });
+        self.relate(world, source, id, Some(previous), Some(target));
+    }
+
     /// Records `entity` losing its component `id`, if it is part of a relationship:
     /// a relationship's target stops listing `entity`, and a relationship target's sources lose their relationship.
     pub(crate) fn unrelate(&mut self, world: &World, entity: Entity, id: ComponentId) {
@@ -348,11 +386,6 @@ impl<'a> RelatedChanges<'a> {
     /// Triggers [`Discard`](crate::lifecycle::Discard) and [`Remove`](crate::lifecycle::Remove)
     /// for the components other entities lose or replace.
     pub(crate) fn trigger_before(&self, world: &mut World, caller: MaybeLocation) {
-        for &(entity, id) in &self.removes {
-            if let Some(remover) = remover(world, entity, id) {
-                remover.trigger_before_remove(entity, caller);
-            }
-        }
         for retarget in &self.retargets {
             if let Some((inserter, ..)) = inserter(world, retarget.source, retarget.id) {
                 inserter.trigger_before_insert(
@@ -361,6 +394,11 @@ impl<'a> RelatedChanges<'a> {
                     caller,
                     RelationshipHookMode::Skip,
                 );
+            }
+        }
+        for &(entity, id) in &self.removes {
+            if let Some(remover) = remover(world, entity, id) {
+                remover.trigger_before_remove(entity, caller);
             }
         }
     }

@@ -17,8 +17,8 @@ use crate::{
     },
     relationship::{
         sync::{
-            linked_subtree, relate_inserted, reset_bundle_values, take_bundle_values, BundleValues,
-            RelatedChanges,
+            invalid_target, linked_subtree, relate_inserted, reset_bundle_values,
+            take_bundle_values, BundleValues, RelatedChanges,
         },
         RelationshipHookMode,
     },
@@ -1142,6 +1142,29 @@ impl<'w> EntityWorldMut<'w> {
         // - `bundle` points to the same `B` that `BundleInsert::insert` was called on.
         unsafe { T::apply_effect(bundle, self) };
         self
+    }
+
+    /// Points this entity's relationship `id` at `target` in place, keeping its other data, with both sides kept in sync.
+    ///
+    /// Does nothing if the entity has no such relationship. If `target` does not exist, or is this entity
+    /// and the relationship does not allow that, nothing changes and a warning is logged.
+    pub(crate) fn retarget_relationship(
+        &mut self,
+        id: ComponentId,
+        target: Entity,
+        caller: MaybeLocation,
+    ) {
+        self.assert_not_despawned();
+        if invalid_target(self.world, self.entity, id, target, caller) {
+            return;
+        }
+        let mut changes = RelatedChanges::default();
+        changes.retarget(self.world, self.entity, id, target);
+        changes.trigger_before(self.world, caller);
+        let written = changes.write(self.world, caller);
+        RelatedChanges::trigger_after(self.world, &written, caller);
+        self.world.flush();
+        self.update_location();
     }
 
     /// Returns true if inserting the bundle `bundle_id` with `relationship_hook_mode` keeps relationships in sync natively.

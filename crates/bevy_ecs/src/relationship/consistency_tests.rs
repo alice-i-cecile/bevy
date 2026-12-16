@@ -339,3 +339,26 @@ fn move_relationship() {
     assert_consistent(&mut world, &log);
     assert_eq!(&**world.get::<Children>(parent).unwrap(), &[b]);
 }
+
+#[test]
+fn related_methods() {
+    let (mut world, log) = watched_world();
+    let [parent, other, a, b, c, d] = core::array::from_fn(|_| world.spawn_empty().id());
+    world.entity_mut(other).add_children(&[d]);
+    world.entity_mut(parent).add_children(&[a, b]);
+    world.entity_mut(parent).insert_children(0, &[c, d]);
+    assert_eq!(&**world.get::<Children>(parent).unwrap(), &[c, d, a, b]);
+    world.entity_mut(parent).replace_children(&[b, a]);
+    assert_eq!(&**world.get::<Children>(parent).unwrap(), &[b, a]);
+    world
+        .entity_mut(parent)
+        .replace_children_with_difference(&[a], &[b, c], &[c]);
+    assert_eq!(&**world.get::<Children>(parent).unwrap(), &[b, c]);
+    world.entity_mut(parent).detach_children(&[b]);
+    world.entity_mut(parent).detach_all_children();
+    world.entity_mut(other).add_children(&[a, b]);
+    world.entity_mut(other).despawn_children();
+    assert_consistent(&mut world, &log);
+    assert!(!world.entity(parent).contains::<Children>());
+    assert!(world.get_entity(a).is_err() && world.get_entity(b).is_err());
+}
