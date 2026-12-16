@@ -2,7 +2,9 @@ use alloc::{format, vec::Vec};
 use core::any::TypeId;
 
 use bevy_platform::hash::FixedHasher;
-use bevy_ptr::move_as_ptr;
+use bevy_ptr::OwningPtr;
+use bumpalo::Bump;
+use core::ptr::NonNull;
 use indexmap::IndexMap;
 use log::warn;
 
@@ -10,13 +12,13 @@ use crate::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId, ARCHETYPE_CREATED},
     bundle::{Bundle, BundleId, BundleInserter, BundleRemover, InsertMode, NoBundleEffect},
     change_detection::{DetectChangesMut, MaybeLocation},
-    component::ComponentId,
+    component::{ComponentId, StorageType},
     entity::{Entity, EntityHashSet},
     event::GlobalTrigger,
     relationship::RelationshipAccessor,
     world::{
         changeset::{Alongside, Changeset},
-        DeferredWorld, World,
+        write_dynamic_bundle, DeferredWorld, World,
     },
 };
 
@@ -70,16 +72,19 @@ enum SourceChange {
 /// Changes to the relationship component `id` of many sources, applied alongside a [`Changeset`] for their targets.
 ///
 /// Each source must be changed at most once, and not by the changeset.
-/// Inserting `B` must only insert `id`, without required components.
-pub(crate) struct SourceBatch<B: Bundle> {
+/// `id` must have no required components.
+pub(crate) struct SourceBatch {
     id: ComponentId,
     entity_field_offset: usize,
-    insert_bundle: BundleId,
+    storage_type: StorageType,
+    drop: Option<unsafe fn(OwningPtr<'_>)>,
+    insert_bundle: Option<BundleId>,
     insert_mode: InsertMode,
     remove_bundle: Option<BundleId>,
     changes: Vec<SourceChange>,
-    /// The value of each [`SourceChange::Insert`], in order.
-    values: Vec<B>,
+    /// The value of each [`SourceChange::Insert`], in order, owned and stored in `alloc`.
+    values: Vec<NonNull<u8>>,
+    alloc: Bump,
     /// Archetypes created while planning, reported before the changeset's.
     created: Vec<ArchetypeId>,
     /// The archetypes of the last insertion and removal, as consecutive sources usually share them.
@@ -251,18 +256,14 @@ pub(crate) fn insert_relationship_batch<B: Bundle<Effect: NoBundleEffect>>(
         }
     }
 
-    let mut sources = SourceBatch::new(
-        id,
-        entity_field_offset,
-        bundle_id,
-        insert_mode,
-        kept.len(),
-        caller,
-    );
+    let mut sources = SourceBatch::new(world, id, insert_mode, kept.len(), caller);
     let mut kept = kept.into_iter().peekable();
     for (index, (entity, value)) in batch.into_iter().enumerate() {
         if kept.next_if_eq(&index).is_some() {
-            sources.insert(world, entity, value);
+            // SAFETY: `B` is the component `id`.
+            OwningPtr::make(value, |value| unsafe {
+                sources.insert(world, entity, value);
+            });
         }
     }
     // Every target exists.
@@ -272,26 +273,34 @@ pub(crate) fn insert_relationship_batch<B: Bundle<Effect: NoBundleEffect>>(
     RelationshipBatch::Applied { missing }
 }
 
-impl<B: Bundle> SourceBatch<B> {
-    /// Creates an empty batch for the relationship `id`, whose `Entity` field is at `entity_field_offset`.
-    ///
-    /// Values are inserted with `insert_bundle`, the bundle of `B`.
+impl SourceBatch {
+    /// Creates an empty batch for the relationship component `id`.
     pub(crate) fn new(
+        world: &World,
         id: ComponentId,
-        entity_field_offset: usize,
-        insert_bundle: BundleId,
         insert_mode: InsertMode,
         capacity: usize,
         caller: MaybeLocation,
     ) -> Self {
+        let info = world.components().get_info(id).unwrap();
+        let Some(&RelationshipAccessor::Relationship {
+            entity_field_offset,
+            ..
+        }) = info.relationship_accessor()
+        else {
+            panic!("{id:?} is not a relationship");
+        };
         Self {
             id,
             entity_field_offset,
-            insert_bundle,
+            storage_type: info.storage_type(),
+            drop: info.drop(),
+            insert_bundle: None,
             insert_mode,
             remove_bundle: None,
             changes: Vec::with_capacity(capacity),
             values: Vec::new(),
+            alloc: Bump::new(),
             created: Vec::new(),
             last_insert: None,
             last_remove: None,
@@ -300,17 +309,32 @@ impl<B: Bundle> SourceBatch<B> {
     }
 
     /// Inserts `value` on `entity`, which must exist.
-    pub(crate) fn insert(&mut self, world: &mut World, entity: Entity, value: B) {
+    ///
+    /// # Safety
+    /// `value` must be a value of the relationship component.
+    pub(crate) unsafe fn insert(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        value: OwningPtr<'_>,
+    ) {
         let change_tick = world.change_tick();
         let old = world.entities().get_spawned(entity).unwrap().archetype_id;
         let new = match self.last_insert {
             Some((from, to)) if from == old => to,
             _ => {
-                // SAFETY: `insert_bundle` is registered, and `old` is a valid archetype.
+                let bundle_id = *self.insert_bundle.get_or_insert_with(|| {
+                    world.bundles.init_dynamic_info(
+                        &mut world.storages,
+                        &world.components,
+                        &[self.id],
+                    )
+                });
+                // SAFETY: `bundle_id` was initialized above, and `old` is a valid archetype.
                 let (new, is_new) = unsafe {
                     world
                         .bundles
-                        .get_unchecked(self.insert_bundle)
+                        .get_unchecked(bundle_id)
                         .insert_bundle_into_archetype(
                             &mut world.archetypes,
                             &mut world.storages,
@@ -327,8 +351,13 @@ impl<B: Bundle> SourceBatch<B> {
                 new
             }
         };
+        // SAFETY: `id` is registered.
+        let layout = unsafe { world.components().get_info_unchecked(self.id) }.layout();
+        let ptr = self.alloc.alloc_layout(layout);
+        // SAFETY: `value` is valid for `layout`, and `ptr` was just allocated with it.
+        unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), ptr.as_ptr(), layout.size()) };
         self.changes.push(SourceChange::Insert { entity, old, new });
-        self.values.push(value);
+        self.values.push(ptr);
     }
 
     /// Removes the relationship from `entity`.
@@ -417,7 +446,7 @@ impl<B: Bundle> SourceBatch<B> {
     }
 }
 
-impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
+impl Alongside for SourceBatch {
     fn trigger_created(&mut self, world: &mut World) {
         let mut deferred = DeferredWorld::from(world);
         for archetype in self.created.drain(..) {
@@ -503,8 +532,8 @@ impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
             }
         }
 
-        // Values are moved out one by one: if writing panics, the rest are dropped.
-        let mut values = self.values.drain(..);
+        // Ownership of each value moves into the world: if writing panics, the rest leak instead of being dropped twice.
+        let mut values = core::mem::take(&mut self.values).into_iter();
         let mut inserts = self
             .changes
             .iter()
@@ -514,24 +543,34 @@ impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
             })
             .peekable();
         while let Some(&(_, from)) = inserts.peek() {
-            // SAFETY: `insert_bundle` is registered, and `from` is valid.
+            let bundle_id = self
+                .insert_bundle
+                .expect("initialized when planning an insertion");
+            // SAFETY: `bundle_id` is registered, and `from` is valid.
             // Every archetype was created while planning, so writing does not invalidate the inserter.
-            let mut inserter = unsafe {
-                BundleInserter::new_with_id(world, from, self.insert_bundle, change_tick)
-            };
+            let mut inserter =
+                unsafe { BundleInserter::new_with_id(world, from, bundle_id, change_tick) };
             while let Some((entity, _)) = inserts.next_if(|&(_, old)| old == from) {
                 let value = values.next().unwrap();
                 // Earlier writes may have moved this entity within its table.
                 let location = inserter.entities().get_spawned(entity).unwrap();
-                move_as_ptr!(value);
                 // Planning assumed each source is changed once, from the archetype it was in.
                 assert_eq!(location.archetype_id, from);
-                // SAFETY: `location` is the entity's current location in `from`, `value` is the bundle,
-                // and `B::Effect: NoBundleEffect`.
-                unsafe { inserter.write(entity, location, value, self.insert_mode, self.caller) };
+                // SAFETY: `location` is the entity's current location in `from`, and `value` owns a value of
+                // `id`, the bundle's only component, stored as `storage_type`.
+                unsafe {
+                    write_dynamic_bundle(
+                        &mut inserter,
+                        entity,
+                        location,
+                        core::iter::once(OwningPtr::new(value)),
+                        core::iter::once(self.storage_type),
+                        self.insert_mode,
+                        self.caller,
+                    );
+                }
             }
         }
-        drop(values);
 
         for change in &self.changes {
             if let SourceChange::Retarget { entity, target, .. } = *change {
@@ -578,5 +617,16 @@ impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
                 unsafe { deferred.trigger_on_insert(Some(old), new, entity, &[id], caller) };
             }
         });
+    }
+}
+
+impl Drop for SourceBatch {
+    fn drop(&mut self) {
+        if let Some(drop) = self.drop {
+            for value in self.values.drain(..) {
+                // SAFETY: `value` owns a value of `id`, which `drop` was registered for.
+                unsafe { drop(OwningPtr::new(value)) };
+            }
+        }
     }
 }

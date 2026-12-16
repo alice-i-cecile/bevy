@@ -2,6 +2,7 @@
 
 use alloc::format;
 use alloc::{boxed::Box, vec::Vec};
+use bevy_ptr::OwningPtr;
 use bevy_utils::prelude::DebugName;
 use log::warn;
 use thiserror::Error;
@@ -12,7 +13,7 @@ use crate::{
     entity::{hash_set::EntityHashSet, index_map::EntityIndexMap, Entity},
     relationship::{
         batch::{batching_allowed, SourceBatch},
-        Relationship, RelationshipAccessor, RelationshipSourceCollection, RelationshipTarget,
+        Relationship, RelationshipSourceCollection, RelationshipTarget,
     },
     world::{changeset::Changeset, World},
 };
@@ -176,20 +177,9 @@ impl World {
         };
         let mut source_batch =
             (batching_allowed() && only_relationship && !entangled()).then(|| {
-                let Some(&RelationshipAccessor::Relationship {
-                    entity_field_offset,
-                    ..
-                }) = self
-                    .components()
-                    .get_info(relationship)
-                    .and_then(|info| info.relationship_accessor())
-                else {
-                    unreachable!("`R` is a relationship");
-                };
-                SourceBatch::<R>::new(
+                SourceBatch::new(
+                    self,
                     relationship,
-                    entity_field_offset,
-                    bundle_id,
                     InsertMode::Replace,
                     source_edits.len(),
                     caller,
@@ -205,7 +195,10 @@ impl World {
                 (Some(batch), SourceEdit::Remove) => batch.remove(self, source),
                 (Some(batch), SourceEdit::Retarget) => batch.retarget(self, source, target),
                 (Some(batch), SourceEdit::Insert) => {
-                    batch.insert(self, source, <R as Relationship>::from(target));
+                    OwningPtr::make(<R as Relationship>::from(target), |value| {
+                        // SAFETY: `value` is an `R`.
+                        unsafe { batch.insert(self, source, value) };
+                    });
                 }
                 (None, SourceEdit::Remove) => changes.remove_by_id(source, relationship),
                 (None, SourceEdit::Retarget) => {
