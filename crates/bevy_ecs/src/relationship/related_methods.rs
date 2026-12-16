@@ -1,7 +1,7 @@
 use crate::{
     bundle::Bundle,
     change_detection::MaybeLocation,
-    entity::{Entity, EntityIndexSet},
+    entity::Entity,
     prelude::Children,
     relationship::{Relationship, RelationshipSourceCollection, RelationshipTarget},
     system::{Commands, EntityCommands},
@@ -137,24 +137,13 @@ impl<'w> EntityWorldMut<'w> {
             return self;
         }
 
-        let existing_relations: EntityIndexSet = self
-            .get::<R::RelationshipTarget>()
-            .map(|existing| existing.iter().collect())
-            .unwrap_or_default();
-        let final_relations = EntityIndexSet::from_iter(related.iter().copied());
-
-        let id = self.id();
-        self.world_scope(|world| {
-            // New sources are related first, so that the target is never left empty and keeps its other data.
-            for &related in final_relations.difference(&existing_relations) {
-                world.entity_mut(related).relate_to::<R>(id);
-            }
-            for &related in existing_relations.difference(&final_relations) {
-                world.entity_mut(related).remove::<R>();
-            }
-        });
-        self.order_related::<R>(&final_relations);
-
+        let Some(id) = self.world().component_id::<R::RelationshipTarget>() else {
+            return self.add_related::<R>(related);
+        };
+        if !self.contains_id(id) {
+            return self.add_related::<R>(related);
+        }
+        self.set_relationship_sources(id, related, MaybeLocation::caller());
         self
     }
 
@@ -220,29 +209,9 @@ impl<'w> EntityWorldMut<'w> {
             assert_eq!(newly_related_entities, entities_to_relate, "`entities_to_relate` ({entities_to_relate:?}) didn't contain all entities that would end up related");
         };
 
-        if !self.contains::<R::RelationshipTarget>() {
-            return self.add_related::<R>(entities_to_relate);
-        }
-
-        let this = self.id();
-        self.world_scope(|world| {
-            // New sources are related first, so that the target is never left empty and keeps its other data.
-            for &new_relation in newly_related_entities {
-                world.entity_mut(new_relation).relate_to::<R>(this);
-            }
-            for &unrelate in entities_to_unrelate {
-                let mut unrelate = world.entity_mut(unrelate);
-                if unrelate
-                    .get::<R>()
-                    .is_some_and(|relationship| relationship.get() == this)
-                {
-                    unrelate.remove::<R>();
-                }
-            }
-        });
-        self.order_related::<R>(entities_to_relate);
-
-        self
+        // The difference is only checked in debug builds: replacing sets the same sources.
+        let _ = (entities_to_unrelate, newly_related_entities);
+        self.replace_related::<R>(entities_to_relate)
     }
 
     /// Relates the given entity to this with the relation `R`.
@@ -340,27 +309,6 @@ impl<'w> EntityWorldMut<'w> {
         } else {
             self.insert(R::from(target));
         }
-    }
-
-    /// Orders this entity's sources of `R` as they appear in `order`, after any that `order` does not list.
-    fn order_related<'a, R: Relationship>(&mut self, order: impl IntoIterator<Item = &'a Entity>) {
-        let Some(mut target) = self.get_mut::<R::RelationshipTarget>() else {
-            return;
-        };
-        let listed: EntityIndexSet = target.iter().collect();
-        let ordered: EntityIndexSet = order
-            .into_iter()
-            .copied()
-            .filter(|entity| listed.contains(entity))
-            .collect();
-        let collection = target.collection_mut_risky();
-        collection.clear();
-        collection.extend_from_iter(
-            listed
-                .difference(&ordered)
-                .copied()
-                .chain(ordered.iter().copied()),
-        );
     }
 }
 

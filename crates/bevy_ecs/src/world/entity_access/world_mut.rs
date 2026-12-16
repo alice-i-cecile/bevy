@@ -15,9 +15,12 @@ use crate::{
         has_conflicts, QueryAccessError, ReadOnlyQueryData, ReleaseStateQueryData,
         SingleEntityQueryData,
     },
-    relationship::sync::{
-        construct_required_relationships, invalid_target, linked_subtree, relate_inserted,
-        reset_bundle_values, take_bundle_values, BundleValues, RelatedChanges,
+    relationship::{
+        sync::{
+            construct_required_relationships, invalid_target, linked_subtree, relate_inserted,
+            reset_bundle_values, take_bundle_values, valid_sources, BundleValues, RelatedChanges,
+        },
+        RelationshipAccessor,
     },
     resource::{Resource, ResourceEntities},
     storage::{SparseSets, Table},
@@ -1112,6 +1115,73 @@ impl<'w> EntityWorldMut<'w> {
         changes.retarget(self.world, self.entity, id, target);
         changes.trigger_before(self.world, caller);
         let written = changes.write(self.world, caller);
+        RelatedChanges::trigger_after(self.world, &written, caller);
+        self.world.flush();
+        self.update_location();
+    }
+
+    /// Sets the sources this entity's relationship target `id` lists to `sources`, in order, keeping its other data,
+    /// with both sides kept in sync: listed sources point at this entity, keeping their other data,
+    /// and sources it no longer lists lose their relationship.
+    ///
+    /// This replaces the relationship target as far as lifecycle events are concerned.
+    /// Does nothing if the entity has no such component. Sources that cannot be listed are dropped with a warning.
+    pub(crate) fn set_relationship_sources(
+        &mut self,
+        id: ComponentId,
+        sources: &[Entity],
+        caller: MaybeLocation,
+    ) {
+        let location = self.location();
+        let entity = self.entity;
+        let world: &World = self.world;
+        let Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) = world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        else {
+            return;
+        };
+        let Some(current) = world.get_by_id(entity, id) else {
+            return;
+        };
+        let mut previous = Vec::new();
+        // SAFETY: `current` is the component `id`, which `ops` were registered for.
+        unsafe { (ops.for_each)(current, &mut |source| previous.push(source)) };
+        let mut sources = valid_sources(world, entity, id, sources, caller);
+        if ops.single && sources.len() > 1 {
+            sources.drain(..sources.len() - 1);
+        }
+        let mut changes = RelatedChanges::default();
+        changes.set_sources(world, entity, id, &previous, &sources);
+
+        let bundle = self.world.bundles.init_component_info(
+            &mut self.world.storages,
+            &self.world.components,
+            id,
+        );
+        let change_tick = self.world.change_tick();
+        // SAFETY: `bundle` was just initialized, and the archetype is valid, since this entity is in it.
+        let inserter = unsafe {
+            BundleInserter::new_with_id(self.world, location.archetype_id, bundle, change_tick)
+        };
+        inserter.trigger_before_insert(entity, InsertMode::Replace, caller);
+        changes.trigger_before(self.world, caller);
+        if let Ok(mut listed) = self.world.entity_mut(entity).get_mut_by_id(id) {
+            // SAFETY: `listed` is the component `id`, which `ops` were registered for.
+            unsafe {
+                (ops.clear)(listed.as_mut());
+                for &source in &sources {
+                    (ops.add)(listed.as_mut(), source);
+                }
+            }
+        }
+        let written = changes.write(self.world, caller);
+        // SAFETY: As above; this only triggers the replacement.
+        let inserter = unsafe {
+            BundleInserter::new_with_id(self.world, location.archetype_id, bundle, change_tick)
+        };
+        inserter.trigger_after_insert(entity, InsertMode::Replace, caller);
         RelatedChanges::trigger_after(self.world, &written, caller);
         self.world.flush();
         self.update_location();
