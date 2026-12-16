@@ -375,6 +375,9 @@ bitflags::bitflags! {
         const ON_DISCARD_OBSERVER = (1 << 7);
         const ON_REMOVE_OBSERVER = (1 << 8);
         const ON_DESPAWN_OBSERVER = (1 << 9);
+        const RELATIONSHIP = (1 << 10);
+        const RELATIONSHIP_TARGET = (1 << 11);
+        const LINKED_RELATIONSHIP_TARGET = (1 << 12);
     }
 }
 

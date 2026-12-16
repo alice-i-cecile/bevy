@@ -28,7 +28,7 @@ pub use identifier::WorldId;
 pub use spawn_batch::*;
 
 use crate::{
-    archetype::{ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
+    archetype::{ArchetypeCreated, ArchetypeFlags, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
     bundle::{
         Bundle, BundleId, BundleInfo, BundleInserter, BundleSpawner, Bundles, DynamicBundle,
         InsertMode, NoBundleEffect,
@@ -614,8 +614,11 @@ impl World {
         &mut self,
         descriptor: ComponentDescriptor,
     ) -> ComponentId {
-        self.components_registrator()
-            .register_component_with_descriptor(descriptor)
+        let id = self
+            .components_registrator()
+            .register_component_with_descriptor(descriptor);
+        self.refresh_relationship_flags();
+        id
     }
 
     /// Registers a new [`Resource`] type and returns the [`ComponentId`] created for it.
@@ -3270,7 +3273,30 @@ impl World {
     #[track_caller]
     pub fn flush(&mut self) {
         self.flush_components();
+        self.refresh_relationship_flags();
         self.flush_commands();
+    }
+
+    /// Marks existing archetypes containing components that became part of a complete relationship.
+    ///
+    /// Relationships between typed components are complete as soon as either is registered,
+    /// but dynamic ones are only complete once both sides are registered.
+    #[inline]
+    pub(crate) fn refresh_relationship_flags(&mut self) {
+        if !self.components.completed_relationships.is_empty() {
+            self.refresh_completed_relationship_flags();
+        }
+    }
+
+    #[cold]
+    fn refresh_completed_relationship_flags(&mut self) {
+        for id in core::mem::take(&mut self.components.completed_relationships) {
+            let mut flags = ArchetypeFlags::empty();
+            if let Some(info) = self.components.get_info(id) {
+                info.update_archetype_flags(&mut flags);
+            }
+            self.archetypes.update_flags(id, flags, true);
+        }
     }
 
     /// Increments the world's current change tick and returns the old value.

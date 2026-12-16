@@ -129,6 +129,18 @@ impl ComponentInfo {
         if self.hooks().on_despawn.is_some() {
             flags.insert(ArchetypeFlags::ON_DESPAWN_HOOK);
         }
+        match self.relationship_accessor() {
+            Some(RelationshipAccessor::Relationship { .. }) => {
+                flags.insert(ArchetypeFlags::RELATIONSHIP);
+            }
+            Some(accessor) => {
+                flags.insert(ArchetypeFlags::RELATIONSHIP_TARGET);
+                if accessor.linked_spawn() {
+                    flags.insert(ArchetypeFlags::LINKED_RELATIONSHIP_TARGET);
+                }
+            }
+            None => {}
+        }
     }
 
     /// Provides a reference to the collection of hooks associated with this [`Component`]
@@ -236,7 +248,7 @@ pub struct ComponentDescriptor {
     mutable: bool,
     summary_tick: bool,
     clone_behavior: ComponentCloneBehavior,
-    relationship_accessor: MaybeRelationshipAccessor,
+    pub(super) relationship_accessor: MaybeRelationshipAccessor,
 }
 
 // We need to ignore the `drop` field in our `Debug` impl
@@ -294,12 +306,14 @@ impl ComponentDescriptor {
     ///
     /// # Panics
     ///
-    /// Panics if `layout` does not have a `size()` that is a multiple of its `alignment()`.
+    /// Panics if `layout` does not have a `size()` that is a multiple of its `alignment()`,
+    /// or if `relationship_accessor` describes a relationship target and `mutable` is false.
     ///
     /// # Safety
     /// - the `drop` fn must be usable on a pointer with a value of the layout `layout`
     /// - the component type must be safe to access from any thread (Send + Sync in rust terms)
-    /// - `relationship_accessor` must be valid for this component type if not `None`
+    /// - `relationship_accessor` must be valid for this component type if not `None`:
+    ///   see [`RelationshipAccessorInitializer`] for what that requires
     pub unsafe fn new_with_layout(
         name: impl Into<Cow<'static, str>>,
         storage_type: StorageType,
@@ -318,6 +332,14 @@ impl ComponentDescriptor {
         assert!(
             !summary_tick || matches!(storage_type, StorageType::Table),
             "Summary ticks are only supported for table components"
+        );
+        assert!(
+            mutable
+                || !matches!(
+                    relationship_accessor,
+                    Some(RelationshipAccessorInitializer::RelationshipTarget { .. })
+                ),
+            "Relationship targets must be mutable, so that their sources can be kept in sync"
         );
 
         Self {
@@ -395,6 +417,8 @@ pub struct Components {
     pub(super) indices: TypeIdHashMap<ComponentId>,
     // This is kept internal and local to verify that no deadlocks can occur.
     pub(super) queued: bevy_platform::sync::RwLock<QueuedComponents>,
+    /// Components that became part of a complete relationship since archetype flags were last refreshed.
+    pub(crate) completed_relationships: Vec<ComponentId>,
 }
 
 impl Components {
