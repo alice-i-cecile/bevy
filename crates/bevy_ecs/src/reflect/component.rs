@@ -63,7 +63,7 @@ use crate::{
     component::{ComponentId, ComponentMutability},
     entity::{Entity, EntityMapper},
     prelude::Component,
-    relationship::RelationshipHookMode,
+    relationship::{is_relationship, warn_relationship_mutation_refused, RelationshipHookMode},
     world::{
         unsafe_world_cell::UnsafeEntityCell, EntityMut, EntityWorldMut, FilteredEntityMut,
         FilteredEntityRef, World,
@@ -106,6 +106,8 @@ pub struct ReflectComponentFns {
     pub insert: fn(&mut EntityWorldMut, &dyn PartialReflect, &TypeRegistry),
     /// Function pointer implementing [`ReflectComponent::apply()`].
     pub apply: fn(EntityMut, &dyn PartialReflect),
+    /// Function pointer implementing [`ReflectComponent::modify()`].
+    pub modify: fn(&mut EntityWorldMut, &mut dyn FnMut(&mut dyn Reflect)),
     /// Function pointer implementing [`ReflectComponent::apply_or_insert_mapped()`].
     pub apply_or_insert_mapped: fn(
         &mut EntityWorldMut,
@@ -161,6 +163,8 @@ impl ReflectComponent {
 
     /// Uses reflection to set the value of this [`Component`] type in the entity to the given value.
     ///
+    /// [`Relationship`](crate::relationship::Relationship) components are left unchanged, with a warning.
+    ///
     /// # Panics
     ///
     /// Panics if there is no [`Component`] of the given type.
@@ -170,11 +174,36 @@ impl ReflectComponent {
         (self.0.apply)(entity.into(), component);
     }
 
-    /// Uses reflection to set the value of this [`Component`] type in the entity to the given value or insert a new one if it does not exist.
+    /// Runs `f` on this [`Component`] type in the entity like [`EntityWorldMut::modify_component`],
+    /// returning the result if the component was present.
+    ///
+    /// Unlike [`apply`](Self::apply) and [`reflect_mut`](Self::reflect_mut), this works on immutable
+    /// components, and triggers the `Discard` and `Insert` hooks and observers.
+    /// [`Relationship`](crate::relationship::Relationship) components are refused with a warning,
+    /// returning `None`.
     ///
     /// # Panics
     ///
-    /// Panics if [`Component`] is immutable.
+    /// Panics if the entity has been despawned while `entity` is still alive.
+    pub fn modify<R>(
+        &self,
+        entity: &mut EntityWorldMut,
+        f: impl FnOnce(&mut dyn Reflect) -> R,
+    ) -> Option<R> {
+        let mut f = Some(f);
+        let mut result = None;
+        (self.0.modify)(entity, &mut |component| {
+            if let Some(f) = f.take() {
+                result = Some(f(component));
+            }
+        });
+        result
+    }
+
+    /// Uses reflection to set the value of this [`Component`] type in the entity to the given value or insert a new one if it does not exist.
+    ///
+    /// Immutable and [`Relationship`](crate::relationship::Relationship) components are always
+    /// inserted, replacing any existing value.
     pub fn apply_or_insert_mapped(
         &self,
         entity: &mut EntityWorldMut,
@@ -211,6 +240,9 @@ impl ReflectComponent {
 
     /// Gets the value of this [`Component`] type from the entity as a mutable reflected reference.
     ///
+    /// Returns `None`, with a warning, for [`Relationship`](crate::relationship::Relationship)
+    /// components. Use [`modify`](Self::modify) or [`insert`](Self::insert) for those instead.
+    ///
     /// # Panics
     ///
     /// Panics if [`Component`] is immutable.
@@ -221,6 +253,12 @@ impl ReflectComponent {
         (self.0.reflect_mut)(entity.into())
     }
 
+    /// Gets the value of this [`Component`] type from the entity as a mutable reflected reference,
+    /// without checking access.
+    ///
+    /// Returns `None`, with a warning, for [`Relationship`](crate::relationship::Relationship)
+    /// components, like [`reflect_mut`](Self::reflect_mut).
+    ///
     /// # Safety
     /// This method does not prevent you from having two mutable pointers to the same data,
     /// violating Rust's aliasing rules. To avoid this:
@@ -306,6 +344,13 @@ impl ReflectComponent {
     }
 }
 
+/// Warns that mutating the relationship `C` in place was refused, if `entity` has it.
+fn warn_if_contains<C: Component>(entity: Entity, contains: bool) {
+    if contains {
+        warn_relationship_mutation_refused(DebugName::type_name::<C>(), entity, None);
+    }
+}
+
 impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
     fn create_type_data(_input: ()) -> Self {
         // TODO: Currently we panic if a component is immutable and you use
@@ -318,6 +363,10 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 entity.insert(component);
             },
             apply: |mut entity, reflected_component| {
+                if is_relationship::<C>() {
+                    warn_if_contains::<C>(entity.id(), entity.contains::<C>());
+                    return;
+                }
                 if !C::Mutability::MUTABLE {
                     let name = DebugName::type_name::<C>();
                     let name = name.shortname();
@@ -328,12 +377,21 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 let mut component = unsafe { entity.get_mut_assume_mutable::<C>() }.unwrap();
                 component.apply(reflected_component);
             },
+            modify: |entity, f| {
+                // Refused here, as `modify_component` would report this closure as the caller.
+                if is_relationship::<C>() {
+                    warn_if_contains::<C>(entity.id(), entity.contains::<C>());
+                    return;
+                }
+                entity.modify_component::<C, _>(|component| f(component));
+            },
             apply_or_insert_mapped: |entity,
                                      reflected_component,
                                      registry,
                                      mut mapper,
                                      relationship_hook_mode| {
-                if C::Mutability::MUTABLE {
+                // Relationships are reinserted, so that their targets stay in sync.
+                if C::Mutability::MUTABLE && !is_relationship::<C>() {
                     // SAFETY: guard ensures `C` is a mutable component
                     if let Some(mut component) = unsafe { entity.get_mut_assume_mutable::<C>() } {
                         component.apply(reflected_component.as_partial_reflect());
@@ -373,6 +431,10 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
             },
             reflect: |entity| entity.get::<C>().map(|c| c as &dyn Reflect),
             reflect_mut: |entity| {
+                if is_relationship::<C>() {
+                    warn_if_contains::<C>(entity.id(), entity.contains::<C>());
+                    return None;
+                }
                 if !C::Mutability::MUTABLE {
                     let name = DebugName::type_name::<C>();
                     let name = name.shortname();
@@ -387,6 +449,10 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 }
             },
             reflect_unchecked_mut: |entity| {
+                if is_relationship::<C>() {
+                    warn_if_contains::<C>(entity.id(), entity.contains::<C>());
+                    return None;
+                }
                 if !C::Mutability::MUTABLE {
                     let name = DebugName::type_name::<C>();
                     let name = name.shortname();
@@ -407,5 +473,79 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 Component::map_entities(component, &mut mapper);
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        component::Component,
+        hierarchy::{ChildOf, Children},
+        lifecycle::{Discard, Insert},
+        observer::On,
+        prelude::ReflectComponent,
+        resource::Resource,
+        system::ResMut,
+        world::World,
+    };
+    use bevy_reflect::{Reflect, TypeRegistry};
+
+    #[test]
+    fn reflect_mutation_refuses_relationships() {
+        let mut registry = TypeRegistry::default();
+        registry.register::<ChildOf>();
+        let reflect_component = registry
+            .get_type_data::<ReflectComponent>(core::any::TypeId::of::<ChildOf>())
+            .unwrap();
+
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(a)).id();
+
+        assert!(reflect_component
+            .reflect_mut(world.entity_mut(child))
+            .is_none());
+        reflect_component.apply(world.entity_mut(child), &ChildOf(b));
+
+        assert_eq!(world.get::<ChildOf>(child), Some(&ChildOf(a)));
+        assert_eq!(&**world.get::<Children>(a).unwrap(), &[child]);
+        assert!(world.get::<Children>(b).is_none());
+    }
+
+    #[test]
+    fn reflect_modify_triggers_observers() {
+        #[derive(Component, Reflect, PartialEq, Debug)]
+        #[reflect(Component)]
+        #[component(immutable)]
+        struct Foo(u32);
+
+        #[derive(Resource, Default)]
+        struct Counts {
+            discard: u32,
+            insert: u32,
+        }
+
+        let mut registry = TypeRegistry::default();
+        registry.register::<Foo>();
+        let reflect_component = registry
+            .get_type_data::<ReflectComponent>(core::any::TypeId::of::<Foo>())
+            .unwrap();
+
+        let mut world = World::new();
+        world.init_resource::<Counts>();
+        world.add_observer(|_: On<Discard<Foo>>, mut counts: ResMut<Counts>| counts.discard += 1);
+        world.add_observer(|_: On<Insert<Foo>>, mut counts: ResMut<Counts>| counts.insert += 1);
+        let entity = world.spawn(Foo(1)).id();
+
+        let result = reflect_component.modify(&mut world.entity_mut(entity), |foo| {
+            foo.downcast_mut::<Foo>().unwrap().0 = 2;
+            7
+        });
+
+        assert_eq!(result, Some(7));
+        assert_eq!(world.get::<Foo>(entity), Some(&Foo(2)));
+        let counts = world.resource::<Counts>();
+        assert_eq!((counts.discard, counts.insert), (1, 2));
     }
 }

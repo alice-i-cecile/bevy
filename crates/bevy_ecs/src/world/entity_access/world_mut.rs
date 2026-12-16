@@ -538,6 +538,10 @@ impl<'w> EntityWorldMut<'w> {
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut`](EntityWorldMut::get_mut).
     ///
+    /// [`Relationship`](crate::relationship::Relationship) components are refused with a warning,
+    /// returning `None`: insert a new value instead, so the
+    /// [`RelationshipTarget`](crate::relationship::RelationshipTarget) stays in sync.
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -567,6 +571,7 @@ impl<'w> EntityWorldMut<'w> {
     ///
     /// If the entity has been despawned while this `EntityWorldMut` is still alive.
     #[inline]
+    #[track_caller]
     pub fn modify_component<T: Component, R>(&mut self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         self.assert_not_despawned();
 
@@ -591,10 +596,15 @@ impl<'w> EntityWorldMut<'w> {
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut`](EntityWorldMut::get_mut).
     ///
+    /// [`Relationship`](crate::relationship::Relationship) components are refused with a warning,
+    /// returning `None`: insert a new value instead, so the
+    /// [`RelationshipTarget`](crate::relationship::RelationshipTarget) stays in sync.
+    ///
     /// # Panics
     ///
     /// If the entity has been despawned while this `EntityWorldMut` is still alive.
     #[inline]
+    #[track_caller]
     pub fn modify_component_by_id<R>(
         &mut self,
         component_id: ComponentId,

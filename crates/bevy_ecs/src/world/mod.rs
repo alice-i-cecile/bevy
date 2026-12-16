@@ -51,7 +51,7 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
-    relationship::RelationshipHookMode,
+    relationship::{is_relationship, warn_relationship_mutation_refused, RelationshipHookMode},
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
@@ -1405,6 +1405,12 @@ impl World {
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut`](World::get_mut).
     ///
+    /// [`Relationship`](crate::relationship::Relationship) components are refused with a warning,
+    /// returning `None`: insert a new value instead, so the
+    /// [`RelationshipTarget`](crate::relationship::RelationshipTarget) stays in sync.
+    /// Relationships are identified by [`Component::relationship_accessor`], which
+    /// `#[derive(Component)]` provides.
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -1432,6 +1438,13 @@ impl World {
         entity: Entity,
         f: impl FnOnce(&mut T) -> R,
     ) -> Result<Option<R>, EntityMutableFetchError> {
+        if is_relationship::<T>() {
+            if let Some(component_id) = self.component_id::<T>() {
+                self.refuse_relationship_mutation(entity, component_id, MaybeLocation::caller())?;
+            }
+            return Ok(None);
+        }
+
         let mut world = DeferredWorld::from(&mut *self);
 
         let result = world.modify_component_with_relationship_hook_mode(
@@ -1456,6 +1469,10 @@ impl World {
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut_by_id`](World::get_mut_by_id).
     ///
+    /// [`Relationship`](crate::relationship::Relationship) components are refused with a warning,
+    /// returning `None`: insert a new value instead, so the
+    /// [`RelationshipTarget`](crate::relationship::RelationshipTarget) stays in sync.
+    ///
     /// You should prefer the typed [`modify_component`](World::modify_component)
     /// whenever possible.
     #[inline]
@@ -1466,6 +1483,15 @@ impl World {
         component_id: ComponentId,
         f: impl for<'a> FnOnce(MutUntyped<'a>) -> R,
     ) -> Result<Option<R>, EntityMutableFetchError> {
+        if self
+            .components
+            .get_info(component_id)
+            .is_some_and(ComponentInfo::is_relationship)
+        {
+            self.refuse_relationship_mutation(entity, component_id, MaybeLocation::caller())?;
+            return Ok(None);
+        }
+
         let mut world = DeferredWorld::from(&mut *self);
 
         let result = world.modify_component_by_id_with_relationship_hook_mode(
@@ -1477,6 +1503,26 @@ impl World {
 
         self.flush();
         Ok(result)
+    }
+
+    /// Warns that mutating the [`Relationship`](crate::relationship::Relationship) `component_id`
+    /// in place was refused, if `entity` has it.
+    fn refuse_relationship_mutation(
+        &self,
+        entity: Entity,
+        component_id: ComponentId,
+        caller: MaybeLocation,
+    ) -> Result<(), EntityNotSpawnedError> {
+        if self.get_entity(entity)?.contains_id(component_id) {
+            warn_relationship_mutation_refused(
+                self.components
+                    .get_name(component_id)
+                    .expect("component is on the entity"),
+                entity,
+                Some(caller),
+            );
+        }
+        Ok(())
     }
 
     /// Temporarily removes a [`Resource`] `R` and

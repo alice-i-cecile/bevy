@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result as AnyhowResult};
 use bevy_dev_tools::schedule_data::serde::ScheduleData;
 use bevy_diagnostic::{DiagnosticPath, DiagnosticsStore};
 use bevy_ecs::{
-    component::ComponentId,
+    component::{ComponentId, ComponentInfo},
     entity::Entity,
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponentEntity,
@@ -1380,19 +1380,29 @@ pub fn process_remote_mutate_components_request(
             BrpError::component_error(anyhow!("Unknown component type: `{}`", component))
         })?;
 
-    // Get the reflected representation of the component.
-    let mut reflected = component_type
-        .data::<ReflectComponent>()
-        .ok_or_else(|| {
-            BrpError::component_error(anyhow!("Component `{}` isn't registered", component))
-        })?
-        .reflect_mut(get_entity_mut(world, entity)?)
-        .ok_or_else(|| {
-            BrpError::component_error(anyhow!("Cannot reflect component `{}`", component))
-        })?;
+    let reflect_component = component_type.data::<ReflectComponent>().ok_or_else(|| {
+        BrpError::component_error(anyhow!("Component `{}` isn't registered", component))
+    })?;
 
-    // Get the type of the field in the component that is to be
-    // mutated.
+    let entity_ref = world
+        .get_entity(entity)
+        .map_err(|_| BrpError::entity_not_found(entity))?;
+    let info = world
+        .components()
+        .get_id(component_type.type_id())
+        .and_then(|id| world.components().get_info(id));
+    if info.is_some_and(ComponentInfo::is_relationship) {
+        return Err(BrpError::component_error(anyhow!(
+            "Component `{}` is a relationship, and cannot be mutated: insert it instead",
+            component
+        )));
+    }
+    let mutable = info.is_none_or(ComponentInfo::mutable);
+
+    // Resolve the field and deserialize the value before mutating anything.
+    let reflected = reflect_component.reflect(entity_ref).ok_or_else(|| {
+        BrpError::component_error(anyhow!("Cannot reflect component `{}`", component))
+    })?;
     let value_type: &TypeRegistration = type_registry
         .get_with_type_path(
             reflected
@@ -1403,19 +1413,30 @@ pub fn process_remote_mutate_components_request(
         .ok_or_else(|| {
             BrpError::component_error(anyhow!("Unknown component field type: `{}`", component))
         })?;
-
-    // Get the reflected representation of the value to be inserted
-    // into the component.
     let value: Box<dyn PartialReflect> = TypedReflectDeserializer::new(value_type, &type_registry)
         .deserialize(&value)
         .map_err(BrpError::component_error)?;
 
-    // Apply the mutation.
-    reflected
-        .reflect_path_mut(path.as_str())
-        .map_err(BrpError::component_error)?
-        .try_apply(value.as_ref())
-        .map_err(BrpError::component_error)?;
+    let apply = |reflected: &mut dyn Reflect| {
+        reflected
+            .reflect_path_mut(path.as_str())
+            .map_err(BrpError::component_error)?
+            .try_apply(value.as_ref())
+            .map_err(BrpError::component_error)
+    };
+
+    // Immutable components can only be mutated by reinsertion.
+    let mut entity_mut = get_entity_mut(world, entity)?;
+    let result = if mutable {
+        reflect_component
+            .reflect_mut(entity_mut)
+            .map(|mut reflected| apply(&mut *reflected))
+    } else {
+        reflect_component.modify(&mut entity_mut, apply)
+    };
+    result.ok_or_else(|| {
+        BrpError::component_error(anyhow!("Cannot reflect component `{}`", component))
+    })??;
 
     Ok(Value::Null)
 }

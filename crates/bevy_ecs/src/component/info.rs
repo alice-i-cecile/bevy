@@ -147,6 +147,14 @@ impl ComponentInfo {
     pub fn relationship_accessor(&self) -> Option<&RelationshipAccessor> {
         self.descriptor.relationship_accessor.accessor()
     }
+
+    /// Returns `true` if this component is a [`Relationship`](crate::relationship::Relationship).
+    ///
+    /// Unlike [`relationship_accessor`](Self::relationship_accessor), this does not require the
+    /// [`RelationshipTarget`](crate::relationship::RelationshipTarget) to be registered.
+    pub fn is_relationship(&self) -> bool {
+        self.descriptor.relationship_accessor.is_relationship()
+    }
 }
 
 /// A value which uniquely identifies the type of a [`Component`] or [`Resource`](crate::resource::Resource) within a

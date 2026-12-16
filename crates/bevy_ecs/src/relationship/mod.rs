@@ -17,6 +17,7 @@ pub use relationship_query::*;
 pub use relationship_source_collection::*;
 
 use crate::{
+    change_detection::MaybeLocation,
     component::{Component, ComponentCloneBehavior, ComponentId, Components, Mutable},
     entity::{ComponentCloneCtx, Entity},
     lifecycle::HookContext,
@@ -141,7 +142,6 @@ pub trait Relationship: Component + Sized {
     /// This should generally not be called by user code, as modifying the related entity could invalidate the
     /// relationship. If this method is used, then the hooks [`on_discard`](Relationship::on_discard) have to
     /// run before and [`on_insert`](Relationship::on_insert) after it.
-    /// This happens automatically when this method is called with [`EntityWorldMut::modify_component`].
     ///
     /// Prefer to use regular means of insertions when possible.
     fn set_risky(&mut self, entity: Entity);
@@ -398,6 +398,29 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
     }
 }
 
+/// Returns `true` if `C` is a [`Relationship`].
+pub(crate) fn is_relationship<C: Component>() -> bool {
+    matches!(
+        C::relationship_accessor().map(|accessor| accessor.initializer),
+        Some(RelationshipAccessorInitializer::Relationship { .. })
+    )
+}
+
+/// Warns that an in-place mutation of the [`Relationship`] `name` on `entity` was refused.
+pub(crate) fn warn_relationship_mutation_refused(
+    name: DebugName,
+    entity: Entity,
+    caller: Option<MaybeLocation>,
+) {
+    warn!(
+        "{}Refused to mutate the {name} relationship on entity {entity} in place, as this would desync it from its relationship target. Insert a new value instead.",
+        caller
+            .and_then(MaybeLocation::into_option)
+            .map(|location| format!("{location}: "))
+            .unwrap_or_default(),
+    );
+}
+
 /// Configures the conditions under which the Relationship insert/discard hooks will be run.
 #[derive(Copy, Clone, Debug)]
 pub enum RelationshipHookMode {
@@ -612,6 +635,20 @@ impl MaybeRelationshipAccessor {
         }
     }
 
+    /// Returns `true` if this describes a [`Relationship`], whether or not it is initialized.
+    pub fn is_relationship(&self) -> bool {
+        match self {
+            MaybeRelationshipAccessor::NoAccessor => false,
+            MaybeRelationshipAccessor::Initializer(initializer) => matches!(
+                **initializer,
+                RelationshipAccessorInitializer::Relationship { .. }
+            ),
+            MaybeRelationshipAccessor::Accessor(accessor) => {
+                matches!(accessor, RelationshipAccessor::Relationship { .. })
+            }
+        }
+    }
+
     /// Initializes the relationship accessor if it isn't initialized already and the counterpart is registered.
     pub fn initialize(&mut self, id: ComponentId, components: &mut Components) {
         _ = (|| {
@@ -799,7 +836,7 @@ mod tests {
 
     use crate::lifecycle::HookContext;
     use crate::prelude::{ChildOf, Children};
-    use crate::relationship::{Relationship, RelationshipAccessor};
+    use crate::relationship::{Relationship, RelationshipAccessor, RelationshipHookMode};
     use crate::world::{DeferredWorld, World};
     use crate::{component::Component, entity::Entity};
     use alloc::vec::Vec;
@@ -895,6 +932,56 @@ mod tests {
         let b = world.spawn(Rel(a)).id();
         assert!(!world.entity(b).contains::<Rel>());
         assert!(!world.entity(b).contains::<RelTarget>());
+    }
+
+    #[test]
+    fn modify_component_refuses_relationships() {
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        let child = world.spawn(ChildOf(a)).id();
+        let child_of = world.component_id::<ChildOf>().unwrap();
+
+        let result = world.modify_component(child, |child_of: &mut ChildOf| {
+            child_of.set_risky(b);
+        });
+        assert_eq!(result.unwrap(), None);
+        let result = world.modify_component_by_id(child, child_of, |_| {});
+        assert_eq!(result.unwrap(), None);
+
+        assert_eq!(world.get::<ChildOf>(child), Some(&ChildOf(a)));
+        assert_eq!(&**world.get::<Children>(a).unwrap(), &[child]);
+        assert!(world.get::<Children>(b).is_none());
+    }
+
+    #[test]
+    fn modify_component_refuses_relationships_with_unregistered_target() {
+        #[derive(Component, Debug, PartialEq)]
+        #[relationship(relationship_target = RelTarget)]
+        struct Rel(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Rel)]
+        struct RelTarget(Vec<Entity>);
+
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        let source = world.spawn_empty().id();
+        world
+            .entity_mut(source)
+            .insert_with_relationship_hook_mode(Rel(a), RelationshipHookMode::Skip);
+        assert!(world.component_id::<RelTarget>().is_none());
+        let rel = world.component_id::<Rel>().unwrap();
+
+        let result = world.modify_component(source, |rel: &mut Rel| rel.set_risky(b));
+        assert_eq!(result.unwrap(), None);
+        let result = world.modify_component_by_id(source, rel, |_| {});
+        assert_eq!(result.unwrap(), None);
+
+        assert_eq!(world.get::<Rel>(source), Some(&Rel(a)));
+        assert!(world.get::<RelTarget>(a).is_none());
+        assert!(world.get::<RelTarget>(b).is_none());
     }
 
     #[test]
