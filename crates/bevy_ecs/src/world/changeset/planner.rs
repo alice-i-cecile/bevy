@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 use super::{relationship_writes::SourceWrite, targets_access, Changeset, PendingValue};
 use crate::{
+    archetype::ArchetypeId,
     component::ComponentId,
     entity::{Entity, EntityHashSet},
     relationship::{
@@ -72,6 +73,8 @@ pub(super) struct Plan {
     claims: HashMap<(Entity, ComponentId), usize>,
     /// Index of each inserted target in `inserted_targets`.
     inserted_indices: HashMap<(Entity, ComponentId), usize>,
+    /// The relationship components of the last spawned archetype gathered.
+    spawned_relationships: Vec<ComponentId>,
 }
 
 impl Plan {
@@ -432,6 +435,8 @@ impl Changeset {
             }
         }
 
+        // Spawned entities usually share an archetype: find its relationship components once.
+        let mut spawned_archetype = None;
         for (source, write) in self.scratch().lane.iter() {
             match *write {
                 SourceWrite::Insert(ref value) => {
@@ -445,17 +450,7 @@ impl Changeset {
                 }
                 SourceWrite::Remove(id) => self.gather_removed(world, plan, source, id),
                 SourceWrite::Spawned => {
-                    let archetype = world.entities().get_spawned(source).unwrap().archetype_id;
-                    for &id in world.archetypes[archetype].components() {
-                        if components
-                            .get_info(id)
-                            .is_some_and(|info| info.relationship_accessor().is_some())
-                        {
-                            let ptr = world.get_by_id(source, id).unwrap();
-                            let ptr = NonNull::new(ptr.as_ptr().cast_mut()).unwrap();
-                            self.gather_written(world, plan, source, id, ptr, true);
-                        }
-                    }
+                    self.gather_spawned(world, plan, source, &mut spawned_archetype);
                 }
                 SourceWrite::Despawn | SourceWrite::Cancelled => {}
             }
@@ -514,6 +509,41 @@ impl Changeset {
             for &id in &changes.removes {
                 self.gather_removed(world, plan, source, id);
             }
+        }
+    }
+
+    /// Gathers the relationships of the spawned entity `source`.
+    ///
+    /// `spawned_archetype` is the archetype whose relationship components `plan` holds, if any.
+    fn gather_spawned(
+        &self,
+        world: &World,
+        plan: &mut Plan,
+        source: Entity,
+        spawned_archetype: &mut Option<ArchetypeId>,
+    ) {
+        let components = world.components();
+        let archetype = world.entities().get_spawned(source).unwrap().archetype_id;
+        if *spawned_archetype != Some(archetype) {
+            *spawned_archetype = Some(archetype);
+            plan.spawned_relationships.clear();
+            plan.spawned_relationships.extend(
+                world.archetypes[archetype]
+                    .components()
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        components
+                            .get_info(id)
+                            .is_some_and(|info| info.relationship_accessor().is_some())
+                    }),
+            );
+        }
+        for index in 0..plan.spawned_relationships.len() {
+            let id = plan.spawned_relationships[index];
+            let ptr = world.get_by_id(source, id).unwrap();
+            let ptr = NonNull::new(ptr.as_ptr().cast_mut()).unwrap();
+            self.gather_written(world, plan, source, id, ptr, true);
         }
     }
 
