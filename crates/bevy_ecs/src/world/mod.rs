@@ -1154,12 +1154,8 @@ impl World {
             bundle.partial_move(|bundle| {
                 // SAFETY:
                 // - `bundle_id` is the bundle of `B`, and `bundle` is only used afterwards to apply its effect.
-                // - `entity` is allocated but non-existent, and `spawn_relating` takes ownership of every value.
-                unsafe {
-                    let mut values = BundleValues::new();
-                    let typed = bundle_values(self, bundle_id, bundle, &mut values);
-                    self.spawn_relating(entity, bundle_id, &mut values, typed, caller)
-                }
+                // - `entity` is allocated but non-existent.
+                unsafe { self.spawn_relating(entity, bundle_id, bundle, caller) }
             })
         } else {
             // SAFETY: `bundle_id` was just registered.
@@ -1194,31 +1190,32 @@ impl World {
         entity
     }
 
-    /// Spawns `entity` with `values`, the explicit components of the bundle `bundle_id` in order, with the other side
-    /// of each relationship among them kept in sync.
+    /// Spawns `entity` with `bundle`, with the other side of each relationship in it kept in sync.
     ///
     /// Relationships pointing to an entity that does not exist, or to `entity` when not allowed, are dropped with a warning.
     ///
     /// # Safety
     /// - `entity` must be allocated but not spawned.
-    /// - `bundle_id` must be registered.
-    /// - Each value must point to a value of its component, stored as the given storage type, which this takes ownership of.
+    /// - `bundle_id` must be the bundle of `B`, registered in this world.
+    /// - `bundle` must not be used afterwards, other than to apply its effect.
+    #[inline(never)]
     unsafe fn spawn_relating<B: Bundle>(
         &mut self,
         entity: Entity,
         bundle_id: BundleId,
-        values: &mut BundleValues,
-        typed: Option<MovingPtr<'_, B>>,
+        bundle: MovingPtr<'_, B>,
         caller: MaybeLocation,
     ) -> EntityLocation {
+        let mut values = BundleValues::new();
         let mut changes = RelatedChanges::default();
-        // SAFETY: Forwarded from the caller.
+        // SAFETY: Forwarded from the caller; planning takes ownership of every value.
         let (bundle_id, bundle) = unsafe {
+            let typed = bundle_values(self, bundle_id, bundle, &mut values);
             plan_inserted(
                 self,
                 entity,
                 bundle_id,
-                values,
+                &mut values,
                 typed,
                 false,
                 caller,

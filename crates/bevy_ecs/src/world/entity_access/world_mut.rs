@@ -1880,8 +1880,18 @@ impl<'w> EntityWorldMut<'w> {
         let Some(location) = self.location else {
             return;
         };
-        let archetype = &self.world.archetypes[location.archetype_id];
-        if archetype.has_linked_relationship_targets() {
+        if self.world.archetypes[location.archetype_id].has_relationships() {
+            self.despawn_with_relationships(location, caller);
+            return;
+        }
+        self.trigger_before_despawn(caller);
+        self.despawn_no_free_no_flush_untriggered(caller);
+    }
+
+    /// Despawns this entity, at `location`, which has relationships, along with the entities linked to it.
+    #[inline(never)]
+    fn despawn_with_relationships(&mut self, location: EntityLocation, caller: MaybeLocation) {
+        if self.world.archetypes[location.archetype_id].has_linked_relationship_targets() {
             self.despawn_linked(caller);
         }
         let Some(location) = self.location else {
@@ -1960,7 +1970,7 @@ impl<'w> EntityWorldMut<'w> {
     /// and [`Remove`](crate::lifecycle::Remove) for every component on this entity.
     ///
     /// Must be called before [`Self::despawn_no_free_no_flush_untriggered`] when the world should observe the despawn.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn trigger_before_despawn(&mut self, caller: MaybeLocation) {
         let Some(location) = self.location else {
             return;
@@ -1995,7 +2005,7 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     /// Despawns this entity without running any lifecycle hooks or observers, and without freeing it.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn despawn_no_free_no_flush_untriggered(&mut self, caller: MaybeLocation) {
         let Some(location) = self.location else {
             // If there is no location, we are already despawned
