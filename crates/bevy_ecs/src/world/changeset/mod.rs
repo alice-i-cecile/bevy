@@ -546,7 +546,7 @@ impl Changeset {
         if entities.len() > 1
             && self.compact
             && self.entries.is_empty()
-            && self.scratch().lane.is_empty()
+            && self.scratch().lane.is_staged_empty()
         {
             let lane = &mut self.scratch_mut().lane;
             lane.reserve(entities.len());

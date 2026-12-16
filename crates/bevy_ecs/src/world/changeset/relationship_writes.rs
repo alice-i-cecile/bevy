@@ -138,11 +138,6 @@ impl RelationshipWrites {
             .map(|staged| (staged.entity, &staged.write))
     }
 
-    /// Returns true if nothing is staged.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.staged.is_empty()
-    }
-
     /// Reserves capacity for `additional` more staged changes.
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.staged.reserve(additional);

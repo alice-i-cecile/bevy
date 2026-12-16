@@ -326,7 +326,7 @@ pub(crate) fn plan_sources(
         // SAFETY: `current` is the component `id`, which `ops` was registered for.
         let len = unsafe { (ops.len)(current) };
         let removes_all = adds.is_empty() && removes.len() >= len && {
-            // Removed sources usually arrive in order, which sorts in linear time.
+            // Sources often arrive sorted, in either direction, which sorts in linear time.
             let mut distinct = removes.to_vec();
             distinct.sort_unstable();
             distinct.dedup();
