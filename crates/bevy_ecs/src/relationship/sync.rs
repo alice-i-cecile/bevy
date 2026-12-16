@@ -32,8 +32,6 @@ struct Edit {
     /// The relationship target component.
     id: ComponentId,
     source: Entity,
-    /// Whether the source is added, rather than removed.
-    adds: bool,
     /// [`RelationshipCollectionOps::add`] or [`RelationshipCollectionOps::remove`].
     edit: unsafe fn(PtrMut<'_>, Entity),
 }
@@ -74,6 +72,8 @@ pub(crate) struct RelatedChanges<'a> {
     /// Entities about to be despawned by the same operation, which keep relationship targets that end up empty.
     despawning: Option<&'a EntityHashSet>,
     edits: SmallVec<[Edit; 2]>,
+    /// How many sources leave each target, by target and relationship target component.
+    leaving: SmallVec<[(Entity, ComponentId, usize); 1]>,
     /// Components other entities lose: targets losing their last source, and sources losing their relationship.
     removes: SmallVec<[(Entity, ComponentId); 1]>,
     retargets: SmallVec<[Retarget; 1]>,
@@ -146,7 +146,6 @@ impl<'a> RelatedChanges<'a> {
                     target,
                     id: relationship_target,
                     source,
-                    adds: true,
                     edit: ops.add,
                 });
             }
@@ -174,45 +173,30 @@ impl<'a> RelatedChanges<'a> {
         else {
             return;
         };
-        let leaving = self
-            .edits
-            .iter()
-            .filter(|edit| edit.target == target && edit.id == id && !edit.adds)
-            .count();
+        // Sources leaving this target in the same operation, this one included.
+        let leaving = match self
+            .leaving
+            .iter_mut()
+            .find(|(leaving, leaving_id, _)| *leaving == target && *leaving_id == id)
+        {
+            Some((.., count)) => {
+                *count += 1;
+                *count
+            }
+            None => {
+                self.leaving.push((target, id, 1));
+                1
+            }
+        };
         let despawning = self
             .despawning
             .is_some_and(|despawning| despawning.contains(&target));
         // SAFETY: `listed` is the component `id`, which `ops` were registered for.
-        if despawning || unsafe { (ops.len)(listed) } > leaving + 1 {
+        if despawning || unsafe { (ops.len)(listed) } > leaving {
             self.edits.push(Edit {
                 target,
                 id,
                 source,
-                adds: false,
-                edit: ops.remove,
-            });
-            return;
-        }
-        // The target ends up empty, unless it lists a source that stays.
-        let mut empty = true;
-        // SAFETY: As above.
-        unsafe {
-            (ops.for_each)(listed, &mut |listed| {
-                empty &= listed == source
-                    || self.edits.iter().any(|edit| {
-                        edit.target == target
-                            && edit.id == id
-                            && !edit.adds
-                            && edit.source == listed
-                    });
-            });
-        }
-        if !empty {
-            self.edits.push(Edit {
-                target,
-                id,
-                source,
-                adds: false,
                 edit: ops.remove,
             });
         } else if !self.removes.contains(&(target, id)) {
@@ -339,8 +323,9 @@ impl<'a> RelatedChanges<'a> {
             return;
         };
         let ops = target_ops(world, id);
+        let kept: EntityHashSet = sources.iter().copied().collect();
         for &source in previous {
-            if !sources.contains(&source) && source != target {
+            if !kept.contains(&source) && source != target {
                 self.removes.push((source, relationship));
             }
         }
@@ -635,15 +620,27 @@ pub(crate) unsafe fn relate_inserted(
         if keep_existing && previous.is_some() {
             continue;
         }
-        // SAFETY: The caller ensures the value points to a value of the component `id`, which `values` owns.
-        let sources = unsafe { valid_sources(world, entity, id, values[index].1, caller) };
-        let mut listed = SmallVec::<[Entity; 8]>::new();
-        if let Some(previous) = previous {
-            let ops = target_ops(world, id);
-            // SAFETY: `previous` is the component `id`, which `ops` were registered for.
-            unsafe { (ops.for_each)(previous, &mut |source| listed.push(source)) };
+        let ops = target_ops(world, id);
+        let mut listed = Vec::new();
+        // SAFETY: The caller ensures the value points to a value of the component `id`, which `ops` were registered for.
+        unsafe { (ops.for_each)(Ptr::new(values[index].1), &mut |source| listed.push(source)) };
+        let sources = valid_sources(world, entity, id, &listed, caller);
+        if sources != listed {
+            // SAFETY: `values` owns the value, of the component `id`, which `ops` were registered for.
+            unsafe {
+                let mut value = PtrMut::new(values[index].1);
+                (ops.clear)(value.reborrow());
+                for &source in &sources {
+                    (ops.add)(value.reborrow(), source);
+                }
+            }
         }
-        changes.set_sources(world, entity, id, &listed, &sources);
+        let mut previous_sources = Vec::new();
+        if let Some(previous) = previous {
+            // SAFETY: `previous` is the component `id`, which `ops` were registered for.
+            unsafe { (ops.for_each)(previous, &mut |source| previous_sources.push(source)) };
+        }
+        changes.set_sources(world, entity, id, &previous_sources, &sources);
     }
     if invalid.is_empty() {
         return (bundle_id, changes);
@@ -676,57 +673,44 @@ pub(crate) unsafe fn relate_inserted(
     (bundle_id, changes)
 }
 
-/// Returns the sources that `value`, a value of the relationship target `id` about to be inserted on `target`,
-/// lists, each once, after removing those that cannot be related from it with a warning.
+/// The entities in `listed` that `target`'s relationship target `id` can list as sources, each once, in order.
 ///
-/// # Safety
-/// `value` must point to a value of the component `id`, which the caller owns.
-unsafe fn valid_sources(
+/// Entities that do not exist, or `target` itself when the relationship does not allow that, are dropped with a warning.
+pub(crate) fn valid_sources(
     world: &World,
     target: Entity,
     id: ComponentId,
-    value: NonNull<u8>,
+    listed: &[Entity],
     caller: MaybeLocation,
-) -> SmallVec<[Entity; 8]> {
-    let Some(&RelationshipAccessor::RelationshipTarget {
-        allow_self_referential,
-        ops,
-        ..
-    }) = world
+) -> Vec<Entity> {
+    let allow_self_referential = world
         .components()
         .get_info(id)
         .and_then(|info| info.relationship_accessor())
-    else {
-        return SmallVec::new();
-    };
-    let location = caller
-        .map(|location| format!("{location}: "))
-        .unwrap_or_default();
-    let name = world.components().get_name(id).unwrap();
-    let mut listed = SmallVec::<[Entity; 8]>::new();
-    // SAFETY: The caller ensures `value` points to a value of the component `id`, which `ops` were registered for.
-    unsafe { (ops.for_each)(Ptr::new(value), &mut |source| listed.push(source)) };
-    let mut sources = SmallVec::<[Entity; 8]>::new();
-    for &source in &listed {
-        if sources.contains(&source) {
+        .is_some_and(RelationshipAccessor::allow_self_referential);
+    let mut seen = EntityHashSet::default();
+    let mut sources = Vec::with_capacity(listed.len());
+    for &source in listed {
+        if !seen.insert(source) {
             continue;
         }
-        if source == target && !allow_self_referential {
-            warn!("{location}The {name} on entity {target} lists itself. It has been dropped.");
-        } else if source != target && world.entities().get_spawned(source).is_err() {
-            warn!("{location}The {name} on entity {target} lists entity {source}, which does not exist. It has been dropped.");
+        let valid = if source == target {
+            allow_self_referential
         } else {
+            world.entities().get_spawned(source).is_ok()
+        };
+        if valid {
             sources.push(source);
+            continue;
         }
-    }
-    if sources != listed {
-        // SAFETY: The caller owns `value`, a value of the component `id`, which `ops` were registered for.
-        unsafe {
-            let mut value = PtrMut::new(value);
-            (ops.clear)(value.reborrow());
-            for &source in &sources {
-                (ops.add)(value.reborrow(), source);
-            }
+        let location = caller
+            .map(|location| format!("{location}: "))
+            .unwrap_or_default();
+        let name = world.components().get_name(id).unwrap();
+        if source == target {
+            warn!("{location}The {name} on entity {target} lists itself. It has been dropped.");
+        } else {
+            warn!("{location}The {name} on entity {target} lists entity {source}, which does not exist. It has been dropped.");
         }
     }
     sources
