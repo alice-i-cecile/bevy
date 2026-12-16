@@ -3,15 +3,15 @@ use crate::{
     change_detection::MaybeLocation,
     entity::Entity,
     prelude::Children,
-    relationship::{RelatedEdit, Relationship, RelationshipSourceCollection, RelationshipTarget},
+    relationship::{
+        RelatedEdit, Relationship, RelationshipError, RelationshipSourceCollection,
+        RelationshipTarget,
+    },
     system::{Commands, EntityCommands},
     world::{changeset::Changeset, EntityWorldMut, World},
 };
-use alloc::format;
 use bevy_platform::prelude::{Box, Vec};
-use bevy_utils::prelude::DebugName;
 use core::marker::PhantomData;
-use log::warn;
 
 use super::OrderedRelationshipSourceCollection;
 
@@ -40,8 +40,16 @@ impl<'w> EntityWorldMut<'w> {
     /// Relates the given entities to this entity with the relation `R`.
     ///
     /// See [`add_one_related`](Self::add_one_related) if you want relate only one entity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a related entity does not exist,
+    /// or if this entity would be related to itself.
     #[track_caller]
-    pub fn add_related<R: Relationship>(&mut self, related: &[Entity]) -> &mut Self {
+    pub fn add_related<R: Relationship>(
+        &mut self,
+        related: &[Entity],
+    ) -> Result<&mut Self, RelationshipError> {
         self.edit_related::<R>(RelatedEdit {
             add: related,
             ..Default::default()
@@ -51,10 +59,12 @@ impl<'w> EntityWorldMut<'w> {
     /// Removes the relation `R` between this entity and all its related entities.
     #[track_caller]
     pub fn detach_all_related<R: Relationship>(&mut self) -> &mut Self {
+        // Only this entity is involved, so this cannot fail.
         self.edit_related::<R>(RelatedEdit {
             clear: true,
             ..Default::default()
         })
+        .expect("this entity exists")
     }
 
     /// Relates the given entities to this entity with the relation `R`, starting at this particular index.
@@ -76,15 +86,24 @@ impl<'w> EntityWorldMut<'w> {
     /// let e4 = world.spawn_empty().id();
     ///
     /// let mut main_entity = world.spawn_empty();
-    /// main_entity.add_related::<ChildOf>(&[e0, e1, e2, e2]);
-    /// main_entity.insert_related::<ChildOf>(1, &[e0, e3, e4, e4]);
-    /// let main_id = main_entity.id();
+    /// main_entity.add_related::<ChildOf>(&[e0, e1, e2, e2])?;
+    /// main_entity.insert_related::<ChildOf>(1, &[e0, e3, e4, e4])?;
     ///
     /// let relationship_source = main_entity.get::<Children>().unwrap().collection();
     /// assert_eq!(relationship_source, &[e1, e0, e3, e2, e4]);
+    /// # Ok::<(), BevyError>(())
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a related entity does not exist,
+    /// or if this entity would be related to itself.
     #[track_caller]
-    pub fn insert_related<R: Relationship>(&mut self, index: usize, related: &[Entity]) -> &mut Self
+    pub fn insert_related<R: Relationship>(
+        &mut self,
+        index: usize,
+        related: &[Entity],
+    ) -> Result<&mut Self, RelationshipError>
     where
         <R::RelationshipTarget as RelationshipTarget>::Collection:
             OrderedRelationshipSourceCollection,
@@ -102,8 +121,16 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     /// Removes the relation `R` between this entity and the given entities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a related entity does not exist,
+    /// or if this entity would be related to itself.
     #[track_caller]
-    pub fn remove_related<R: Relationship>(&mut self, related: &[Entity]) -> &mut Self {
+    pub fn remove_related<R: Relationship>(
+        &mut self,
+        related: &[Entity],
+    ) -> Result<&mut Self, RelationshipError> {
         self.edit_related::<R>(RelatedEdit {
             remove: related,
             ..Default::default()
@@ -113,8 +140,16 @@ impl<'w> EntityWorldMut<'w> {
     /// Replaces all the related entities with a new set of entities.
     ///
     /// Duplicated entities are removed, leaving only their first occurrence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a related entity does not exist,
+    /// or if this entity would be related to itself.
     #[track_caller]
-    pub fn replace_related<R: Relationship>(&mut self, related: &[Entity]) -> &mut Self {
+    pub fn replace_related<R: Relationship>(
+        &mut self,
+        related: &[Entity],
+    ) -> Result<&mut Self, RelationshipError> {
         self.edit_related::<R>(RelatedEdit {
             clear: true,
             add: related,
@@ -148,7 +183,7 @@ impl<'w> EntityWorldMut<'w> {
         entities_to_unrelate: &[Entity],
         entities_to_relate: &[Entity],
         newly_related_entities: &[Entity],
-    ) -> &mut Self {
+    ) -> Result<&mut Self, RelationshipError> {
         #[cfg(debug_assertions)]
         {
             use crate::entity::hash_set::EntityHashSet;
@@ -189,44 +224,25 @@ impl<'w> EntityWorldMut<'w> {
         self.replace_related::<R>(entities_to_relate)
     }
 
-    /// Applies `edit` to this entity's `R` relationships.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any related entity does not exist.
+    /// Applies `edit` to this entity's `R` relationships as one operation.
     #[track_caller]
-    fn edit_related<R: Relationship>(&mut self, edit: RelatedEdit<R>) -> &mut Self {
+    fn edit_related<R: Relationship>(
+        &mut self,
+        edit: RelatedEdit<R>,
+    ) -> Result<&mut Self, RelationshipError> {
         let target = self.id();
         let caller = MaybeLocation::caller();
-        let result = self.world_scope(|world| {
-            if !R::ALLOW_SELF_REFERENTIAL && edit.add.contains(&target) {
-                warn!(
-                    "{}The {} relationship cannot relate entity {target} to itself. It has been skipped.\nIf this is intended behavior self-referential relations can be enabled with the allow_self_referential attribute: #[relationship(allow_self_referential)]",
-                    caller.map(|location| format!("{location}: ")).unwrap_or_default(),
-                    DebugName::type_name::<R>(),
-                );
-                let add: Vec<Entity> = edit.add.iter().copied().filter(|&e| e != target).collect();
-                let edit = RelatedEdit {
-                    clear: edit.clear,
-                    remove: edit.remove,
-                    add: &add,
-                    arrange: edit.arrange,
-                };
-                world.edit_related::<R>(target, edit, caller)
-            } else {
-                world.edit_related::<R>(target, edit, caller)
-            }
-        });
-        if let Err(error) = result {
-            panic!("{error}");
-        }
-        self
+        self.world_scope(|world| world.edit_related::<R>(target, edit, caller))?;
+        Ok(self)
     }
 
     /// Relates the given entity to this with the relation `R`.
     ///
     /// See [`add_related`](Self::add_related) if you want to relate more than one entity.
-    pub fn add_one_related<R: Relationship>(&mut self, entity: Entity) -> &mut Self {
+    pub fn add_one_related<R: Relationship>(
+        &mut self,
+        entity: Entity,
+    ) -> Result<&mut Self, RelationshipError> {
         self.add_related::<R>(&[entity])
     }
 
@@ -335,7 +351,8 @@ impl<'a> EntityCommands<'a> {
         let related: Box<[Entity]> = related.into();
 
         self.queue(move |mut entity: EntityWorldMut| {
-            entity.add_related::<R>(&related);
+            entity.add_related::<R>(&related)?;
+            Ok::<(), RelationshipError>(())
         })
     }
 
@@ -359,7 +376,8 @@ impl<'a> EntityCommands<'a> {
         let related: Box<[Entity]> = related.into();
 
         self.queue(move |mut entity: EntityWorldMut| {
-            entity.insert_related::<R>(index, &related);
+            entity.insert_related::<R>(index, &related)?;
+            Ok::<(), RelationshipError>(())
         })
     }
 
@@ -375,7 +393,8 @@ impl<'a> EntityCommands<'a> {
         let related: Box<[Entity]> = related.into();
 
         self.queue(move |mut entity: EntityWorldMut| {
-            entity.remove_related::<R>(&related);
+            entity.remove_related::<R>(&related)?;
+            Ok::<(), RelationshipError>(())
         })
     }
 
@@ -386,7 +405,8 @@ impl<'a> EntityCommands<'a> {
         let related: Box<[Entity]> = related.into();
 
         self.queue(move |mut entity: EntityWorldMut| {
-            entity.replace_related::<R>(&related);
+            entity.replace_related::<R>(&related)?;
+            Ok::<(), RelationshipError>(())
         })
     }
 
@@ -415,7 +435,8 @@ impl<'a> EntityCommands<'a> {
                 &entities_to_unrelate,
                 &entities_to_relate,
                 &newly_related_entities,
-            );
+            )?;
+            Ok::<(), RelationshipError>(())
         })
     }
 
@@ -571,6 +592,7 @@ impl<'w, R: Relationship> RelatedSpawnerCommands<'w, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Result;
     use crate::prelude::{ChildOf, Children, Component};
 
     #[derive(Component, Clone, Copy)]
@@ -631,34 +653,35 @@ mod tests {
     }
 
     #[test]
-    fn replace_related_works() {
+    fn replace_related_works() -> Result {
         let mut world = World::new();
         let child1 = world.spawn_empty().id();
         let child2 = world.spawn_empty().id();
         let child3 = world.spawn_empty().id();
 
         let mut parent = world.spawn_empty();
-        parent.add_children(&[child1, child2]);
+        parent.add_children(&[child1, child2])?;
         let child_value = ChildOf(parent.id());
         let some_child = Some(&child_value);
 
-        parent.replace_children(&[child2, child3]);
+        parent.replace_children(&[child2, child3])?;
         let children = parent.get::<Children>().unwrap().collection();
         assert_eq!(children, &[child2, child3]);
         assert_eq!(parent.world().get::<ChildOf>(child1), None);
         assert_eq!(parent.world().get::<ChildOf>(child2), some_child);
         assert_eq!(parent.world().get::<ChildOf>(child3), some_child);
 
-        parent.replace_children_with_difference(&[child3], &[child1, child2], &[child1]);
+        parent.replace_children_with_difference(&[child3], &[child1, child2], &[child1])?;
         let children = parent.get::<Children>().unwrap().collection();
         assert_eq!(children, &[child1, child2]);
         assert_eq!(parent.world().get::<ChildOf>(child1), some_child);
         assert_eq!(parent.world().get::<ChildOf>(child2), some_child);
         assert_eq!(parent.world().get::<ChildOf>(child3), None);
+        Ok(())
     }
 
     #[test]
-    fn add_related_keeps_relationship_data() {
+    fn add_related_keeps_relationship_data() -> Result {
         #[derive(Component, PartialEq, Debug)]
         #[relationship(relationship_target = Parent)]
         struct Child {
@@ -681,7 +704,7 @@ mod tests {
             })
             .id();
 
-        world.entity_mut(parent2).add_related::<Child>(&[child]);
+        world.entity_mut(parent2).add_related::<Child>(&[child])?;
         assert_eq!(
             world.get::<Child>(child),
             Some(&Child {
@@ -689,46 +712,11 @@ mod tests {
                 data: 42
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn insert_related_keeps_relationship_data() {
-        #[derive(Component, PartialEq, Debug)]
-        #[relationship(relationship_target = Parent)]
-        struct Child {
-            #[relationship]
-            parent: Entity,
-            data: u8,
-        }
-
-        #[derive(Component)]
-        #[relationship_target(relationship = Child)]
-        struct Parent(Vec<Entity>);
-
-        let mut world = World::new();
-        let parent1 = world.spawn_empty().id();
-        let parent2 = world.spawn_empty().id();
-        let child = world
-            .spawn(Child {
-                parent: parent1,
-                data: 42,
-            })
-            .id();
-
-        world
-            .entity_mut(parent2)
-            .insert_related::<Child>(0, &[child]);
-        assert_eq!(
-            world.get::<Child>(child),
-            Some(&Child {
-                parent: parent2,
-                data: 42
-            })
-        );
-    }
-
-    #[test]
-    fn replace_related_keeps_relationship_data() {
+    fn insert_related_keeps_relationship_data() -> Result {
         #[derive(Component, PartialEq, Debug)]
         #[relationship(relationship_target = Parent)]
         struct Child {
@@ -753,7 +741,44 @@ mod tests {
 
         world
             .entity_mut(parent2)
-            .replace_related_with_difference::<Child>(&[], &[child], &[child]);
+            .insert_related::<Child>(0, &[child])?;
+        assert_eq!(
+            world.get::<Child>(child),
+            Some(&Child {
+                parent: parent2,
+                data: 42
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replace_related_keeps_relationship_data() -> Result {
+        #[derive(Component, PartialEq, Debug)]
+        #[relationship(relationship_target = Parent)]
+        struct Child {
+            #[relationship]
+            parent: Entity,
+            data: u8,
+        }
+
+        #[derive(Component)]
+        #[relationship_target(relationship = Child)]
+        struct Parent(Vec<Entity>);
+
+        let mut world = World::new();
+        let parent1 = world.spawn_empty().id();
+        let parent2 = world.spawn_empty().id();
+        let child = world
+            .spawn(Child {
+                parent: parent1,
+                data: 42,
+            })
+            .id();
+
+        world
+            .entity_mut(parent2)
+            .replace_related_with_difference::<Child>(&[], &[child], &[child])?;
         assert_eq!(
             world.get::<Child>(child),
             Some(&Child {
@@ -762,7 +787,9 @@ mod tests {
             })
         );
 
-        world.entity_mut(parent1).replace_related::<Child>(&[child]);
+        world
+            .entity_mut(parent1)
+            .replace_related::<Child>(&[child])?;
         assert_eq!(
             world.get::<Child>(child),
             Some(&Child {
@@ -770,10 +797,11 @@ mod tests {
                 data: 42
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn replace_related_keeps_relationship_target_data() {
+    fn replace_related_keeps_relationship_target_data() -> Result {
         #[derive(Component)]
         #[relationship(relationship_target = Parent)]
         struct Child(Entity);
@@ -790,16 +818,17 @@ mod tests {
         let child1 = world.spawn_empty().id();
         let child2 = world.spawn_empty().id();
         let mut parent = world.spawn_empty();
-        parent.add_related::<Child>(&[child1]);
+        parent.add_related::<Child>(&[child1])?;
         parent.get_mut::<Parent>().unwrap().data = 42;
 
-        parent.replace_related_with_difference::<Child>(&[child1], &[child2], &[child2]);
+        parent.replace_related_with_difference::<Child>(&[child1], &[child2], &[child2])?;
         let data = parent.get::<Parent>().unwrap().data;
         assert_eq!(data, 42);
 
-        parent.replace_related::<Child>(&[child1]);
+        parent.replace_related::<Child>(&[child1])?;
         let data = parent.get::<Parent>().unwrap().data;
         assert_eq!(data, 42);
+        Ok(())
     }
 
     #[test]

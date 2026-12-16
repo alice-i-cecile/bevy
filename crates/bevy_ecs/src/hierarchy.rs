@@ -12,7 +12,7 @@ use crate::{
     bundle::Bundle,
     component::Component,
     entity::Entity,
-    relationship::{RelatedSpawner, RelatedSpawnerCommands},
+    relationship::{RelatedSpawner, RelatedSpawnerCommands, RelationshipError},
     system::EntityCommands,
     template::FromTemplate,
     world::{EntityWorldMut, FromWorld, World},
@@ -277,7 +277,12 @@ impl<'w> EntityWorldMut<'w> {
 
     /// Adds the given children to this entity.
     /// See also [`add_related`](Self::add_related).
-    pub fn add_children(&mut self, children: &[Entity]) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a child does not exist,
+    /// or if this entity would be its own child.
+    pub fn add_children(&mut self, children: &[Entity]) -> Result<&mut Self, RelationshipError> {
         self.add_related::<ChildOf>(children)
     }
 
@@ -290,38 +295,79 @@ impl<'w> EntityWorldMut<'w> {
 
     /// Insert children at specific index.
     /// See also [`insert_related`](Self::insert_related).
-    pub fn insert_children(&mut self, index: usize, children: &[Entity]) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a child does not exist,
+    /// or if this entity would be its own child.
+    pub fn insert_children(
+        &mut self,
+        index: usize,
+        children: &[Entity],
+    ) -> Result<&mut Self, RelationshipError> {
         self.insert_related::<ChildOf>(index, children)
     }
 
     /// Insert child at specific index.
     /// See also [`insert_related`](Self::insert_related).
-    pub fn insert_child(&mut self, index: usize, child: Entity) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a child does not exist,
+    /// or if this entity would be its own child.
+    pub fn insert_child(
+        &mut self,
+        index: usize,
+        child: Entity,
+    ) -> Result<&mut Self, RelationshipError> {
         self.insert_related::<ChildOf>(index, &[child])
     }
 
     /// Adds the given child to this entity.
     /// See also [`add_related`](Self::add_related).
-    pub fn add_child(&mut self, child: Entity) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a child does not exist,
+    /// or if this entity would be its own child.
+    pub fn add_child(&mut self, child: Entity) -> Result<&mut Self, RelationshipError> {
         self.add_related::<ChildOf>(&[child])
     }
 
     /// Removes the parent-child relationship between this entity and the given entities.
     /// Does not despawn the children.
-    pub fn detach_children(&mut self, children: &[Entity]) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a child does not exist,
+    /// or if this entity would be its own child.
+    pub fn detach_children(&mut self, children: &[Entity]) -> Result<&mut Self, RelationshipError> {
         self.remove_related::<ChildOf>(children)
     }
 
     /// Removes the parent-child relationship between this entity and the given entity.
     /// Does not despawn the child.
-    pub fn detach_child(&mut self, child: Entity) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a child does not exist,
+    /// or if this entity would be its own child.
+    pub fn detach_child(&mut self, child: Entity) -> Result<&mut Self, RelationshipError> {
         self.remove_related::<ChildOf>(&[child])
     }
 
     /// Replaces all the related children with a new set of children.
     ///
     /// Duplicated children are removed, leaving only their first occurrence.
-    pub fn replace_children(&mut self, children: &[Entity]) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a child does not exist,
+    /// or if this entity would be its own child.
+    pub fn replace_children(
+        &mut self,
+        children: &[Entity],
+    ) -> Result<&mut Self, RelationshipError> {
         self.replace_related::<ChildOf>(children)
     }
 
@@ -335,12 +381,17 @@ impl<'w> EntityWorldMut<'w> {
     /// # Panics
     ///
     /// Panics when debug assertions are enabled if an invariant is broken and the command is executed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RelationshipError`] without changing anything if a child does not exist,
+    /// or if this entity would be its own child.
     pub fn replace_children_with_difference(
         &mut self,
         entities_to_unrelate: &[Entity],
         entities_to_relate: &[Entity],
         newly_related_entities: &[Entity],
-    ) -> &mut Self {
+    ) -> Result<&mut Self, RelationshipError> {
         self.replace_related_with_difference::<ChildOf>(
             entities_to_unrelate,
             entities_to_relate,
@@ -493,6 +544,7 @@ macro_rules! children {
 mod tests {
     use crate::{
         entity::Entity,
+        error::Result,
         hierarchy::{ChildOf, Children},
         relationship::RelationshipTarget,
         spawn::{Spawn, SpawnRelated},
@@ -603,21 +655,22 @@ mod tests {
     }
 
     #[test]
-    fn add_children() {
+    fn add_children() -> Result {
         let mut world = World::new();
         let child1 = world.spawn_empty().id();
         let child2 = world.spawn_empty().id();
-        let root = world.spawn_empty().add_children(&[child1, child2]).id();
+        let root = world.spawn_empty().add_children(&[child1, child2])?.id();
 
         let hierarchy = get_hierarchy(&world, root);
         assert_eq!(
             hierarchy,
             Node::new_with(root, vec![Node::new(child1), Node::new(child2)])
         );
+        Ok(())
     }
 
     #[test]
-    fn insert_children() {
+    fn insert_children() -> Result {
         let mut world = World::new();
         let child1 = world.spawn_empty().id();
         let child2 = world.spawn_empty().id();
@@ -626,9 +679,9 @@ mod tests {
 
         let mut entity_world_mut = world.spawn_empty();
 
-        let first_children = entity_world_mut.add_children(&[child1, child2]);
+        let first_children = entity_world_mut.add_children(&[child1, child2])?;
 
-        let root = first_children.insert_children(1, &[child3, child4]).id();
+        let root = first_children.insert_children(1, &[child3, child4])?.id();
 
         let hierarchy = get_hierarchy(&world, root);
         assert_eq!(
@@ -643,10 +696,11 @@ mod tests {
                 ]
             )
         );
+        Ok(())
     }
 
     #[test]
-    fn insert_child() {
+    fn insert_child() -> Result {
         let mut world = World::new();
         let child1 = world.spawn_empty().id();
         let child2 = world.spawn_empty().id();
@@ -654,9 +708,9 @@ mod tests {
 
         let mut entity_world_mut = world.spawn_empty();
 
-        let first_children = entity_world_mut.add_children(&[child1, child2]);
+        let first_children = entity_world_mut.add_children(&[child1, child2])?;
 
-        let root = first_children.insert_child(1, child3).id();
+        let root = first_children.insert_child(1, child3)?.id();
 
         let hierarchy = get_hierarchy(&world, root);
         assert_eq!(
@@ -666,11 +720,12 @@ mod tests {
                 vec![Node::new(child1), Node::new(child3), Node::new(child2)]
             )
         );
+        Ok(())
     }
 
     // regression test for https://github.com/bevyengine/bevy/pull/19134
     #[test]
-    fn insert_children_index_bound() {
+    fn insert_children_index_bound() -> Result {
         let mut world = World::new();
         let child1 = world.spawn_empty().id();
         let child2 = world.spawn_empty().id();
@@ -679,7 +734,7 @@ mod tests {
 
         let mut entity_world_mut = world.spawn_empty();
 
-        let first_children = entity_world_mut.add_children(&[child1, child2]).id();
+        let first_children = entity_world_mut.add_children(&[child1, child2])?.id();
         let hierarchy = get_hierarchy(&world, first_children);
         assert_eq!(
             hierarchy,
@@ -688,7 +743,7 @@ mod tests {
 
         let root = world
             .entity_mut(first_children)
-            .insert_children(usize::MAX, &[child3, child4])
+            .insert_children(usize::MAX, &[child3, child4])?
             .id();
         let hierarchy = get_hierarchy(&world, root);
         assert_eq!(
@@ -703,10 +758,11 @@ mod tests {
                 ]
             )
         );
+        Ok(())
     }
 
     #[test]
-    fn detach_children() {
+    fn detach_children() -> Result {
         let mut world = World::new();
         let child1 = world.spawn_empty().id();
         let child2 = world.spawn_empty().id();
@@ -714,8 +770,8 @@ mod tests {
         let child4 = world.spawn_empty().id();
 
         let mut root = world.spawn_empty();
-        root.add_children(&[child1, child2, child3, child4]);
-        root.detach_children(&[child2, child3]);
+        root.add_children(&[child1, child2, child3, child4])?;
+        root.detach_children(&[child2, child3])?;
         let root = root.id();
 
         let hierarchy = get_hierarchy(&world, root);
@@ -723,18 +779,19 @@ mod tests {
             hierarchy,
             Node::new_with(root, vec![Node::new(child1), Node::new(child4)])
         );
+        Ok(())
     }
 
     #[test]
-    fn detach_child() {
+    fn detach_child() -> Result {
         let mut world = World::new();
         let child1 = world.spawn_empty().id();
         let child2 = world.spawn_empty().id();
         let child3 = world.spawn_empty().id();
 
         let mut root = world.spawn_empty();
-        root.add_children(&[child1, child2, child3]);
-        root.detach_child(child2);
+        root.add_children(&[child1, child2, child3])?;
+        root.detach_child(child2)?;
         let root = root.id();
 
         let hierarchy = get_hierarchy(&world, root);
@@ -742,6 +799,7 @@ mod tests {
             hierarchy,
             Node::new_with(root, vec![Node::new(child1), Node::new(child3)])
         );
+        Ok(())
     }
 
     #[test]
@@ -824,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_children() {
+    fn replace_children() -> Result {
         let mut world = World::new();
         let parent = world.spawn(Children::spawn((Spawn(()), Spawn(())))).id();
         let &[child_a, child_b] = &world.entity(parent).get::<Children>().unwrap().0[..] else {
@@ -835,7 +893,7 @@ mod tests {
 
         world
             .entity_mut(parent)
-            .replace_children(&[child_a, child_c]);
+            .replace_children(&[child_a, child_c])?;
 
         let children = world.entity(parent).get::<Children>().unwrap();
 
@@ -852,34 +910,36 @@ mod tests {
             &ChildOf(parent)
         );
         assert!(world.entity(child_b).get::<ChildOf>().is_none());
+        Ok(())
     }
 
     #[test]
-    fn replace_children_with_nothing() {
+    fn replace_children_with_nothing() -> Result {
         let mut world = World::new();
         let parent = world.spawn_empty().id();
         let child_a = world.spawn_empty().id();
         let child_b = world.spawn_empty().id();
 
-        world.entity_mut(parent).add_children(&[child_a, child_b]);
+        world.entity_mut(parent).add_children(&[child_a, child_b])?;
 
         assert_eq!(world.entity(parent).get::<Children>().unwrap().len(), 2);
 
-        world.entity_mut(parent).replace_children(&[]);
+        world.entity_mut(parent).replace_children(&[])?;
 
         assert!(world.entity(child_a).get::<ChildOf>().is_none());
         assert!(world.entity(child_b).get::<ChildOf>().is_none());
+        Ok(())
     }
 
     #[test]
-    fn insert_same_child_twice() {
+    fn insert_same_child_twice() -> Result {
         let mut world = World::new();
 
         let parent = world.spawn_empty().id();
         let child = world.spawn_empty().id();
 
-        world.entity_mut(parent).add_child(child);
-        world.entity_mut(parent).add_child(child);
+        world.entity_mut(parent).add_child(child)?;
+        world.entity_mut(parent).add_child(child)?;
 
         let children = world.get::<Children>(parent).unwrap();
         assert_eq!(children.0, [child]);
@@ -887,10 +947,11 @@ mod tests {
             world.entity(child).get::<ChildOf>().unwrap(),
             &ChildOf(parent)
         );
+        Ok(())
     }
 
     #[test]
-    fn replace_with_difference() {
+    fn replace_with_difference() -> Result {
         let mut world = World::new();
 
         let parent = world.spawn_empty().id();
@@ -904,7 +965,7 @@ mod tests {
             &[],
             &[child_a, child_b],
             &[child_a, child_b],
-        );
+        )?;
 
         assert_eq!(
             world.entity(child_a).get::<ChildOf>().unwrap(),
@@ -924,7 +985,7 @@ mod tests {
             &[child_b],
             &[child_d, child_c, child_a],
             &[child_c, child_d],
-        );
+        )?;
         assert_eq!(
             world.entity(child_a).get::<ChildOf>().unwrap(),
             &ChildOf(parent)
@@ -948,16 +1009,17 @@ mod tests {
             &[child_a, child_d, child_c],
             &[],
             &[],
-        );
+        )?;
         assert!(!world.entity(parent).contains::<Children>());
         assert!(!world.entity(child_a).contains::<ChildOf>());
         assert!(!world.entity(child_b).contains::<ChildOf>());
         assert!(!world.entity(child_c).contains::<ChildOf>());
         assert!(!world.entity(child_d).contains::<ChildOf>());
+        Ok(())
     }
 
     #[test]
-    fn replace_with_difference_on_empty() {
+    fn replace_with_difference_on_empty() -> Result {
         let mut world = World::new();
 
         let parent = world.spawn_empty().id();
@@ -965,14 +1027,15 @@ mod tests {
 
         world
             .entity_mut(parent)
-            .replace_children_with_difference(&[child_a], &[], &[]);
+            .replace_children_with_difference(&[child_a], &[], &[])?;
 
         assert!(!world.entity(parent).contains::<Children>());
         assert!(!world.entity(child_a).contains::<ChildOf>());
+        Ok(())
     }
 
     #[test]
-    fn replace_with_difference_totally_new_children() {
+    fn replace_with_difference_totally_new_children() -> Result {
         let mut world = World::new();
 
         let parent = world.spawn_empty().id();
@@ -986,7 +1049,7 @@ mod tests {
             &[],
             &[child_a, child_b],
             &[child_a, child_b],
-        );
+        )?;
 
         assert_eq!(
             world.entity(child_a).get::<ChildOf>().unwrap(),
@@ -1006,7 +1069,7 @@ mod tests {
             &[child_b, child_a],
             &[child_d, child_c],
             &[child_c, child_d],
-        );
+        )?;
         assert_eq!(
             world.entity(child_c).get::<ChildOf>().unwrap(),
             &ChildOf(parent)
@@ -1021,10 +1084,11 @@ mod tests {
         );
         assert!(!world.entity(child_a).contains::<ChildOf>());
         assert!(!world.entity(child_b).contains::<ChildOf>());
+        Ok(())
     }
 
     #[test]
-    fn replace_children_order() {
+    fn replace_children_order() -> Result {
         let mut world = World::new();
 
         let parent = world.spawn_empty().id();
@@ -1034,7 +1098,7 @@ mod tests {
         let child_d = world.spawn_empty().id();
 
         let initial_order = [child_a, child_b, child_c, child_d];
-        world.entity_mut(parent).add_children(&initial_order);
+        world.entity_mut(parent).add_children(&initial_order)?;
 
         assert_eq!(
             world.entity_mut(parent).get::<Children>().unwrap().0,
@@ -1042,13 +1106,14 @@ mod tests {
         );
 
         let new_order = [child_d, child_b, child_a, child_c];
-        world.entity_mut(parent).replace_children(&new_order);
+        world.entity_mut(parent).replace_children(&new_order)?;
 
         assert_eq!(world.entity(parent).get::<Children>().unwrap().0, new_order);
+        Ok(())
     }
 
     #[test]
-    fn replace_children_duplicates() {
+    fn replace_children_duplicates() -> Result {
         let mut world = World::new();
 
         let parent = world.spawn_empty().id();
@@ -1057,8 +1122,8 @@ mod tests {
 
         world
             .entity_mut(parent)
-            .add_children(&[child_a])
-            .replace_children(&[child_a, child_a]);
+            .add_children(&[child_a])?
+            .replace_children(&[child_a, child_a])?;
 
         assert_eq!(world.entity(parent).get::<Children>().unwrap().0, [child_a]);
 
@@ -1068,8 +1133,8 @@ mod tests {
 
         world
             .entity_mut(parent)
-            .add_children(&[child_b])
-            .replace_children(&[child_a, child_b, child_a]);
+            .add_children(&[child_b])?
+            .replace_children(&[child_a, child_b, child_a])?;
 
         assert_eq!(
             world.entity(parent).get::<Children>().unwrap().0,
@@ -1080,13 +1145,14 @@ mod tests {
 
         world
             .entity_mut(parent)
-            .add_children(&[child_a])
-            .replace_children(&[child_a, child_b, child_a]);
+            .add_children(&[child_a])?
+            .replace_children(&[child_a, child_b, child_a])?;
 
         assert_eq!(
             world.entity(parent).get::<Children>().unwrap().0,
             [child_a, child_b]
         );
+        Ok(())
     }
 
     #[test]
@@ -1103,12 +1169,14 @@ mod tests {
 
         world
             .entity_mut(parent)
-            .replace_children_with_difference(&[], &[child_a], &[child_a]);
+            .replace_children_with_difference(&[], &[child_a], &[child_a])
+            .unwrap();
 
         // This should panic
         world
             .entity_mut(parent)
-            .replace_children_with_difference(&[child_a], &[child_a], &[]);
+            .replace_children_with_difference(&[child_a], &[child_a], &[])
+            .unwrap();
     }
 
     #[test]
@@ -1126,14 +1194,14 @@ mod tests {
 
         world
             .entity_mut(parent)
-            .replace_children_with_difference(&[], &[child_a], &[child_a]);
+            .replace_children_with_difference(&[], &[child_a], &[child_a])
+            .unwrap();
 
         // This should panic
-        world.entity_mut(parent).replace_children_with_difference(
-            &[child_b],
-            &[child_a, child_b],
-            &[child_b],
-        );
+        world
+            .entity_mut(parent)
+            .replace_children_with_difference(&[child_b], &[child_a, child_b], &[child_b])
+            .unwrap();
     }
 
     #[test]
@@ -1150,10 +1218,9 @@ mod tests {
         let child_b = world.spawn_empty().id();
 
         // This should panic
-        world.entity_mut(parent).replace_children_with_difference(
-            &[],
-            &[child_a, child_b],
-            &[child_a],
-        );
+        world
+            .entity_mut(parent)
+            .replace_children_with_difference(&[], &[child_a, child_b], &[child_a])
+            .unwrap();
     }
 }

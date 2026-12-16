@@ -92,7 +92,7 @@ fn setup_ui_test_app() -> App {
 }
 
 #[test]
-fn calc_layout_resolves_percentages_and_updates_context() {
+fn calc_layout_resolves_percentages_and_updates_context() -> Result {
     let mut app = setup_ui_test_app();
     let root = app
         .world_mut()
@@ -114,7 +114,7 @@ fn calc_layout_resolves_percentages_and_updates_context() {
             EmSize(10.0),
         ))
         .id();
-    app.world_mut().entity_mut(root).add_child(child);
+    app.world_mut().entity_mut(root).add_child(child)?;
     app.update();
     assert_eq!(
         app.world().get::<ComputedNode>(child).unwrap().size(),
@@ -156,10 +156,11 @@ fn calc_layout_resolves_percentages_and_updates_context() {
         app.world().get::<ComputedNode>(child).unwrap().size().x,
         230.0
     );
+    Ok(())
 }
 
 #[test]
-fn calc_layout_handles_containers_and_parent_width_based_padding() {
+fn calc_layout_handles_containers_and_parent_width_based_padding() -> Result {
     let mut app = setup_ui_test_app();
     let root = app
         .world_mut()
@@ -186,8 +187,8 @@ fn calc_layout_handles_containers_and_parent_width_based_padding() {
             ..default()
         })
         .id();
-    app.world_mut().entity_mut(root).add_child(child);
-    app.world_mut().entity_mut(child).add_child(grandchild);
+    app.world_mut().entity_mut(root).add_child(child)?;
+    app.world_mut().entity_mut(child).add_child(grandchild)?;
     app.update();
     assert_eq!(
         app.world().get::<ComputedNode>(child).unwrap().size(),
@@ -210,10 +211,11 @@ fn calc_layout_handles_containers_and_parent_width_based_padding() {
             .x,
         250.0
     );
+    Ok(())
 }
 
 #[test]
-fn calc_without_percent_contributes_to_intrinsic_size() {
+fn calc_without_percent_contributes_to_intrinsic_size() -> Result {
     let mut app = setup_ui_test_app();
     let root = app
         .world_mut()
@@ -232,8 +234,8 @@ fn calc_without_percent_contributes_to_intrinsic_size() {
             ..default()
         })
         .id();
-    app.world_mut().entity_mut(root).add_child(parent);
-    app.world_mut().entity_mut(parent).add_child(child);
+    app.world_mut().entity_mut(root).add_child(parent)?;
+    app.world_mut().entity_mut(parent).add_child(child)?;
     app.update();
     assert_eq!(
         app.world().get::<ComputedNode>(parent).unwrap().size().x,
@@ -246,10 +248,11 @@ fn calc_without_percent_contributes_to_intrinsic_size() {
         .calcs
         .0
         .is_empty());
+    Ok(())
 }
 
 #[test]
-fn calc_layout_margin_border_inset_gap_and_size_constraints() {
+fn calc_layout_margin_border_inset_gap_and_size_constraints() -> Result {
     let mut app = setup_ui_test_app();
     let root = app
         .world_mut()
@@ -283,7 +286,7 @@ fn calc_layout_margin_border_inset_gap_and_size_constraints() {
             ..default()
         })
         .id();
-    app.world_mut().entity_mut(root).add_children(&[a, b]);
+    app.world_mut().entity_mut(root).add_children(&[a, b])?;
     app.update();
 
     let node_a = app.world().get::<ComputedNode>(a).unwrap();
@@ -314,10 +317,11 @@ fn calc_layout_margin_border_inset_gap_and_size_constraints() {
             .x,
         45.0 + 180.0 + 10.0 + 22.0 + 50.0
     );
+    Ok(())
 }
 
 #[test]
-fn calc_layout_grid_tracks() {
+fn calc_layout_grid_tracks() -> Result {
     let mut app = setup_ui_test_app();
     let root = app
         .world_mut()
@@ -334,7 +338,7 @@ fn calc_layout_grid_tracks() {
         })
         .id();
     let children = [(); 4].map(|_| app.world_mut().spawn(Node::default()).id());
-    app.world_mut().entity_mut(root).add_children(&children);
+    app.world_mut().entity_mut(root).add_children(&children)?;
     app.update();
 
     let widths = children.map(|child| app.world().get::<ComputedNode>(child).unwrap().size().x);
@@ -344,10 +348,11 @@ fn calc_layout_grid_tracks() {
         app.world().get::<TaffyStyle>(root).unwrap().calcs.0.len(),
         4
     );
+    Ok(())
 }
 
 #[test]
-fn calc_layout_applies_scale_factor() {
+fn calc_layout_applies_scale_factor() -> Result {
     let mut app = setup_ui_test_app();
     app.world_mut().resource_mut::<UiScale>().0 = 2.0;
     let root = app
@@ -366,16 +371,17 @@ fn calc_layout_applies_scale_factor() {
             ..default()
         })
         .id();
-    app.world_mut().entity_mut(root).add_child(child);
+    app.world_mut().entity_mut(root).add_child(child)?;
     app.update();
     assert_eq!(
         app.world().get::<ComputedNode>(child).unwrap().size(),
         Vec2::new(180.0, 30.0)
     );
+    Ok(())
 }
 
 #[test]
-fn ui_nodes_with_percent_100_dimensions_should_fill_their_parent() {
+fn ui_nodes_with_percent_100_dimensions_should_fill_their_parent() -> Result {
     let mut app = setup_ui_test_app();
 
     let world = app.world_mut();
@@ -393,7 +399,7 @@ fn ui_nodes_with_percent_100_dimensions_should_fill_their_parent() {
             ..default()
         })
         .id();
-    world.entity_mut(ui_root).add_child(ui_child);
+    world.entity_mut(ui_root).add_child(ui_child)?;
 
     app.update();
 
@@ -407,6 +413,7 @@ fn ui_nodes_with_percent_100_dimensions_should_fill_their_parent() {
         assert_eq!(layout.size.width, TARGET_WIDTH as f32);
         assert_eq!(layout.size.height, TARGET_HEIGHT as f32);
     }
+    Ok(())
 }
 
 #[test]
@@ -505,13 +512,13 @@ fn node_removal_and_reinsert_should_work() {
 }
 
 #[test]
-fn node_addition_should_sync_children() {
+fn node_addition_should_sync_children() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
     // spawn an invalid UI root node
     let child = world.spawn(Node::default()).id();
-    let root = world.spawn(()).add_child(child).id();
+    let root = world.spawn(()).add_child(child)?.id();
 
     app.update();
     assert!(!app
@@ -528,17 +535,18 @@ fn node_addition_should_sync_children() {
         .world()
         .get::<ComputedLayout>(child)
         .is_some_and(ComputedLayout::has_layout));
+    Ok(())
 }
 
 #[test]
-fn node_addition_should_sync_parent_and_children() {
+fn node_addition_should_sync_parent_and_children() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
     let d = world.spawn(Node::default()).id();
-    let c = world.spawn(()).add_child(d).id();
+    let c = world.spawn(()).add_child(d)?.id();
     let b = world.spawn(Node::default()).id();
-    let a = world.spawn(Node::default()).add_children(&[b, c]).id();
+    let a = world.spawn(Node::default()).add_children(&[b, c])?.id();
 
     app.update();
     assert!(!app
@@ -556,6 +564,7 @@ fn node_addition_should_sync_parent_and_children() {
             .get::<ComputedLayout>(entity)
             .is_some_and(ComputedLayout::has_layout));
     }
+    Ok(())
 }
 
 /// regression test for >=0.13.1 root node layouts
@@ -848,7 +857,7 @@ fn fixed_root_is_a_root_node() {
 }
 
 #[test]
-fn swap_fixed_nodes() {
+fn swap_fixed_nodes() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -923,7 +932,7 @@ fn swap_fixed_nodes() {
         TARGET_WIDTH as f32 * 0.5
     );
 
-    world.entity_mut(b).remove::<ChildOf>().add_child(a);
+    world.entity_mut(b).remove::<ChildOf>().add_child(a)?;
 
     app.update();
     let world = app.world_mut();
@@ -977,10 +986,11 @@ fn swap_fixed_nodes() {
             .width,
         TARGET_WIDTH as f32 * 0.5 * 0.2
     );
+    Ok(())
 }
 
 #[test]
-fn fixed_node_children() {
+fn fixed_node_children() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -1012,7 +1022,7 @@ fn fixed_node_children() {
             height: Val::Px(100.),
             ..default()
         })
-        .add_children(&[a, b, c])
+        .add_children(&[a, b, c])?
         .id();
 
     app.update();
@@ -1100,10 +1110,11 @@ fn fixed_node_children() {
             TARGET_WIDTH as f32 * 0.5
         );
     }
+    Ok(())
 }
 
 #[test]
-fn reparenting_recomputes_from_current_entity_tree() {
+fn reparenting_recomputes_from_current_entity_tree() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -1129,7 +1140,7 @@ fn reparenting_recomputes_from_current_entity_tree() {
         })
         .id();
 
-    world.entity_mut(root_a).add_child(child);
+    world.entity_mut(root_a).add_child(child)?;
     app.update();
     assert_eq!(
         app.world()
@@ -1143,8 +1154,8 @@ fn reparenting_recomputes_from_current_entity_tree() {
     );
 
     let world = app.world_mut();
-    world.entity_mut(root_a).detach_child(child);
-    world.entity_mut(root_b).add_child(child);
+    world.entity_mut(root_a).detach_child(child)?;
+    world.entity_mut(root_b).add_child(child)?;
     app.update();
     assert_eq!(
         app.world()
@@ -1156,10 +1167,11 @@ fn reparenting_recomputes_from_current_entity_tree() {
             .width,
         200.
     );
+    Ok(())
 }
 
 #[test]
-fn child_style_change_invalidates_parent_cache() {
+fn child_style_change_invalidates_parent_cache() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -1176,7 +1188,7 @@ fn child_style_change_invalidates_parent_cache() {
             height: px(20.),
             ..default()
         })
-        .add_child(child)
+        .add_child(child)?
         .id();
 
     app.update();
@@ -1210,6 +1222,7 @@ fn child_style_change_invalidates_parent_cache() {
             .width,
         75.
     );
+    Ok(())
 }
 
 #[test]
@@ -1344,7 +1357,7 @@ fn measure_funcs_persist_until_cleared() {
 }
 
 #[test]
-fn get_layout_can_return_unrounded_layout() {
+fn get_layout_can_return_unrounded_layout() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -1362,7 +1375,7 @@ fn get_layout_can_return_unrounded_layout() {
             ..default()
         })
         .id();
-    world.entity_mut(root).add_child(child);
+    world.entity_mut(root).add_child(child)?;
 
     app.update();
 
@@ -1380,6 +1393,7 @@ fn get_layout_can_return_unrounded_layout() {
         .0;
     assert_eq!(unrounded.size.width, 50.5);
     assert_ne!(rounded.size.width, unrounded.size.width);
+    Ok(())
 }
 
 #[test]
@@ -1543,7 +1557,7 @@ fn ui_rounding_test() {
 }
 
 #[test]
-fn no_camera_ui() {
+fn no_camera_ui() -> Result {
     let mut app = App::new();
 
     app.add_systems(
@@ -1585,9 +1599,10 @@ fn no_camera_ui() {
             ..default()
         })
         .id();
-    world.entity_mut(ui_root).add_child(ui_child);
+    world.entity_mut(ui_root).add_child(ui_child)?;
 
     app.update();
+    Ok(())
 }
 
 #[test]
@@ -1706,7 +1721,7 @@ fn removing_node_from_ui_child_should_relayout_parent() {
 }
 
 #[test]
-fn block_layouts_margins_collapse() {
+fn block_layouts_margins_collapse() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let a = world
@@ -1728,7 +1743,7 @@ fn block_layouts_margins_collapse() {
             display: Display::Block,
             ..default()
         })
-        .add_children(&[a, b]);
+        .add_children(&[a, b])?;
 
     app.update();
 
@@ -1740,10 +1755,11 @@ fn block_layouts_margins_collapse() {
     let a_bottom = 0.5 * computed_a.size.y + transform_a.affine().translation.y;
     let b_top = -0.5 * computed_b.size.y + transform_b.affine().translation.y;
     assert!((b_top - a_bottom - 100.).abs() <= 1e-5);
+    Ok(())
 }
 
 #[test]
-fn block_layouts_nested_margins_collapse() {
+fn block_layouts_nested_margins_collapse() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let a = world
@@ -1764,7 +1780,7 @@ fn block_layouts_nested_margins_collapse() {
             display: Display::Block,
             ..default()
         })
-        .add_child(nested_child)
+        .add_child(nested_child)?
         .id();
     let b = world
         .spawn(Node {
@@ -1777,7 +1793,7 @@ fn block_layouts_nested_margins_collapse() {
             display: Display::Block,
             ..default()
         })
-        .add_children(&[a, nested, b]);
+        .add_children(&[a, nested, b])?;
 
     app.update();
 
@@ -1789,10 +1805,11 @@ fn block_layouts_nested_margins_collapse() {
     let a_bottom = 0.5 * computed_a.size.y + transform_a.affine().translation.y;
     let b_top = -0.5 * computed_b.size.y + transform_b.affine().translation.y;
     assert!((b_top - a_bottom - 40.).abs() <= 1e-5);
+    Ok(())
 }
 
 #[test]
-fn block_layouts_respect_align_content() {
+fn block_layouts_respect_align_content() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let child = world
@@ -1808,7 +1825,7 @@ fn block_layouts_respect_align_content() {
             height: px(100),
             ..default()
         })
-        .add_child(child);
+        .add_child(child)?;
 
     app.update();
 
@@ -1818,6 +1835,7 @@ fn block_layouts_respect_align_content() {
             .map(|transform| transform.translation.y),
         Some(90.)
     );
+    Ok(())
 }
 
 #[test]
@@ -2174,7 +2192,7 @@ fn fixed_node_doesnt_propagate_parents_uitransform() {
 }
 
 #[test]
-fn clipping_updates_on_layout_changes() {
+fn clipping_updates_on_layout_changes() -> Result {
     let mut app = setup_ui_test_app();
 
     let child = app.world_mut().spawn(Node::default()).id();
@@ -2186,7 +2204,7 @@ fn clipping_updates_on_layout_changes() {
             overflow: Overflow::clip(),
             ..default()
         },))
-        .add_child(child)
+        .add_child(child)?
         .id();
 
     app.update();
@@ -2200,24 +2218,25 @@ fn clipping_updates_on_layout_changes() {
         &initial_clip,
         app.world().get::<CalculatedClip>(child).unwrap()
     );
+    Ok(())
 }
 
 #[test]
-fn fixed_node_opens_new_clipping_context() {
+fn fixed_node_opens_new_clipping_context() -> Result {
     let mut app = setup_ui_test_app();
 
     let grandchild = app.world_mut().spawn(Node::default()).id();
     let child = app
         .world_mut()
         .spawn(Node::default())
-        .add_child(grandchild)
+        .add_child(grandchild)?
         .id();
     app.world_mut()
         .spawn(Node {
             overflow: Overflow::clip(),
             ..default()
         })
-        .add_child(child);
+        .add_child(child)?;
 
     app.update();
     assert_eq!(
@@ -2245,31 +2264,33 @@ fn fixed_node_opens_new_clipping_context() {
             .len(),
         1
     );
+    Ok(())
 }
 
 #[test]
-fn override_clip_opens_new_clipping_context() {
+fn override_clip_opens_new_clipping_context() -> Result {
     let mut app = setup_ui_test_app();
 
     let grandchild = app.world_mut().spawn(Node::default()).id();
     let child = app
         .world_mut()
         .spawn((Node::default(), OverrideClip))
-        .add_child(grandchild)
+        .add_child(grandchild)?
         .id();
     app.world_mut()
         .spawn(Node {
             overflow: Overflow::clip(),
             ..default()
         })
-        .add_child(child);
+        .add_child(child)?;
 
     app.update();
     assert!(app.world().get::<CalculatedClip>(grandchild).is_none());
+    Ok(())
 }
 
 #[test]
-fn ghost_nodes_flatten_layout_children() {
+fn ghost_nodes_flatten_layout_children() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -2280,14 +2301,14 @@ fn ghost_nodes_flatten_layout_children() {
             ..default()
         })
         .id();
-    let mid = world.spawn(GhostNode).add_child(child).id();
+    let mid = world.spawn(GhostNode).add_child(child)?.id();
     let root = world
         .spawn(Node {
             width: px(100.),
             height: px(20.),
             ..default()
         })
-        .add_child(mid)
+        .add_child(mid)?
         .id();
 
     app.update();
@@ -2319,6 +2340,7 @@ fn ghost_nodes_flatten_layout_children() {
         .0;
     assert_eq!(root_layout.size.width, 100.);
     assert_eq!(child_layout.size.width, 50.);
+    Ok(())
 }
 
 #[test]
@@ -2473,13 +2495,13 @@ fn layout_config_relayouts_on_remove_and_insert() {
 }
 
 #[test]
-fn unparenting_ghost_child_makes_child_layout_root() {
+fn unparenting_ghost_child_makes_child_layout_root() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
     let child = world.spawn(Node::default()).id();
-    let ghost = world.spawn(GhostNode).add_child(child).id();
-    let root = world.spawn(Node::default()).add_child(ghost).id();
+    let ghost = world.spawn(GhostNode).add_child(child)?.id();
+    let root = world.spawn(Node::default()).add_child(ghost)?.id();
 
     app.update();
 
@@ -2505,16 +2527,17 @@ fn unparenting_ghost_child_makes_child_layout_root() {
     assert!(computed_root.child_nodes().is_empty());
     assert!(computed_child.has_layout());
     assert!(computed_child.is_layout_root());
+    Ok(())
 }
 
 #[test]
-fn despawning_intermediate_ghost_child_makes_child_layout_root() {
+fn despawning_intermediate_ghost_child_makes_child_layout_root() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
     let child = world.spawn(Node::default()).id();
-    let ghost = world.spawn(GhostNode).add_child(child).id();
-    let root = world.spawn(Node::default()).add_child(ghost).id();
+    let ghost = world.spawn(GhostNode).add_child(child)?.id();
+    let root = world.spawn(Node::default()).add_child(ghost)?.id();
 
     app.update();
 
@@ -2533,16 +2556,17 @@ fn despawning_intermediate_ghost_child_makes_child_layout_root() {
     assert!(computed_child.child_nodes().is_empty());
     assert!(computed_child.has_layout());
     assert!(computed_child.is_layout_root());
+    Ok(())
 }
 
 #[test]
-fn adding_intermediate_ghost_node_includes_child_in_layout() {
+fn adding_intermediate_ghost_node_includes_child_in_layout() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
     let child = world.spawn(Node::default()).id();
-    let mid = world.spawn_empty().add_child(child).id();
-    let root = world.spawn(Node::default()).add_child(mid).id();
+    let mid = world.spawn_empty().add_child(child)?.id();
+    let root = world.spawn(Node::default()).add_child(mid)?.id();
 
     app.update();
 
@@ -2562,16 +2586,17 @@ fn adding_intermediate_ghost_node_includes_child_in_layout() {
 
     let computed_child = app.world().get::<ComputedLayout>(child).unwrap();
     assert!(computed_child.has_layout());
+    Ok(())
 }
 
 #[test]
-fn removing_intermediate_ghost_node_excludes_child_from_layout() {
+fn removing_intermediate_ghost_node_excludes_child_from_layout() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
     let child = world.spawn(Node::default()).id();
-    let mid = world.spawn(GhostNode).add_child(child).id();
-    let root = world.spawn(Node::default()).add_child(mid).id();
+    let mid = world.spawn(GhostNode).add_child(child)?.id();
+    let root = world.spawn(Node::default()).add_child(mid)?.id();
 
     app.update();
 
@@ -2589,17 +2614,18 @@ fn removing_intermediate_ghost_node_excludes_child_from_layout() {
 
     let computed_child = app.world().get::<ComputedLayout>(child).unwrap();
     assert!(!computed_child.has_layout());
+    Ok(())
 }
 
 #[test]
-fn fixed_child_of_ghost_is_separate_layout_root() {
+fn fixed_child_of_ghost_is_separate_layout_root() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
     let fixed = world.spawn((Node::default(), FixedNode)).id();
     let child = world.spawn(Node::default()).id();
-    let ghost = world.spawn(GhostNode).add_children(&[fixed, child]).id();
-    let root = world.spawn(Node::default()).add_child(ghost).id();
+    let ghost = world.spawn(GhostNode).add_children(&[fixed, child])?.id();
+    let root = world.spawn(Node::default()).add_child(ghost)?.id();
 
     app.update();
     let computed_root = app.world().get::<ComputedLayout>(root).unwrap();
@@ -2616,10 +2642,11 @@ fn fixed_child_of_ghost_is_separate_layout_root() {
     let computed_child = app.world().get::<ComputedLayout>(child).unwrap();
     assert!(computed_child.has_layout());
     assert!(!computed_child.is_layout_root());
+    Ok(())
 }
 
 #[test]
-fn unghost_ghost_node_with_fixed_and_normal_children() {
+fn unghost_ghost_node_with_fixed_and_normal_children() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -2633,7 +2660,7 @@ fn unghost_ghost_node_with_fixed_and_normal_children() {
         ))
         .id();
     let child = world.spawn(Node::default()).id();
-    let ghost = world.spawn(GhostNode).add_children(&[fixed, child]).id();
+    let ghost = world.spawn(GhostNode).add_children(&[fixed, child])?.id();
 
     app.update();
 
@@ -2677,10 +2704,11 @@ fn unghost_ghost_node_with_fixed_and_normal_children() {
     let computed_child = app.world().get::<ComputedLayout>(child).unwrap();
     assert!(computed_child.has_layout());
     assert!(!computed_child.is_layout_root());
+    Ok(())
 }
 
 #[test]
-fn removing_and_replacing_intermediate_ghost_should_relayout_parent() {
+fn removing_and_replacing_intermediate_ghost_should_relayout_parent() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -2701,9 +2729,9 @@ fn removing_and_replacing_intermediate_ghost_should_relayout_parent() {
             },
             GhostNode,
         ))
-        .add_child(child)
+        .add_child(child)?
         .id();
-    let root = world.spawn(Node::default()).add_child(ghost).id();
+    let root = world.spawn(Node::default()).add_child(ghost)?.id();
 
     app.update();
 
@@ -2732,10 +2760,11 @@ fn removing_and_replacing_intermediate_ghost_should_relayout_parent() {
         .unwrap()
         .size()
         .abs_diff_eq(Vec2::new(50., 30.), 1e-5));
+    Ok(())
 }
 
 #[test]
-fn computed_nodes_of_leaf_nodes_are_updated() {
+fn computed_nodes_of_leaf_nodes_are_updated() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -2746,7 +2775,7 @@ fn computed_nodes_of_leaf_nodes_are_updated() {
             ..default()
         })
         .id();
-    world.spawn(Node::default()).add_child(child);
+    world.spawn(Node::default()).add_child(child)?;
 
     app.update();
 
@@ -2757,10 +2786,11 @@ fn computed_nodes_of_leaf_nodes_are_updated() {
         .unwrap()
         .size()
         .abs_diff_eq(Vec2::new(50., 30.), 1e-5));
+    Ok(())
 }
 
 #[test]
-fn computed_nodes_of_ghost_parented_leaf_nodes_are_updated() {
+fn computed_nodes_of_ghost_parented_leaf_nodes_are_updated() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -2771,8 +2801,8 @@ fn computed_nodes_of_ghost_parented_leaf_nodes_are_updated() {
             ..default()
         })
         .id();
-    let ghost = world.spawn(GhostNode).add_child(child).id();
-    world.spawn(Node::default()).add_child(ghost);
+    let ghost = world.spawn(GhostNode).add_child(child)?.id();
+    world.spawn(Node::default()).add_child(ghost)?;
 
     app.update();
 
@@ -2783,10 +2813,11 @@ fn computed_nodes_of_ghost_parented_leaf_nodes_are_updated() {
         .unwrap()
         .size()
         .abs_diff_eq(Vec2::new(50., 30.), 1e-5));
+    Ok(())
 }
 
 #[test]
-fn reflowed_siblings_are_updated() {
+fn reflowed_siblings_are_updated() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -2808,7 +2839,7 @@ fn reflowed_siblings_are_updated() {
             flex_direction: FlexDirection::RowReverse,
             ..default()
         })
-        .add_children(&[a, b]);
+        .add_children(&[a, b])?;
 
     app.update();
     let world = app.world_mut();
@@ -2829,24 +2860,25 @@ fn reflowed_siblings_are_updated() {
         b_translation,
         world.get::<UiGlobalTransform>(b).unwrap().translation
     );
+    Ok(())
 }
 
 #[test]
-fn clipping_updates_when_override_clip_is_inserted_or_removed() {
+fn clipping_updates_when_override_clip_is_inserted_or_removed() -> Result {
     let mut app = setup_ui_test_app();
 
     let grandchild = app.world_mut().spawn(Node::default()).id();
     let child = app
         .world_mut()
         .spawn(Node::default())
-        .add_child(grandchild)
+        .add_child(grandchild)?
         .id();
     app.world_mut()
         .spawn(Node {
             overflow: Overflow::clip(),
             ..default()
         })
-        .add_child(child);
+        .add_child(child)?;
 
     app.update();
     let world = app.world_mut();
@@ -2866,17 +2898,18 @@ fn clipping_updates_when_override_clip_is_inserted_or_removed() {
     let world = app.world_mut();
 
     assert!(world.get::<CalculatedClip>(grandchild).is_some());
+    Ok(())
 }
 
 #[test]
-fn changing_ghost_nodes_ui_transform_translates_child() {
+fn changing_ghost_nodes_ui_transform_translates_child() -> Result {
     let mut app = setup_ui_test_app();
 
     let world = app.world_mut();
 
     let child = world.spawn(Node::default()).id();
-    let ghost = world.spawn(GhostNode).add_child(child).id();
-    let root = world.spawn(Node::default()).add_child(ghost).id();
+    let ghost = world.spawn(GhostNode).add_child(child)?.id();
+    let root = world.spawn(Node::default()).add_child(ghost)?.id();
 
     app.update();
     let world = app.world_mut();
@@ -2914,10 +2947,11 @@ fn changing_ghost_nodes_ui_transform_translates_child() {
         world.get::<UiGlobalTransform>(root).unwrap().translation,
         Vec2::ZERO
     );
+    Ok(())
 }
 
 #[test]
-fn ghost_nodes_global_transform_persists_update() {
+fn ghost_nodes_global_transform_persists_update() -> Result {
     let mut app = setup_ui_test_app();
 
     let world = app.world_mut();
@@ -2930,9 +2964,9 @@ fn ghost_nodes_global_transform_persists_update() {
             GhostNode,
             UiTransform::from_translation(Val2::px(translation.x, translation.y)),
         ))
-        .add_child(child)
+        .add_child(child)?
         .id();
-    let root = world.spawn(Node::default()).add_child(ghost).id();
+    let root = world.spawn(Node::default()).add_child(ghost)?.id();
 
     app.update();
     let world = app.world_mut();
@@ -2968,10 +3002,11 @@ fn ghost_nodes_global_transform_persists_update() {
         world.get::<UiGlobalTransform>(root).unwrap().translation,
         Vec2::ZERO
     );
+    Ok(())
 }
 
 #[test]
-fn nodes_that_are_parented_to_a_non_ui_node_are_cleared() {
+fn nodes_that_are_parented_to_a_non_ui_node_are_cleared() -> Result {
     let mut app = setup_ui_test_app();
 
     let world = app.world_mut();
@@ -2990,7 +3025,7 @@ fn nodes_that_are_parented_to_a_non_ui_node_are_cleared() {
             ..default()
         })
         .id();
-    let non_ui_root = world.spawn_empty().add_child(child).id();
+    let non_ui_root = world.spawn_empty().add_child(child)?.id();
 
     app.update();
     let world = app.world_mut();
@@ -3022,10 +3057,11 @@ fn nodes_that_are_parented_to_a_non_ui_node_are_cleared() {
         world.get::<ComputedNode>(child).unwrap().size(),
         Vec2::splat(10.)
     );
+    Ok(())
 }
 
 #[test]
-fn fixed_nodes_that_are_parented_to_a_non_ui_node_are_cleared() {
+fn fixed_nodes_that_are_parented_to_a_non_ui_node_are_cleared() -> Result {
     let mut app = setup_ui_test_app();
 
     let world = app.world_mut();
@@ -3050,7 +3086,7 @@ fn fixed_nodes_that_are_parented_to_a_non_ui_node_are_cleared() {
             },
         ))
         .id();
-    let non_ui_root = world.spawn_empty().add_child(child).id();
+    let non_ui_root = world.spawn_empty().add_child(child)?.id();
 
     app.update();
     let world = app.world_mut();
@@ -3082,10 +3118,11 @@ fn fixed_nodes_that_are_parented_to_a_non_ui_node_are_cleared() {
         world.get::<ComputedNode>(child).unwrap().size(),
         Vec2::splat(10.)
     );
+    Ok(())
 }
 
 #[test]
-fn nodes_that_become_ghosts_and_are_detached_at_the_same_time_are_cleared() {
+fn nodes_that_become_ghosts_and_are_detached_at_the_same_time_are_cleared() -> Result {
     let mut app = setup_ui_test_app();
 
     let world = app.world_mut();
@@ -3097,7 +3134,7 @@ fn nodes_that_become_ghosts_and_are_detached_at_the_same_time_are_cleared() {
             ..default()
         })
         .id();
-    let root = world.spawn(Node::default()).add_child(child).id();
+    let root = world.spawn(Node::default()).add_child(child)?.id();
 
     app.update();
     let world = app.world_mut();
@@ -3112,6 +3149,7 @@ fn nodes_that_become_ghosts_and_are_detached_at_the_same_time_are_cleared() {
         world.get::<ComputedNode>(child).unwrap().size(),
         Vec2::splat(0.)
     );
+    Ok(())
 }
 
 #[test]
@@ -3227,7 +3265,7 @@ fn scrolling_with_borders_should_clamp_to_padding_box() {
 }
 
 #[test]
-fn geometry_updates_skip_clean_subtrees() {
+fn geometry_updates_skip_clean_subtrees() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let grandchild = world
@@ -3243,7 +3281,7 @@ fn geometry_updates_skip_clean_subtrees() {
             height: px(50.),
             ..default()
         })
-        .add_child(grandchild)
+        .add_child(grandchild)?
         .id();
     world
         .spawn(Node {
@@ -3251,7 +3289,7 @@ fn geometry_updates_skip_clean_subtrees() {
             height: px(100.),
             ..default()
         })
-        .add_child(child);
+        .add_child(child)?;
 
     app.update();
 
@@ -3292,10 +3330,11 @@ fn geometry_updates_skip_clean_subtrees() {
         wrong_translation,
         "updated a clean subtree"
     );
+    Ok(())
 }
 
 #[test]
-fn percentage_sizes_are_based_on_closest_non_ghost_ancestor() {
+fn percentage_sizes_are_based_on_closest_non_ghost_ancestor() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let descendant2 = world
@@ -3306,7 +3345,7 @@ fn percentage_sizes_are_based_on_closest_non_ghost_ancestor() {
             ..default()
         })
         .id();
-    let ghost2 = world.spawn(GhostNode).add_child(descendant2).id();
+    let ghost2 = world.spawn(GhostNode).add_child(descendant2)?.id();
     let descendant1 = world
         .spawn(Node {
             position_type: PositionType::Absolute,
@@ -3317,7 +3356,7 @@ fn percentage_sizes_are_based_on_closest_non_ghost_ancestor() {
         .id();
     let ghost1 = world
         .spawn(GhostNode)
-        .add_children(&[ghost2, descendant1])
+        .add_children(&[ghost2, descendant1])?
         .id();
     let root = world
         .spawn(Node {
@@ -3325,7 +3364,7 @@ fn percentage_sizes_are_based_on_closest_non_ghost_ancestor() {
             height: px(100.),
             ..default()
         })
-        .add_child(ghost1)
+        .add_child(ghost1)?
         .id();
 
     app.update();
@@ -3347,10 +3386,11 @@ fn percentage_sizes_are_based_on_closest_non_ghost_ancestor() {
     assert_eq!(world.get::<ComputedNode>(descendant1).unwrap().size.y, 300.);
     assert_eq!(world.get::<ComputedNode>(descendant2).unwrap().size.x, 200.);
     assert_eq!(world.get::<ComputedNode>(descendant2).unwrap().size.y, 300.);
+    Ok(())
 }
 
 #[test]
-fn percentage_sizes_are_updated_after_intermediate_ghost_insertion_and_removal() {
+fn percentage_sizes_are_updated_after_intermediate_ghost_insertion_and_removal() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let descendant = world
@@ -3366,7 +3406,7 @@ fn percentage_sizes_are_updated_after_intermediate_ghost_insertion_and_removal()
             height: px(50.),
             ..default()
         },))
-        .add_child(descendant)
+        .add_child(descendant)?
         .id();
     world
         .spawn(Node {
@@ -3374,7 +3414,7 @@ fn percentage_sizes_are_updated_after_intermediate_ghost_insertion_and_removal()
             height: px(100.),
             ..default()
         })
-        .add_child(mid);
+        .add_child(mid)?;
 
     app.update();
 
@@ -3395,20 +3435,21 @@ fn percentage_sizes_are_updated_after_intermediate_ghost_insertion_and_removal()
     let world = app.world_mut();
     assert_eq!(world.get::<ComputedNode>(descendant).unwrap().size.x, 50.);
     assert_eq!(world.get::<ComputedNode>(descendant).unwrap().size.y, 50.);
+    Ok(())
 }
 
 #[test]
-fn adding_fixednode_clears_inherited_clipping() {
+fn adding_fixednode_clears_inherited_clipping() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let descendant = world.spawn(Node::default()).id();
-    let mid = world.spawn(Node::default()).add_child(descendant).id();
+    let mid = world.spawn(Node::default()).add_child(descendant)?.id();
     world
         .spawn(Node {
             overflow: Overflow::clip(),
             ..default()
         })
-        .add_child(mid);
+        .add_child(mid)?;
 
     app.update();
 
@@ -3429,10 +3470,11 @@ fn adding_fixednode_clears_inherited_clipping() {
     let world = app.world();
     assert!(world.get::<CalculatedClip>(descendant).is_some());
     assert!(world.get::<CalculatedClip>(mid).is_some());
+    Ok(())
 }
 
 #[test]
-fn adding_fixednode_updates_sibling() {
+fn adding_fixednode_updates_sibling() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let child1 = world
@@ -3456,7 +3498,7 @@ fn adding_fixednode_updates_sibling() {
             height: px(100.),
             ..default()
         })
-        .add_children(&[child1, child2]);
+        .add_children(&[child1, child2])?;
 
     app.update();
 
@@ -3491,10 +3533,11 @@ fn adding_fixednode_updates_sibling() {
     let world = app.world_mut();
     assert_eq!(world.get::<ComputedNode>(child1).unwrap().size.x, 1000.);
     assert_eq!(world.get::<ComputedNode>(child2).unwrap().size.x, 1000.);
+    Ok(())
 }
 
 #[test]
-fn adding_fixednode_updates_sibling_clipping() {
+fn adding_fixednode_updates_sibling_clipping() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let descendant = world.spawn(Node::default()).id();
@@ -3512,7 +3555,7 @@ fn adding_fixednode_updates_sibling_clipping() {
             overflow: Overflow::clip(),
             ..default()
         })
-        .add_child(descendant)
+        .add_child(descendant)?
         .id();
     world
         .spawn(Node {
@@ -3520,7 +3563,7 @@ fn adding_fixednode_updates_sibling_clipping() {
             height: px(100.),
             ..default()
         })
-        .add_children(&[child1, child2]);
+        .add_children(&[child1, child2])?;
 
     app.update();
 
@@ -3552,6 +3595,7 @@ fn adding_fixednode_updates_sibling_clipping() {
             .width(),
         100.
     );
+    Ok(())
 }
 
 #[test]
@@ -3656,11 +3700,11 @@ fn computed_node_is_unchanged_after_ui_transform_updated() {
 }
 
 #[test]
-fn child_layout_change_does_not_mark_parent_self_dirty() {
+fn child_layout_change_does_not_mark_parent_self_dirty() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let child = world.spawn(Node::default()).id();
-    let parent = world.spawn(Node::default()).add_child(child).id();
+    let parent = world.spawn(Node::default()).add_child(child)?.id();
 
     app.update();
 
@@ -3671,10 +3715,11 @@ fn child_layout_change_does_not_mark_parent_self_dirty() {
     let computed_layout = app.world().get::<ComputedLayout>(parent).unwrap();
     assert!(computed_layout.subtree_dirty());
     assert!(!computed_layout.self_dirty());
+    Ok(())
 }
 
 #[test]
-fn child_layout_change_does_not_update_clean_sibling() {
+fn child_layout_change_does_not_update_clean_sibling() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let child = world
@@ -3690,7 +3735,7 @@ fn child_layout_change_does_not_update_clean_sibling() {
             height: px(100),
             ..default()
         })
-        .add_children(&[child, sibling]);
+        .add_children(&[child, sibling])?;
 
     app.update();
 
@@ -3708,10 +3753,11 @@ fn child_layout_change_does_not_update_clean_sibling() {
         world.get::<UiGlobalTransform>(sibling).unwrap().translation,
         wrong_translation
     );
+    Ok(())
 }
 
 #[test]
-fn clipping_updates_skip_clean_subtrees() {
+fn clipping_updates_skip_clean_subtrees() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let child = world.spawn(Node::default()).id();
@@ -3721,7 +3767,7 @@ fn clipping_updates_skip_clean_subtrees() {
             overflow: Overflow::clip(),
             ..default()
         })
-        .add_children(&[child, sibling]);
+        .add_children(&[child, sibling])?;
 
     app.update();
 
@@ -3739,15 +3785,16 @@ fn clipping_updates_skip_clean_subtrees() {
         .get::<CalculatedClip>(sibling)
         .unwrap()
         .is_fully_clipped());
+    Ok(())
 }
 
 #[test]
-fn computed_node_for_unreachable_node_should_be_unchanged() {
+fn computed_node_for_unreachable_node_should_be_unchanged() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let unreachable = world.spawn(Node::default()).id();
-    let non_ui_node = world.spawn_empty().add_child(unreachable).id();
-    world.spawn(Node::default()).add_child(non_ui_node);
+    let non_ui_node = world.spawn_empty().add_child(unreachable)?.id();
+    world.spawn(Node::default()).add_child(non_ui_node)?;
 
     app.update();
 
@@ -3769,15 +3816,16 @@ fn computed_node_for_unreachable_node_should_be_unchanged() {
             .unwrap()
             .last_changed()
     );
+    Ok(())
 }
 
 #[test]
-fn computed_layout_for_unreachable_node_should_be_clean() {
+fn computed_layout_for_unreachable_node_should_be_clean() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
     let unreachable = world.spawn(Node::default()).id();
-    let non_ui_node = world.spawn_empty().add_child(unreachable).id();
-    world.spawn(Node::default()).add_child(non_ui_node);
+    let non_ui_node = world.spawn_empty().add_child(unreachable)?.id();
+    world.spawn(Node::default()).add_child(non_ui_node)?;
 
     app.update();
 
@@ -3793,10 +3841,11 @@ fn computed_layout_for_unreachable_node_should_be_clean() {
     assert!(!c.self_dirty());
     assert!(!c.subtree_dirty());
     assert!(!c.layout_dirty());
+    Ok(())
 }
 
 #[test]
-fn changing_ghost_nodes_ui_transform_updates_descendant_clipping() {
+fn changing_ghost_nodes_ui_transform_updates_descendant_clipping() -> Result {
     let mut app = setup_ui_test_app();
 
     let world = app.world_mut();
@@ -3808,16 +3857,16 @@ fn changing_ghost_nodes_ui_transform_updates_descendant_clipping() {
             overflow: Overflow::clip(),
             ..default()
         })
-        .add_child(descendant)
+        .add_child(descendant)?
         .id();
-    let ghost = world.spawn(GhostNode).add_child(clipper).id();
+    let ghost = world.spawn(GhostNode).add_child(clipper)?.id();
     world
         .spawn(Node {
             width: px(100),
             height: px(100),
             ..default()
         })
-        .add_child(ghost);
+        .add_child(ghost)?;
 
     app.update();
 
@@ -3834,6 +3883,7 @@ fn changing_ghost_nodes_ui_transform_updates_descendant_clipping() {
     app.update();
 
     assert!(clip != *app.world().get::<CalculatedClip>(descendant).unwrap());
+    Ok(())
 }
 
 #[test]
@@ -4208,7 +4258,7 @@ fn text_wraps_at_the_width_it_was_measured_at() {
 }
 
 #[test]
-fn flattened_node_should_move_when_sibling_is_resized() {
+fn flattened_node_should_move_when_sibling_is_resized() -> Result {
     let mut app = setup_ui_test_app();
     let world = app.world_mut();
 
@@ -4224,13 +4274,13 @@ fn flattened_node_should_move_when_sibling_is_resized() {
             ..default()
         })
         .id();
-    let ghost = world.spawn(GhostNode).add_child(child).id();
+    let ghost = world.spawn(GhostNode).add_child(child)?.id();
     world
         .spawn(Node {
             width: px(100.),
             ..default()
         })
-        .add_children(&[sibling, ghost]);
+        .add_children(&[sibling, ghost])?;
 
     app.update();
     let x1 = app
@@ -4251,4 +4301,5 @@ fn flattened_node_should_move_when_sibling_is_resized() {
         .x;
 
     assert!(x1 != x2);
+    Ok(())
 }

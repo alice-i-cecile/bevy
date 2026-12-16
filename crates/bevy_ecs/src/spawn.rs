@@ -1,11 +1,14 @@
 //! Entity spawning abstractions, largely focused on spawning related hierarchies of entities. See [`related`](crate::related) and [`SpawnRelated`]
 //! for the best entry points into these APIs and examples of how to use them.
 
+use bevy_utils::prelude::DebugName;
+
 use crate::{
     bundle::{Bundle, DynamicBundle, InsertMode, NoBundleEffect},
     change_detection::MaybeLocation,
     entity::Entity,
-    relationship::{RelatedSpawner, Relationship, RelationshipTarget},
+    error::ErrorContext,
+    relationship::{RelatedSpawner, Relationship, RelationshipError, RelationshipTarget},
     world::{EntityWorldMut, World},
 };
 use alloc::vec::Vec;
@@ -199,12 +202,24 @@ impl<I> WithRelated<I> {
 impl<R: Relationship, I: Iterator<Item = Entity>> SpawnableList<R> for WithRelated<I> {
     fn spawn(mut this: MovingPtr<'_, Self>, world: &mut World, entity: Entity) {
         let related = (&mut this.0).collect::<Vec<_>>();
-        world.entity_mut(entity).add_related::<R>(&related);
+        if let Err(error) = world.entity_mut(entity).add_related::<R>(&related) {
+            report_spawn_error::<Self>(world, error);
+        }
     }
 
     fn size_hint(&self) -> usize {
         self.0.size_hint().0
     }
+}
+
+/// Reports an error from spawning related entities through the world's fallback error handler.
+fn report_spawn_error<T>(world: &World, error: RelationshipError) {
+    world.fallback_error_handler()(
+        error.into(),
+        ErrorContext::Command {
+            name: DebugName::type_name::<T>(),
+        },
+    );
 }
 
 /// A wrapper over an [`Entity`] indicating that an entity should be added.
@@ -235,7 +250,9 @@ pub struct WithOneRelated(pub Entity);
 
 impl<R: Relationship> SpawnableList<R> for WithOneRelated {
     fn spawn(this: MovingPtr<'_, Self>, world: &mut World, entity: Entity) {
-        world.entity_mut(entity).add_one_related::<R>(this.read().0);
+        if let Err(error) = world.entity_mut(entity).add_one_related::<R>(this.read().0) {
+            report_spawn_error::<Self>(world, error);
+        }
     }
 
     fn size_hint(&self) -> usize {

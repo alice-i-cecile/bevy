@@ -169,7 +169,8 @@ fn spawn_layout(world: &mut World, is_root: bool, n: u32, d: u32) -> Entity {
         }
         world
             .spawn((Node::default(), ChildOf(sub_root)))
-            .add_children(&children);
+            .add_children(&children)
+            .unwrap();
     }
 
     sub_root

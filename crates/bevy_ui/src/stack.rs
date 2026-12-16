@@ -349,6 +349,7 @@ fn update_uistack_recursive<'a>(
 
 #[cfg(test)]
 mod tests {
+    use bevy_ecs::error::Result;
     use bevy_ecs::{
         children,
         component::Component,
@@ -1210,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn reordering_children_reorders_their_same_layer_descendants() {
+    fn reordering_children_reorders_their_same_layer_descendants() -> Result {
         let mut world = World::default();
         world.init_resource::<UiStack>();
 
@@ -1230,10 +1231,11 @@ mod tests {
         schedule.run(&mut world);
         assert!(world.resource::<UiStack>().iter().eq([r, a, b, c, d]));
 
-        world.entity_mut(r).replace_children(&[b, a]);
+        world.entity_mut(r).replace_children(&[b, a])?;
         schedule.run(&mut world);
 
         assert!(world.resource::<UiStack>().iter().eq([r, b, a, d, c]));
+        Ok(())
     }
 
     #[test]
@@ -1326,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn computed_stack_indices_update_after_reordering_children() {
+    fn computed_stack_indices_update_after_reordering_children() -> Result {
         let mut world = World::default();
         world.init_resource::<UiStack>();
 
@@ -1340,13 +1342,14 @@ mod tests {
         schedule.run(&mut world);
         assert!(world.resource::<UiStack>().iter().eq([r, a, b]));
 
-        world.entity_mut(r).replace_children(&[b, a]);
+        world.entity_mut(r).replace_children(&[b, a])?;
         schedule.run(&mut world);
 
         assert!(world.resource::<UiStack>().iter().eq([r, b, a]));
         assert_eq!(world.get::<ComputedStackIndex>(r).unwrap().0, 0);
         assert_eq!(world.get::<ComputedStackIndex>(b).unwrap().0, 1);
         assert_eq!(world.get::<ComputedStackIndex>(a).unwrap().0, 2);
+        Ok(())
     }
 
     #[test]

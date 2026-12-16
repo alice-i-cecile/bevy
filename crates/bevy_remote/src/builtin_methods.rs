@@ -1556,7 +1556,9 @@ pub fn process_remote_reparent_entities_request(
             if entity == parent {
                 return Err(BrpError::self_reparent(entity));
             }
-            parent_commands.add_child(entity);
+            parent_commands
+                .add_child(entity)
+                .map_err(BrpError::internal)?;
         }
     }
     // If `None`, remove the entities' parents.

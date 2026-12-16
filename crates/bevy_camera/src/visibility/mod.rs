@@ -947,7 +947,7 @@ mod test {
     use bevy_app::prelude::*;
 
     #[test]
-    fn visibility_propagation() {
+    fn visibility_propagation() -> Result {
         let mut app = App::new();
         app.add_systems(Update, visibility_propagate_system);
 
@@ -959,13 +959,13 @@ mod test {
 
         app.world_mut()
             .entity_mut(root1)
-            .add_children(&[root1_child1, root1_child2]);
+            .add_children(&[root1_child1, root1_child2])?;
         app.world_mut()
             .entity_mut(root1_child1)
-            .add_children(&[root1_child1_grandchild1]);
+            .add_children(&[root1_child1_grandchild1])?;
         app.world_mut()
             .entity_mut(root1_child2)
-            .add_children(&[root1_child2_grandchild1]);
+            .add_children(&[root1_child2_grandchild1])?;
 
         let root2 = app.world_mut().spawn(Visibility::default()).id();
         let root2_child1 = app.world_mut().spawn(Visibility::default()).id();
@@ -975,13 +975,13 @@ mod test {
 
         app.world_mut()
             .entity_mut(root2)
-            .add_children(&[root2_child1, root2_child2]);
+            .add_children(&[root2_child1, root2_child2])?;
         app.world_mut()
             .entity_mut(root2_child1)
-            .add_children(&[root2_child1_grandchild1]);
+            .add_children(&[root2_child1_grandchild1])?;
         app.world_mut()
             .entity_mut(root2_child2)
-            .add_children(&[root2_child2_grandchild1]);
+            .add_children(&[root2_child2_grandchild1])?;
 
         app.update();
 
@@ -1033,10 +1033,11 @@ mod test {
             !is_visible(root2_child2_grandchild1),
             "child's invisibility propagates down to grandchild"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_visibility_propagation_on_parent_change() {
+    fn test_visibility_propagation_on_parent_change() -> Result {
         // Setup the world and schedule
         let mut app = App::new();
 
@@ -1051,7 +1052,7 @@ mod test {
         // Build hierarchy
         app.world_mut()
             .entity_mut(parent1)
-            .add_children(&[child1, child2]);
+            .add_children(&[child1, child2])?;
 
         // Run the system initially to set up visibility
         app.update();
@@ -1085,10 +1086,11 @@ mod test {
             is_visible(child2),
             "Child2 should inherit visibility from parent"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_visibility_propagation_on_parent_removed() {
+    fn test_visibility_propagation_on_parent_removed() -> Result {
         // Setup the world and schedule
         let mut app = App::new();
 
@@ -1099,7 +1101,7 @@ mod test {
         let child = app.world_mut().spawn((Visibility::Inherited,)).id();
 
         // Build hierarchy
-        app.world_mut().entity_mut(parent).add_children(&[child]);
+        app.world_mut().entity_mut(parent).add_children(&[child])?;
 
         // Run the system initially to set up visibility
         app.update();
@@ -1126,10 +1128,11 @@ mod test {
         // The child should now be visible as there is not parent to inherit
         // invisibility from.
         assert!(is_visible(&app, child), "Child should have become visible");
+        Ok(())
     }
 
     #[test]
-    fn visibility_propagation_unconditional_visible() {
+    fn visibility_propagation_unconditional_visible() -> Result {
         use Visibility::{Hidden, Inherited, Visible};
 
         let mut app = App::new();
@@ -1146,13 +1149,13 @@ mod test {
 
         app.world_mut()
             .entity_mut(root1)
-            .add_children(&[root1_child1, root1_child2]);
+            .add_children(&[root1_child1, root1_child2])?;
         app.world_mut()
             .entity_mut(root1_child1)
-            .add_children(&[root1_child1_grandchild1]);
+            .add_children(&[root1_child1_grandchild1])?;
         app.world_mut()
             .entity_mut(root1_child2)
-            .add_children(&[root1_child2_grandchild1]);
+            .add_children(&[root1_child2_grandchild1])?;
 
         app.update();
 
@@ -1185,10 +1188,11 @@ mod test {
         );
         assert!(is_visible(root2), "an inheriting root is visible");
         assert!(!is_visible(root3), "a hidden root is hidden");
+        Ok(())
     }
 
     #[test]
-    fn visibility_propagation_change_detection() {
+    fn visibility_propagation_change_detection() -> Result {
         let mut world = World::new();
         let mut schedule = Schedule::default();
         schedule.add_systems(visibility_propagate_system);
@@ -1198,13 +1202,13 @@ mod test {
         let id1 = world.spawn(Visibility::default()).id();
 
         let id2 = world.spawn(Visibility::default()).id();
-        world.entity_mut(id1).add_children(&[id2]);
+        world.entity_mut(id1).add_children(&[id2])?;
 
         let id3 = world.spawn(Visibility::Hidden).id();
-        world.entity_mut(id2).add_children(&[id3]);
+        world.entity_mut(id2).add_children(&[id3])?;
 
         let id4 = world.spawn(Visibility::default()).id();
-        world.entity_mut(id3).add_children(&[id4]);
+        world.entity_mut(id3).add_children(&[id4])?;
 
         // Test the hierarchy.
 
@@ -1261,17 +1265,18 @@ mod test {
         assert!(!q.get(&world, id2).unwrap().is_changed());
         assert!(!q.get(&world, id3).unwrap().is_changed());
         assert!(!q.get(&world, id4).unwrap().is_changed());
+        Ok(())
     }
 
     #[test]
-    fn visibility_propagation_with_invalid_parent() {
+    fn visibility_propagation_with_invalid_parent() -> Result {
         let mut world = World::new();
         let mut schedule = Schedule::default();
         schedule.add_systems(visibility_propagate_system);
 
         let parent = world.spawn(()).id();
         let child = world.spawn(Visibility::default()).id();
-        world.entity_mut(parent).add_children(&[child]);
+        world.entity_mut(parent).add_children(&[child])?;
 
         schedule.run(&mut world);
         world.clear_trackers();
@@ -1279,6 +1284,7 @@ mod test {
         let child_visible = world.entity(child).get::<InheritedVisibility>().unwrap().0;
         // defaults to same behavior of parent not found: visible = true
         assert!(child_visible);
+        Ok(())
     }
 
     #[test]

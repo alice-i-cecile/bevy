@@ -1392,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_leave_events() {
+    fn enter_leave_events() -> Result {
         // the bool distinguishes between different *_in_bounds bool vals
         #[derive(Resource, Default)]
         struct EnterEventCounts(HashMap<(Entity, bool), usize>);
@@ -1488,7 +1488,7 @@ mod tests {
         let parent = app
             .world_mut()
             .spawn_empty()
-            .add_children(&[child_one, child_two])
+            .add_children(&[child_one, child_two])?
             .observe(observe_enter)
             .observe(observe_leave)
             .id();
@@ -1577,6 +1577,7 @@ mod tests {
         assert_observer_event_counts(&app, child_two, 2, 0, 2, 0);
         app.world_mut().increment_change_tick();
         // ---
+        Ok(())
     }
 
     #[test]

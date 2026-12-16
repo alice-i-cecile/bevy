@@ -96,6 +96,7 @@ mod tests {
     use bevy_camera::ComputedCameraValues;
     use bevy_camera::RenderTargetInfo;
     use bevy_ecs::hierarchy::ChildOf;
+    use bevy_ecs::{entity::Entity, error::Result};
     use bevy_math::UVec2;
     use bevy_utils::default;
 
@@ -349,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn update_context_after_parented() {
+    fn update_context_after_parented() -> Result {
         let mut app = setup_test_app();
         let world = app.world_mut();
 
@@ -368,7 +369,7 @@ mod tests {
             Some(camera1)
         );
 
-        app.world_mut().entity_mut(parent).add_child(child);
+        app.world_mut().entity_mut(parent).add_child(child)?;
         app.update();
 
         assert_eq!(
@@ -378,10 +379,11 @@ mod tests {
                 .get(),
             Some(camera2)
         );
+        Ok(())
     }
 
     #[test]
-    fn update_context_after_parent_removed() {
+    fn update_context_after_parent_removed() -> Result {
         let mut app = setup_test_app();
         let world = app.world_mut();
 
@@ -424,7 +426,7 @@ mod tests {
 
         // `UiTargetCamera` is ignored on non-root UI nodes
         let uinode1 = world.spawn((Node::default(), UiTargetCamera(camera2))).id();
-        let uinode2 = world.spawn(Node::default()).add_child(uinode1).id();
+        let uinode2 = world.spawn(Node::default()).add_child(uinode1)?.id();
 
         app.update();
         let world = app.world_mut();
@@ -502,10 +504,11 @@ mod tests {
                 .unwrap(),
             camera1
         );
+        Ok(())
     }
 
     #[test]
-    fn update_great_grandchild() {
+    fn update_great_grandchild() -> Result {
         let mut app = setup_test_app();
         let world = app.world_mut();
 
@@ -529,11 +532,13 @@ mod tests {
             .id();
 
         let uinode = world.spawn(Node::default()).id();
+        let mut parent = Entity::PLACEHOLDER;
         world.spawn(Node::default()).with_children(|builder| {
             builder.spawn(Node::default()).with_children(|builder| {
-                builder.spawn(Node::default()).add_child(uinode);
+                parent = builder.spawn(Node::default()).id();
             });
         });
+        world.entity_mut(parent).add_child(uinode)?;
 
         app.update();
         let world = app.world_mut();
@@ -575,5 +580,6 @@ mod tests {
                 .scale_factor(),
             2.
         );
+        Ok(())
     }
 }

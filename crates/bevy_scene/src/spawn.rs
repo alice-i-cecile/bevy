@@ -875,12 +875,12 @@ mod tests {
 
     /// Tests that documented behavior of [`EntityWorldMutSceneExt::apply_scene`] is correct.
     #[test]
-    fn apply_scene_replaces_and_orphans_children() {
+    fn apply_scene_replaces_and_orphans_children() -> Result {
         let mut app = test_app();
         let world = app.world_mut();
 
         let pre_existing = world.spawn(PreExistingChild).id();
-        let root = world.spawn(Name::new("root")).add_child(pre_existing).id();
+        let root = world.spawn(Name::new("root")).add_child(pre_existing)?.id();
 
         assert_eq!(
             world.entity(root).get::<Children>().map(Children::len),
@@ -905,5 +905,6 @@ mod tests {
         // Pre-existing child entity still exists, but is no longer listed under root.
         assert!(world.get_entity(pre_existing).is_ok());
         assert!(!children.contains(&pre_existing));
+        Ok(())
     }
 }

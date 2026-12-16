@@ -522,13 +522,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn update_is_hovered_memoized() {
+    fn update_is_hovered_memoized() -> Result {
         let mut world = World::default();
         let camera = world.spawn(Camera::default()).id();
 
         // Setup entities
         let hovered_child = world.spawn_empty().id();
-        let hovered_entity = world.spawn(Hovered(false)).add_child(hovered_child).id();
+        let hovered_entity = world.spawn(Hovered(false)).add_child(hovered_child)?.id();
 
         // Setup hover map with hovered_entity hovered by mouse
         let mut hover_map = HoverMap::default();
@@ -573,6 +573,7 @@ mod tests {
         let hover = world.entity(hovered_entity).get_ref::<Hovered>().unwrap();
         assert!(!hover.get());
         assert!(hover.is_changed());
+        Ok(())
     }
 
     #[test]
@@ -638,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn update_is_hovered_direct_child() {
+    fn update_is_hovered_direct_child() -> Result {
         let mut world = World::default();
         let camera = world.spawn(Camera::default()).id();
 
@@ -646,7 +647,7 @@ mod tests {
         let hovered_child = world.spawn_empty().id();
         let hovered_entity = world
             .spawn(DirectlyHovered(false))
-            .add_child(hovered_child)
+            .add_child(hovered_child)?
             .id();
 
         // Setup hover map with hovered_entity hovered by mouse
@@ -675,6 +676,7 @@ mod tests {
             .unwrap();
         assert!(!hover.get());
         assert!(hover.is_changed());
+        Ok(())
     }
 
     fn make_hit(camera: Entity) -> HitData {

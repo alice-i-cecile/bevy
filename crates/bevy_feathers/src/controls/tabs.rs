@@ -1002,6 +1002,7 @@ impl Plugin for FeathersTabsPlugin {
 
 #[cfg(test)]
 mod tests {
+    use bevy_ecs::error::Result;
     use super::*;
     use bevy_app::{App, TaskPoolPlugin};
     use bevy_asset::{AssetApp, AssetPlugin};
@@ -1466,7 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn fillets_paint_only_the_selected_flare() {
+    fn fillets_paint_only_the_selected_flare() -> Result {
         let mut app = scene_app();
         app.insert_resource(UiTheme(crate::dark_theme::create_dark_theme()));
         let list = app
@@ -1544,7 +1545,7 @@ mod tests {
 
         app.world_mut()
             .entity_mut(list)
-            .insert_children(0, &[tabs[2]]);
+            .insert_children(0, &[tabs[2]])?;
         check(&mut app, tabs[2], "reordered");
 
         app.world_mut().entity_mut(tabs[2]).insert(TabDragging {
@@ -1553,6 +1554,7 @@ mod tests {
         check(&mut app, Entity::PLACEHOLDER, "dragging");
         app.world_mut().entity_mut(tabs[2]).remove::<TabDragging>();
         check(&mut app, tabs[2], "drag cancelled");
+        Ok(())
     }
 
     #[test]

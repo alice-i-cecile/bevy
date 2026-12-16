@@ -674,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn test_keyboard_events() {
+    fn test_keyboard_events() -> Result {
         fn get_gathered(app: &App, entity: Entity) -> &str {
             app.world()
                 .entity(entity)
@@ -710,7 +710,7 @@ mod tests {
         let entity_b = app
             .world_mut()
             .spawn((GatherKeyboardEvents::default(),))
-            .add_child(child_of_b)
+            .add_child(child_of_b)?
             .id();
 
         assert!(app.world().is_focused(entity_a));
@@ -801,6 +801,7 @@ mod tests {
                 assert!(world.is_focus_within_visible(child_of_b));
             })
             .unwrap();
+        Ok(())
     }
 
     #[test]

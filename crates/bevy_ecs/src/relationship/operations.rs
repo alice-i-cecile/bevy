@@ -320,6 +320,7 @@ impl World {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Result;
     use alloc::{sync::Arc, vec, vec::Vec};
     use std::sync::Mutex;
 
@@ -356,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_observers_see_both_sides() {
+    fn insert_observers_see_both_sides() -> Result {
         let mut world = World::new();
         let log = consistency_log!(world, Insert<ChildOf>);
         let parent = world.spawn_empty().id();
@@ -364,9 +365,9 @@ mod tests {
         let a = world.spawn_empty().id();
         let b = world.spawn_empty().id();
 
-        world.entity_mut(parent).add_related::<ChildOf>(&[a, b]);
+        world.entity_mut(parent).add_related::<ChildOf>(&[a, b])?;
         // Reparenting moves `a` out of `parent` in the same operation.
-        world.entity_mut(other).add_related::<ChildOf>(&[a]);
+        world.entity_mut(other).add_related::<ChildOf>(&[a])?;
 
         assert_eq!(
             *log.lock().unwrap(),
@@ -377,17 +378,18 @@ mod tests {
             ]
         );
         assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[b]);
+        Ok(())
     }
 
     #[test]
-    fn remove_observers_see_the_old_relationship() {
+    fn remove_observers_see_the_old_relationship() -> Result {
         let mut world = World::new();
         let log = consistency_log!(world, Remove<ChildOf>);
         let parent = world.spawn_empty().id();
         let a = world.spawn(ChildOf(parent)).id();
         let b = world.spawn(ChildOf(parent)).id();
 
-        world.entity_mut(parent).remove_related::<ChildOf>(&[a]);
+        world.entity_mut(parent).remove_related::<ChildOf>(&[a])?;
         world.entity_mut(parent).detach_all_related::<ChildOf>();
 
         assert_eq!(
@@ -395,10 +397,11 @@ mod tests {
             vec![(a, Some(parent), true), (b, Some(parent), true)]
         );
         assert!(!world.entity(parent).contains::<Children>());
+        Ok(())
     }
 
     #[test]
-    fn replace_related_is_one_operation() {
+    fn replace_related_is_one_operation() -> Result {
         let mut world = World::new();
         let inserted = consistency_log!(world, Insert<ChildOf>);
         let removed = consistency_log!(world, Remove<ChildOf>);
@@ -408,15 +411,18 @@ mod tests {
         let c = world.spawn_empty().id();
         inserted.lock().unwrap().clear();
 
-        world.entity_mut(parent).replace_related::<ChildOf>(&[c, b]);
+        world
+            .entity_mut(parent)
+            .replace_related::<ChildOf>(&[c, b])?;
 
         assert_eq!(*removed.lock().unwrap(), vec![(a, Some(parent), true)]);
         assert_eq!(*inserted.lock().unwrap(), vec![(c, Some(parent), true)]);
         assert_eq!(&**world.entity(parent).get::<Children>().unwrap(), &[c, b]);
+        Ok(())
     }
 
     #[test]
-    fn one_to_one_evicts_the_previous_source() {
+    fn one_to_one_evicts_the_previous_source() -> Result {
         #[derive(Component)]
         #[relationship(relationship_target = Owner)]
         struct OwnedBy(Entity);
@@ -431,12 +437,13 @@ mod tests {
         let b = world.spawn_empty().id();
         let c = world.spawn_empty().id();
 
-        world.entity_mut(owner).add_related::<OwnedBy>(&[b, c]);
+        world.entity_mut(owner).add_related::<OwnedBy>(&[b, c])?;
 
         assert!(!world.entity(a).contains::<OwnedBy>());
         assert!(!world.entity(b).contains::<OwnedBy>());
         assert_eq!(world.entity(c).get::<OwnedBy>().unwrap().0, owner);
         assert_eq!(world.entity(owner).get::<Owner>().unwrap().0, c);
+        Ok(())
     }
 
     #[test]

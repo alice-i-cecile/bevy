@@ -112,7 +112,7 @@ pub(super) fn spawn_ticks_row(
 ) -> Option<Entity> {
     let ticks = component.ticks?;
     let row = spawn_child_scene(world, group, ticks_row(ticks_text(world, ticks)))?;
-    world.entity_mut(group).insert_child(1, row);
+    world.entity_mut(group).insert_child(1, row).ok()?;
     descendant_with::<Text>(world, row)
 }
 

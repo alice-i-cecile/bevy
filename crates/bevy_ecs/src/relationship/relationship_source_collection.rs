@@ -712,6 +712,7 @@ impl OrderedRelationshipSourceCollection for VecDeque<Entity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Result;
     use crate::prelude::{Component, World};
     use crate::relationship::RelationshipTarget;
     use alloc::vec;
@@ -859,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn entity_index_map() {
+    fn entity_index_map() -> Result {
         for add_before in [false, true] {
             #[derive(Component)]
             #[relationship(relationship_target = RelTarget)]
@@ -878,7 +879,7 @@ mod tests {
             let c = world.spawn_empty().id();
             let d = world.spawn_empty().id();
 
-            world.entity_mut(a).add_related::<Rel>(&[b, c, d]);
+            world.entity_mut(a).add_related::<Rel>(&[b, c, d])?;
 
             let rel_target = world.get::<RelTarget>(a).unwrap();
             let collection = rel_target.collection();
@@ -894,6 +895,7 @@ mod tests {
             // Removals should maintain ordering
             assert!(collection.iter().eq([b, d]));
         }
+        Ok(())
     }
 
     #[test]

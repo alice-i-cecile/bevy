@@ -52,6 +52,7 @@ impl BuildChildrenTransformExt for EntityWorldMut<'_> {
                     .get_entity_mut(parent)
                     .ok()?
                     .add_child(child)
+                    .ok()?
                     .get::<GlobalTransform>()
                     .copied()
             })?;

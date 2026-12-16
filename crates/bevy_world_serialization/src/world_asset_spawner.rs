@@ -6,6 +6,7 @@ use bevy_ecs::{
     hierarchy::ChildOf,
     message::{MessageCursor, Messages},
     reflect::AppTypeRegistry,
+    relationship::RelationshipError,
     resource::Resource,
     world::{Mut, World},
 };
@@ -108,6 +109,9 @@ pub struct WorldInstanceSpawner {
 /// Errors that can occur when spawning a world asset.
 #[derive(Error, Debug)]
 pub enum WorldInstanceSpawnError {
+    /// The world instance could not be parented to its requested parent.
+    #[error(transparent)]
+    Relationship(#[from] RelationshipError),
     /// `WorldAsset` contains an unregistered component type.
     #[error("world contains the unregistered component `{type_path}`. consider adding `#[reflect(Component)]` to your type")]
     UnregisteredComponent {
@@ -377,7 +381,7 @@ impl WorldInstanceSpawner {
                             continue;
                         }
                         Self::spawn_sync_internal(world, *id, &mut instance_info.entity_map)?;
-                        Self::set_instance_parent_sync(world, instance_info);
+                        Self::set_instance_parent_sync(world, instance_info)?;
                         // We trigger `WorldInstanceReady` events after processing all world assets
                         // WorldInstanceSpawner may not be available in the observer.
                         self.instances_ready
@@ -419,7 +423,7 @@ impl WorldInstanceSpawner {
                             continue;
                         }
                         Self::spawn_dynamic_internal(world, *id, &mut instance_info.entity_map)?;
-                        Self::set_instance_parent_sync(world, instance_info);
+                        Self::set_instance_parent_sync(world, instance_info)?;
                         // We trigger `WorldInstanceReady` events after processing all dynamic worlds
                         // WorldInstanceSpawner may not be available in the observer.
                         self.instances_ready
@@ -473,7 +477,7 @@ impl WorldInstanceSpawner {
             match Self::spawn_dynamic_internal(world, handle.id(), &mut entity_map) {
                 Ok(_) => {
                     let instance_info = InstanceInfo { entity_map, parent };
-                    Self::set_instance_parent_sync(world, &instance_info);
+                    Self::set_instance_parent_sync(world, &instance_info)?;
 
                     self.spawned_instances.insert(instance_id, instance_info);
                     let spawned = self.spawned_dynamic_worlds.entry(handle.id()).or_default();
@@ -498,7 +502,7 @@ impl WorldInstanceSpawner {
             match Self::spawn_sync_internal(world, world_asset_handle.id(), &mut entity_map) {
                 Ok(_) => {
                     let instance_info = InstanceInfo { entity_map, parent };
-                    Self::set_instance_parent_sync(world, &instance_info);
+                    Self::set_instance_parent_sync(world, &instance_info)?;
 
                     self.spawned_instances.insert(instance_id, instance_info);
                     let spawned = self
@@ -522,9 +526,12 @@ impl WorldInstanceSpawner {
         Ok(())
     }
 
-    fn set_instance_parent_sync(world: &mut World, instance: &InstanceInfo) {
+    fn set_instance_parent_sync(
+        world: &mut World,
+        instance: &InstanceInfo,
+    ) -> Result<(), RelationshipError> {
         let Some(parent) = instance.parent else {
-            return;
+            return Ok(());
         };
         for &entity in instance.entity_map.values() {
             // Add the `ChildOf` component to the world asset root, and update the `Children` component of
@@ -538,9 +545,10 @@ impl WorldInstanceSpawner {
                 // this case shouldn't happen anyway
                 .is_none_or(|entity| entity.contains::<ChildOf>())
             {
-                world.entity_mut(parent).add_child(entity);
+                world.entity_mut(parent).add_child(entity)?;
             }
         }
+        Ok(())
     }
 
     fn trigger_instance_ready_events(&mut self, world: &mut World) {
@@ -746,6 +754,7 @@ pub fn world_instance_spawner(
 mod tests {
     use bevy_app::App;
     use bevy_asset::{AssetPlugin, AssetServer, Handle};
+    use bevy_ecs::error::Result;
     use bevy_ecs::{
         component::Component,
         hierarchy::Children,
@@ -1114,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn world_asset_child_order_preserved_when_archetype_order_mismatched() {
+    fn world_asset_child_order_preserved_when_archetype_order_mismatched() -> Result {
         let mut app = App::new();
 
         app.add_plugins(ScheduleRunnerPlugin::default())
@@ -1145,7 +1154,7 @@ mod tests {
 
         asset_world
             .entity_mut(root)
-            .add_children(&[child0, child1, child2]);
+            .add_children(&[child0, child1, child2])?;
 
         let world_asset = WorldAsset::new(asset_world);
         let handle = app
@@ -1170,6 +1179,7 @@ mod tests {
             world.entity(children[2]).get::<ComponentA>().unwrap().x,
             2.0
         );
+        Ok(())
     }
 
     #[test]
