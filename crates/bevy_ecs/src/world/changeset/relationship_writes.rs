@@ -139,7 +139,11 @@ impl RelationshipWrites {
     }
 
     /// Reserves capacity for `additional` more staged changes.
+    ///
+    /// Leaves room for one more: planning usually stages a change to a target the reserved entities leave,
+    /// and growing past an exact reservation would copy every staged change.
     pub(crate) fn reserve(&mut self, additional: usize) {
+        let additional = additional + 1;
         self.staged.reserve(additional);
         if self.staged.len() + additional > Self::INDEXED_LEN {
             self.indices.reserve(self.staged.len() + additional);

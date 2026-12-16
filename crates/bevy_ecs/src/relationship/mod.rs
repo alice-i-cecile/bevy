@@ -338,13 +338,7 @@ pub(crate) fn plan_sources(
     {
         // SAFETY: `current` is the component `id`, which `ops` was registered for.
         let len = unsafe { (ops.len)(current) };
-        let removes_all = adds.is_empty() && removes.len() >= len && {
-            // Sources often arrive sorted, in either direction, which sorts in linear time.
-            let mut distinct = removes.to_vec();
-            distinct.sort_unstable();
-            distinct.dedup();
-            distinct.len() == len
-        };
+        let removes_all = adds.is_empty() && removes.len() >= len && count_distinct(removes) == len;
         if removes_all {
             changes.remove_relationship(target, id);
         } else {
@@ -417,6 +411,21 @@ pub(crate) fn plan_sources(
             unsafe { changes.insert_relationship(world, target, id, ptr) };
         });
     }
+}
+
+/// Returns the number of distinct entities in `entities`.
+///
+/// Kept out of line: it is rarely needed, and inlining it slows down the common paths that call it.
+#[inline(never)]
+fn count_distinct(entities: &[Entity]) -> usize {
+    // Entities often arrive strictly sorted, in either direction, so are already distinct.
+    if entities.is_sorted_by(|a, b| a < b) || entities.is_sorted_by(|a, b| a > b) {
+        return entities.len();
+    }
+    let mut distinct = entities.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    distinct.len()
 }
 
 /// Removes, then adds, sources to `target`'s relationship target `id` in place.
