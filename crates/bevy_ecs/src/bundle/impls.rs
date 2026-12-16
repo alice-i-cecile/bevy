@@ -14,6 +14,9 @@ use crate::{
 // - `Bundle::component_ids` calls `ids` for C's component id (and nothing else)
 // - `Bundle::get_components` is called exactly once for C and passes the component's storage type based on its associated constant.
 unsafe impl<C: Component> Bundle for C {
+    // `get_components` passes a pointer to the component itself.
+    const VALUES_IN_PLACE: bool = true;
+
     fn component_ids(
         components: &mut ComponentsRegistrator,
     ) -> impl Iterator<Item = ComponentId> + use<C> {
@@ -73,6 +76,9 @@ macro_rules! tuple_impl {
         // - `Bundle::get_components` is called exactly once for each member. Relies on the above implementation to pass the correct
         //   `StorageType` into the callback.
         unsafe impl<$($name: Bundle),*> Bundle for ($($name,)*) {
+            // `get_components` visits each element in place.
+            const VALUES_IN_PLACE: bool = true $(&& <$name as Bundle>::VALUES_IN_PLACE)*;
+
             fn component_ids<'a>(components: &'a mut ComponentsRegistrator) -> impl Iterator<Item = ComponentId> + use<$($name,)*> {
                 iter::empty()$(.chain(<$name as Bundle>::component_ids(components)))*
             }

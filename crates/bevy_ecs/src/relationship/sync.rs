@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 
 use crate::{
     archetype::ArchetypeId,
-    bundle::{BundleId, BundleInserter, BundleRemover, DynamicBundle, InsertMode},
+    bundle::{Bundle, BundleId, BundleInserter, BundleRemover, InsertMode},
     change_detection::{DetectChangesMut, MaybeLocation},
     component::{ComponentId, StorageType},
     entity::{Entity, EntityHashSet, EntityLocation},
@@ -499,14 +499,15 @@ impl<'a> RelatedChanges<'a> {
 /// Values of the explicit components of a bundle, in order, each with its storage type.
 pub(crate) type BundleValues = SmallVec<[(StorageType, NonNull<u8>); 8]>;
 
-/// Moves the explicit components of `bundle` into `world`'s scratch space, in order.
+/// Takes ownership of the explicit components of `bundle`, in order.
 ///
-/// The values stay valid until the scratch space is reset with [`reset_bundle_values`].
+/// Values the bundle keeps in place are used where they are, and others are moved into `world`'s scratch space.
+/// The values stay valid until the bundle's storage is freed or the scratch space is reset with [`reset_bundle_values`].
 ///
 /// # Safety
 /// - `bundle_id` must be the bundle of `T`, registered in `world`.
 /// - `bundle` must not be used afterwards, other than to apply its effect.
-pub(crate) unsafe fn take_bundle_values<T: DynamicBundle>(
+pub(crate) unsafe fn take_bundle_values<T: Bundle>(
     world: &mut World,
     bundle_id: BundleId,
     bundle: MovingPtr<'_, T>,
@@ -524,10 +525,14 @@ pub(crate) unsafe fn take_bundle_values<T: DynamicBundle>(
     let mut ids = ids.iter();
     // SAFETY:
     // - Values are yielded in the order of the bundle's explicit components.
-    // - Each is moved into the scratch space, which takes ownership of it.
+    // - Each is taken ownership of: kept in place when `T` guarantees it stays valid, or moved into the scratch space.
     unsafe {
         T::get_components(bundle, &mut |storage_type, value| {
             let id = *ids.next().unwrap();
+            if T::VALUES_IN_PLACE {
+                values.push((storage_type, NonNull::new_unchecked(value.as_ptr())));
+                return;
+            }
             let layout = components.get_info_unchecked(id).layout();
             let moved = scratch.alloc_layout(layout);
             core::ptr::copy_nonoverlapping(value.as_ptr(), moved.as_ptr(), layout.size());

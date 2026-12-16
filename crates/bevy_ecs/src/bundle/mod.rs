@@ -200,6 +200,17 @@ use bevy_ptr::OwningPtr;
     note = "consider annotating `{Self}` with `#[derive(Component)]` or `#[derive(Bundle)]`"
 )]
 pub unsafe trait Bundle: DynamicBundle + Send + Sync + 'static {
+    /// Whether [`DynamicBundle::get_components`] only passes `func` pointers into the bundle's own value,
+    /// which stay valid until that value's storage is freed.
+    ///
+    /// Otherwise, the pointers may be to values made while visiting the bundle, which are only valid during each call.
+    ///
+    /// # Safety
+    /// This may only be `true` if every pointer [`DynamicBundle::get_components`] passes to `func` points into the value
+    /// it is given, to a value that nothing else overwrites before that storage is freed.
+    #[doc(hidden)]
+    const VALUES_IN_PLACE: bool = false;
+
     /// Gets this [`Bundle`]'s component ids, in the order of this bundle's [`Component`]s
     /// This will register the component if it doesn't exist.
     #[doc(hidden)]
