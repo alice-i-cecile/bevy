@@ -724,12 +724,6 @@ impl Archetype {
             .intersects(ArchetypeFlags::RELATIONSHIP | ArchetypeFlags::RELATIONSHIP_TARGET)
     }
 
-    /// Returns true if any component in this archetype is a [`RelationshipTarget`](crate::relationship::RelationshipTarget).
-    #[inline]
-    pub(crate) fn has_relationship_targets(&self) -> bool {
-        self.flags().contains(ArchetypeFlags::RELATIONSHIP_TARGET)
-    }
-
     /// Returns true if any component in this archetype is a [`RelationshipTarget`](crate::relationship::RelationshipTarget)
     /// with [`LINKED_SPAWN`](crate::relationship::RelationshipTarget::LINKED_SPAWN).
     #[inline]

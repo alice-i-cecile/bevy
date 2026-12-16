@@ -19,7 +19,6 @@ pub use crate::{
 };
 pub use bevy_ecs_macros::FromWorld;
 pub use deferred_world::DeferredWorld;
-pub(crate) use entity_access::write_dynamic_bundle;
 pub use entity_access::{
     ComponentEntry, DynamicComponentFetch, EntityMut, EntityMutExcept, EntityRef, EntityRefExcept,
     EntityWorldMut, FilteredEntityMut, FilteredEntityRef, OccupiedComponentEntry,
@@ -53,7 +52,7 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
-    relationship::{insert_relationship_batch, InPlaceEdits, RelationshipBatch},
+    relationship::RelationshipAccessor,
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
@@ -110,7 +109,7 @@ pub struct World {
     pub(crate) observers: Observers,
     pub(crate) removed_components: RemovedComponentMessages,
     /// Scratch space reused by [`Changeset`]s for pending component values.
-    pub(crate) changeset_scratch: SyncCell<bumpalo::Bump>,
+    pub(crate) changeset_scratch: SyncCell<Option<alloc::boxed::Box<changeset::ChangesetScratch>>>,
     pub(crate) change_tick: AtomicU32,
     pub(crate) last_change_tick: Tick,
     pub(crate) last_check_tick: Tick,
@@ -143,7 +142,7 @@ impl Default for World {
             bundles: Default::default(),
             observers: Observers::default(),
             removed_components: Default::default(),
-            changeset_scratch: SyncCell::new(bumpalo::Bump::new()),
+            changeset_scratch: SyncCell::new(Default::default()),
             // Default value is `1`, and `last_change_tick`s default to `0`, such that changes
             // are detected on first system runs and for direct world queries.
             change_tick: AtomicU32::new(1),
@@ -1161,18 +1160,11 @@ impl World {
         });
 
         if has_relationships {
-            let archetype_id = entity_location.archetype_id;
-            let components = self.archetypes[archetype_id].components().iter().copied();
-            if let Some(edits) = InPlaceEdits::plan(self, entity, components, true) {
-                edits.apply(self);
-                self.trigger_spawned(entity, archetype_id, caller);
-            } else {
-                let mut changes = Changeset::new_in(self, caller);
-                changes.spawned(entity);
-                changes.plan_relationships(self);
-                // The entity was just spawned, and other entities are only planned if they exist.
-                changes.apply(self).expect("planned entities exist");
-            }
+            let mut changes = Changeset::new_in(self, caller);
+            changes.spawned(entity);
+            changes.plan_relationships(self);
+            // The entity was just spawned, and other entities are only planned if they exist.
+            changes.apply(self).expect("planned entities exist");
         }
 
         let mut entity_location = Some(entity_location);
@@ -2616,69 +2608,6 @@ impl World {
         self.insert_batch_with_caller(batch, InsertMode::Keep, MaybeLocation::caller());
     }
 
-    /// Triggers [`Despawn`](crate::lifecycle::Despawn), then [`Discard`](crate::lifecycle::Discard), then
-    /// [`Remove`](crate::lifecycle::Remove) for every component of every entity in `entities`, in order,
-    /// before any of them is despawned.
-    pub(crate) fn trigger_before_despawn_all(
-        &mut self,
-        entities: &[Entity],
-        caller: MaybeLocation,
-    ) {
-        let world = self.as_unsafe_world_cell();
-        // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
-        let archetypes = world.archetypes();
-        // Hooks and observers cannot make structural changes, so locations stay valid.
-        let entities_storage = world.entities();
-        // SAFETY: We hold no other references into the world.
-        let mut deferred = unsafe { world.into_deferred() };
-        let archetype = |entity: Entity| {
-            entities_storage
-                .get_spawned(entity)
-                .ok()
-                .map(|location| &archetypes[location.archetype_id])
-        };
-        // SAFETY: All components come from archetypes in this world.
-        unsafe {
-            for &entity in entities {
-                if let Some(archetype) = archetype(entity) {
-                    deferred.trigger_on_despawn(archetype, entity, caller);
-                }
-            }
-            for &entity in entities {
-                if let Some(archetype) = archetype(entity) {
-                    let mut components = archetype.components();
-                    deferred.trigger_on_discard(archetype, None, entity, &mut components, caller);
-                }
-            }
-            for &entity in entities {
-                if let Some(archetype) = archetype(entity) {
-                    let mut components = archetype.components();
-                    deferred.trigger_on_remove(archetype, None, entity, &mut components, caller);
-                }
-            }
-        }
-    }
-
-    /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert) for every component of
-    /// `entity`, which was just spawned in `archetype_id` without triggering any lifecycle events.
-    fn trigger_spawned(
-        &mut self,
-        entity: Entity,
-        archetype_id: ArchetypeId,
-        caller: MaybeLocation,
-    ) {
-        let world = self.as_unsafe_world_cell();
-        // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
-        let archetype = &world.archetypes()[archetype_id];
-        // SAFETY: We hold no other references into the world.
-        let mut deferred = unsafe { world.into_deferred() };
-        // SAFETY: All components come from an archetype in this world.
-        unsafe {
-            deferred.trigger_on_add(None, archetype, entity, archetype.components(), caller);
-            deferred.trigger_on_insert(None, archetype, entity, archetype.components(), caller);
-        }
-    }
-
     /// Stages a batch of bundles containing relationships in one [`Changeset`].
     ///
     /// Returns the changeset and the entities that do not exist, whose bundles were dropped.
@@ -2694,14 +2623,43 @@ impl World {
             .explicit_components()
             .to_vec();
         let mut changes = Changeset::new_in(self, caller);
-        changes.reserve(batch.size_hint().0);
+        // A lone relationship is inserted compactly.
+        let relationship = match *ids.as_slice() {
+            [id] => matches!(
+                self.components()
+                    .get_info(id)
+                    .and_then(|info| info.relationship_accessor()),
+                Some(RelationshipAccessor::Relationship { .. })
+            )
+            .then_some(id),
+            _ => None,
+        };
+        if relationship.is_none() {
+            changes.reserve(batch.size_hint().0);
+        }
         let mut invalid = Vec::new();
         for (entity, bundle) in batch {
-            if self.entities().get_spawned(entity).is_err() {
+            let Ok(location) = self.entities().get_spawned(entity) else {
                 invalid.push(entity);
                 continue;
-            }
+            };
             move_as_ptr!(bundle);
+            if let Some(id) = relationship
+                && !(insert_mode == InsertMode::Keep
+                    && self.archetypes[location.archetype_id].contains(id))
+            {
+                let world: &World = self;
+                // SAFETY:
+                // - the bundle's only component is `id`, a relationship
+                // - the value is moved into `changes`
+                // - `B::Effect: NoBundleEffect`
+                unsafe {
+                    B::get_components(bundle, &mut |_, ptr| {
+                        changes.insert_relationship(world, entity, id, ptr);
+                    });
+                }
+                continue;
+            }
             if insert_mode == InsertMode::Keep {
                 changes.keep_existing(entity);
             }
@@ -2748,26 +2706,8 @@ impl World {
 
         // SAFETY: `bundle_id` was just registered.
         if unsafe { self.bundles.get_unchecked(bundle_id) }.has_relationships {
-            let batch = match insert_relationship_batch(
-                self,
-                batch_iter.collect(),
-                bundle_id,
-                insert_mode,
-                true,
-                caller,
-            ) {
-                RelationshipBatch::Applied { .. } => return,
-                RelationshipBatch::Missing(missing) => {
-                    panic!("error[B0003]: Could not insert a bundle (of type `{}`) for entity {} because it does not exist. See: https://bevyengine.org/learn/errors/b0003", core::any::type_name::<B>(), missing[0]);
-                }
-                RelationshipBatch::Unsupported(batch) => batch,
-            };
-            let (mut changes, invalid) = self.stage_batch_with_relationships(
-                batch.into_iter(),
-                bundle_id,
-                insert_mode,
-                caller,
-            );
+            let (mut changes, invalid) =
+                self.stage_batch_with_relationships(batch_iter, bundle_id, insert_mode, caller);
             if let Some(entity) = invalid.first() {
                 panic!("error[B0003]: Could not insert a bundle (of type `{}`) for entity {entity} because it does not exist. See: https://bevyengine.org/learn/errors/b0003", core::any::type_name::<B>());
             }
@@ -2925,30 +2865,11 @@ impl World {
 
         // SAFETY: `bundle_id` was just registered.
         if unsafe { self.bundles.get_unchecked(bundle_id) }.has_relationships {
-            let invalid = match insert_relationship_batch(
-                self,
-                batch_iter.collect(),
-                bundle_id,
-                insert_mode,
-                false,
-                caller,
-            ) {
-                RelationshipBatch::Applied { missing } | RelationshipBatch::Missing(missing) => {
-                    missing
-                }
-                RelationshipBatch::Unsupported(batch) => {
-                    let (mut changes, invalid) = self.stage_batch_with_relationships(
-                        batch.into_iter(),
-                        bundle_id,
-                        insert_mode,
-                        caller,
-                    );
-                    changes.plan_relationships(self);
-                    // Staged entities exist, and other entities are only planned if they exist.
-                    changes.apply(self).expect("planned entities exist");
-                    invalid
-                }
-            };
+            let (mut changes, invalid) =
+                self.stage_batch_with_relationships(batch_iter, bundle_id, insert_mode, caller);
+            changes.plan_relationships(self);
+            // Staged entities exist, and other entities are only planned if they exist.
+            changes.apply(self).expect("planned entities exist");
             return if invalid.is_empty() {
                 Ok(())
             } else {

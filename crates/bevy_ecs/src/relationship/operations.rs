@@ -8,13 +8,9 @@ use log::warn;
 use thiserror::Error;
 
 use crate::{
-    bundle::InsertMode,
     change_detection::MaybeLocation,
-    entity::{hash_set::EntityHashSet, index_map::EntityIndexMap, Entity},
-    relationship::{
-        batch::{batching_allowed, SourceBatch},
-        Relationship, RelationshipSourceCollection, RelationshipTarget,
-    },
+    entity::{hash_set::EntityHashSet, Entity},
+    relationship::{Relationship, RelationshipSourceCollection, RelationshipTarget},
     world::{changeset::Changeset, World},
 };
 
@@ -110,6 +106,7 @@ impl World {
             sources.add(source);
             added.push(source);
         }
+        let arranged = edit.arrange.is_some();
         if let Some(arrange) = edit.arrange.take() {
             arrange(&mut sources);
         }
@@ -121,160 +118,49 @@ impl World {
         };
 
         let relationship = self.register_component::<R>();
-        let relationship_target = self.register_component::<R::RelationshipTarget>();
-        // How each source's relationship changes, in order.
-        let mut source_edits: Vec<(Entity, SourceEdit)> =
-            Vec::with_capacity(existing.len() + added.len());
-        // Previous targets of sources that move to `target`, and the sources they lose.
-        let mut previous_targets: EntityIndexMap<Vec<Entity>> = EntityIndexMap::default();
-
+        let mut changes = Changeset::new_in(self, caller);
         // Existing sources that are no longer related.
         // Only sources still relating to `target` lose their relationship: the collection may list sources
-        // that were never related to it, such as sources listed before they existed.
+        // that were never related to it.
         for &source in &existing {
             if !kept.contains(&source)
                 && self.get::<R>(source).map(Relationship::get) == Some(target)
             {
-                source_edits.push((source, SourceEdit::Remove));
+                changes.remove_relationship(source, relationship);
             }
         }
-
-        // Added sources: newly related ones gain `R`, evicted ones lose it.
+        // Added sources: newly related ones gain `R` or keep its data, evicted ones lose it.
         for &source in &added {
             let current = self.get::<R>(source).map(Relationship::get);
-            if let Some(previous) = current
-                && previous != target
-            {
-                previous_targets.entry(previous).or_default().push(source);
-            }
             if !kept.contains(&source) {
                 // Evicted sources already related to `target` are existing sources, removed above.
                 if current.is_some_and(|current| current != target) {
-                    source_edits.push((source, SourceEdit::Remove));
+                    changes.remove_relationship(source, relationship);
                 }
                 continue;
             }
             match current {
-                Some(previous) if previous == target => {}
-                Some(_) => source_edits.push((source, SourceEdit::Retarget)),
-                None => source_edits.push((source, SourceEdit::Insert)),
+                Some(current) if current == target => {}
+                Some(_) => changes.retarget_relationship(self, source, relationship, target),
+                None => OwningPtr::make(<R as Relationship>::from(target), |ptr| {
+                    // SAFETY: `ptr` is an `R`, the component `relationship`.
+                    unsafe { changes.insert_relationship(self, source, relationship, ptr) };
+                }),
             }
         }
-
-        // Sources are written alongside the targets' changeset, unless a target is also a changed source
-        // or inserting `R` brings required components.
-        let bundle_id = self.register_bundle_info::<R>();
-        // SAFETY: `bundle_id` was just registered.
-        let only_relationship = unsafe { self.bundles.get_unchecked(bundle_id) }
-            .contributed_components()
-            == [relationship];
-        let entangled = || {
-            let mut targets: EntityHashSet = previous_targets.keys().copied().collect();
-            targets.insert(target);
-            source_edits
-                .iter()
-                .any(|(source, _)| targets.contains(source))
-        };
-        let mut source_batch =
-            (batching_allowed() && only_relationship && !entangled()).then(|| {
-                SourceBatch::new(
-                    self,
-                    relationship,
-                    InsertMode::Replace,
-                    source_edits.len(),
-                    caller,
-                )
-            });
-
-        let mut changes = Changeset::new_in(self, caller);
-        if source_batch.is_none() {
-            changes.reserve(source_edits.len() + previous_targets.len() + 1);
-        }
-        for (source, edit) in source_edits {
-            match (&mut source_batch, edit) {
-                (Some(batch), SourceEdit::Remove) => batch.remove(self, source),
-                (Some(batch), SourceEdit::Retarget) => batch.retarget(self, source, target),
-                (Some(batch), SourceEdit::Insert) => {
-                    OwningPtr::make(<R as Relationship>::from(target), |value| {
-                        // SAFETY: `value` is an `R`.
-                        unsafe { batch.insert(self, source, value) };
-                    });
-                }
-                (None, SourceEdit::Remove) => changes.remove_by_id(source, relationship),
-                (None, SourceEdit::Retarget) => {
-                    changes.edit(source, Some(relationship), move |mut entity| {
-                        // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
-                        if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
-                            r.set_risky(target);
-                            r.ticks.changed_by.assign(caller);
-                        }
-                    });
-                }
-                (None, SourceEdit::Insert) => {
-                    changes.insert(self, source, <R as Relationship>::from(target));
-                }
-            }
-        }
-
-        // The target's own collection.
-        if sources.is_empty() {
-            if !existing.is_empty() || self.entity(target).contains::<R::RelationshipTarget>() {
-                changes.remove_by_id(target, relationship_target);
-            }
-        } else if self.entity(target).contains::<R::RelationshipTarget>() {
+        // Planning keeps existing sources in place and appends new ones: set the order when it differs.
+        if (edit.clear || arranged) && !sources.is_empty() {
             changes.edit(target, None, move |mut entity| {
                 if let Some(mut relationship_target) = entity.get_mut::<R::RelationshipTarget>() {
                     *relationship_target.collection_mut_risky() = sources;
                 }
             });
-        } else {
-            changes.insert(
-                self,
-                target,
-                R::RelationshipTarget::from_collection_risky(sources),
-            );
         }
-
-        // Previous targets lose the sources that moved away.
-        for (previous, lost) in previous_targets {
-            let Some(previous_sources) = self.get::<R::RelationshipTarget>(previous) else {
-                continue;
-            };
-            let remaining = previous_sources
-                .iter()
-                .filter(|source| !lost.contains(source))
-                .count();
-            if remaining == 0 {
-                changes.remove_by_id(previous, relationship_target);
-            } else {
-                changes.edit(previous, None, move |mut entity| {
-                    if let Some(mut relationship_target) = entity.get_mut::<R::RelationshipTarget>()
-                    {
-                        let collection = relationship_target.collection_mut_risky();
-                        for source in lost {
-                            collection.remove(source);
-                        }
-                    }
-                });
-            }
-        }
-
+        changes.plan_relationships(self);
         // Every entity was validated above, and nothing has run since.
-        match source_batch {
-            Some(mut batch) => changes.apply_alongside(self, &mut batch),
-            None if !changes.is_empty() => changes.apply(self),
-            None => Ok(()),
-        }
-        .expect("entities were validated");
+        changes.apply(self).expect("entities were validated");
         Ok(())
     }
-}
-
-/// How [`World::edit_related`] changes a source's relationship.
-enum SourceEdit {
-    Remove,
-    Retarget,
-    Insert,
 }
 
 impl World {
@@ -347,19 +233,12 @@ impl World {
 
         let relationship = self.register_component::<R>();
         let relationship_target = self.register_component::<R::RelationshipTarget>();
-        // Both sides are written here, so no further planning is needed.
         let mut changes = Changeset::new_in(self, caller);
         for &source in &moving {
             if kept.contains(&source) {
-                changes.edit(source, Some(relationship), move |mut entity| {
-                    // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
-                    if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
-                        r.set_risky(to);
-                        r.ticks.changed_by.assign(caller);
-                    }
-                });
+                changes.retarget_relationship(self, source, relationship, to);
             } else {
-                changes.remove_by_id(source, relationship);
+                changes.remove_relationship(source, relationship);
             }
         }
         for &source in existing
@@ -367,31 +246,23 @@ impl World {
             .iter()
             .filter(|&source| !kept.contains(source))
         {
-            changes.remove_by_id(source, relationship);
+            changes.remove_relationship(source, relationship);
         }
         if to_is_source {
-            changes.remove_by_id(to, relationship);
+            changes.remove_relationship(to, relationship);
         }
-        if self.entity(from).contains::<R::RelationshipTarget>() {
-            changes.remove_by_id(from, relationship_target);
-        }
-        if self.entity(to).contains::<R::RelationshipTarget>() {
-            changes.edit(to, None, move |mut entity| {
-                if let Some(mut relationship_target) = entity.get_mut::<R::RelationshipTarget>() {
-                    *relationship_target.collection_mut_risky() = sources;
-                }
-            });
-        } else if !sources.is_empty() {
+        changes.remove_relationship(from, relationship_target);
+        // A target without sources yet gets the moved value, keeping its other data.
+        if !self.entity(to).contains::<R::RelationshipTarget>() && !sources.is_empty() {
             let mut value = value.unwrap_or_else(|| {
                 R::RelationshipTarget::from_collection_risky(Collection::<R>::new())
             });
             *value.collection_mut_risky() = sources;
             changes.insert_with_id(self, to, relationship_target, value);
         }
-        if !changes.is_empty() {
-            // Both entities were validated above, and nothing has run since.
-            changes.apply(self).expect("entities were validated");
-        }
+        changes.plan_relationships(self);
+        // Both entities were validated above, and nothing has run since.
+        changes.apply(self).expect("entities were validated");
         Ok(())
     }
 }
@@ -704,7 +575,7 @@ mod tests {
             format!("{relationships:?} {targets:?}")
         }
         fn run<R: Relationship>(general: bool, scenario: &impl Fn(&mut World)) -> Vec<String> {
-            crate::relationship::batch::GENERAL_PATH_ONLY.set(general);
+            crate::world::changeset::GENERAL_PATH_ONLY.set(general);
             let mut world = World::new();
             let log = Arc::new(Mutex::new(Vec::new()));
             macro_rules! observe {
@@ -749,7 +620,7 @@ mod tests {
                 },
             );
             scenario(&mut world);
-            crate::relationship::batch::GENERAL_PATH_ONLY.set(false);
+            crate::world::changeset::GENERAL_PATH_ONLY.set(false);
             let mut log = core::mem::take(&mut *log.lock().unwrap());
             let mut relationships = world.query::<(Entity, &R)>();
             let mut targets = world.query::<(Entity, &R::RelationshipTarget)>();

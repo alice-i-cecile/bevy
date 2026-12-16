@@ -1,0 +1,590 @@
+//! Relationship changes that a [`Changeset`] stores compactly, without a per-entity record.
+//!
+//! [`Changeset`]: crate::world::changeset::Changeset
+
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use bevy_ptr::OwningPtr;
+use smallvec::SmallVec;
+
+use crate::{
+    archetype::{Archetype, ArchetypeCreated, ArchetypeId, ARCHETYPE_CREATED},
+    bundle::{BundleId, BundleInserter, BundleRemover, InsertMode},
+    change_detection::{DetectChangesMut, MaybeLocation},
+    component::{ComponentId, StorageType},
+    entity::{hash_map::EntityHashMap, Entity, EntityNotSpawnedError},
+    event::GlobalTrigger,
+    world::{
+        entity_access::write_dynamic_bundle, unsafe_world_cell::UnsafeWorldCell, DeferredWorld,
+        EntityMut, World,
+    },
+};
+
+use super::PendingValue;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Stages every change as a full per-entity record, so tests can compare both forms.
+    pub(crate) static GENERAL_PATH_ONLY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether changesets may store relationship changes compactly.
+#[inline]
+pub(crate) fn compact_writes_allowed() -> bool {
+    #[cfg(test)]
+    return !GENERAL_PATH_ONLY.get();
+    #[cfg(not(test))]
+    return true;
+}
+
+/// A change to one entity, stored compactly.
+pub(crate) enum SourceWrite {
+    /// Inserts the relationship `value`, replacing any existing value.
+    Insert(PendingValue),
+    /// Removes the relationship `id`.
+    Remove(ComponentId),
+    /// Points the existing relationship `id`, whose `Entity` field is at `offset`, at `target` in place,
+    /// keeping its other fields.
+    Retarget {
+        id: ComponentId,
+        offset: usize,
+        target: Entity,
+    },
+    /// Despawns the entity.
+    Despawn,
+    /// The entity was just spawned and written, without triggering any lifecycle event.
+    Spawned,
+    /// The change was dropped while planning.
+    Cancelled,
+}
+
+struct Staged {
+    entity: Entity,
+    write: SourceWrite,
+    /// The entity's archetype before and after the write, once prepared.
+    old: ArchetypeId,
+    new: ArchetypeId,
+}
+
+/// An in-place edit of a relationship target's collection, without triggering any lifecycle event.
+struct TargetEdit {
+    target: Entity,
+    id: ComponentId,
+    edit: TargetEditFn,
+    /// The sources to remove, then add, in [`RelationshipWrites::sources`].
+    removes: Range<usize>,
+    adds: Range<usize>,
+}
+
+/// Removes, then adds, sources to the collection of the relationship target component.
+pub(crate) type TargetEditFn = fn(EntityMut<'_>, ComponentId, &[Entity], &[Entity]);
+
+/// Relationship changes that need no per-entity record: changes that only insert, remove or retarget
+/// one relationship of an entity, despawn it, or report it as spawned, and in-place edits of relationship targets.
+///
+/// Each entity is changed at most once.
+/// Triggers of compact changes come first in each phase, in the order they were staged.
+#[derive(Default)]
+pub(crate) struct RelationshipWrites {
+    staged: Vec<Staged>,
+    /// Index of each entity in `staged`, once there are more than [`Self::INDEXED_LEN`].
+    indices: EntityHashMap<usize>,
+    target_edits: Vec<TargetEdit>,
+    sources: Vec<Entity>,
+    /// The single-component bundle of each relationship changed, kept across changesets of the same world.
+    bundles: SmallVec<[(ComponentId, BundleId); 2]>,
+    created: Vec<ArchetypeId>,
+}
+
+impl RelationshipWrites {
+    const INDEXED_LEN: usize = 8;
+
+    /// Returns true if no entity change is staged.
+    pub(crate) fn is_staged_empty(&self) -> bool {
+        self.staged.is_empty()
+    }
+
+    /// Returns true if a change to `entity` is staged.
+    pub(crate) fn contains(&self, entity: Entity) -> bool {
+        if self.staged.len() <= Self::INDEXED_LEN {
+            self.staged.iter().any(|staged| staged.entity == entity)
+        } else {
+            self.indices.contains_key(&entity)
+        }
+    }
+
+    /// Returns the change staged for `entity`.
+    pub(crate) fn get(&self, entity: Entity) -> Option<&SourceWrite> {
+        let index = if self.staged.len() <= Self::INDEXED_LEN {
+            self.staged
+                .iter()
+                .position(|staged| staged.entity == entity)?
+        } else {
+            *self.indices.get(&entity)?
+        };
+        Some(&self.staged[index].write)
+    }
+
+    /// Every staged change, in order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Entity, &SourceWrite)> {
+        self.staged
+            .iter()
+            .map(|staged| (staged.entity, &staged.write))
+    }
+
+    /// Stages `write` for `entity`, which must not have a staged change.
+    pub(crate) fn stage(&mut self, entity: Entity, write: SourceWrite) {
+        debug_assert!(!self.contains(entity));
+        self.staged.push(Staged {
+            entity,
+            write,
+            old: ArchetypeId::EMPTY,
+            new: ArchetypeId::EMPTY,
+        });
+        let len = self.staged.len();
+        if len == Self::INDEXED_LEN + 1 {
+            self.indices.clear();
+            self.indices
+                .extend(self.staged.iter().enumerate().map(|(i, s)| (s.entity, i)));
+        } else if len > Self::INDEXED_LEN + 1 {
+            self.indices.insert(entity, len - 1);
+        }
+    }
+
+    /// Drops the change staged for `entity`, if any.
+    pub(crate) fn cancel(&mut self, entity: Entity) {
+        let index = if self.staged.len() <= Self::INDEXED_LEN {
+            self.staged
+                .iter()
+                .position(|staged| staged.entity == entity)
+        } else {
+            self.indices.get(&entity).copied()
+        };
+        if let Some(index) = index
+            && let SourceWrite::Insert(value) =
+                core::mem::replace(&mut self.staged[index].write, SourceWrite::Cancelled)
+        {
+            value.drop_value();
+        }
+    }
+
+    /// Takes every staged change, in order, leaving target edits in place.
+    pub(crate) fn take_staged(&mut self) -> impl Iterator<Item = (Entity, SourceWrite)> + '_ {
+        self.indices.clear();
+        self.staged
+            .drain(..)
+            .map(|staged| (staged.entity, staged.write))
+    }
+
+    /// Stages an in-place edit of `target`'s relationship target component `id`: `edit` removes, then adds, sources.
+    pub(crate) fn edit_target(
+        &mut self,
+        target: Entity,
+        id: ComponentId,
+        edit: TargetEditFn,
+        removes: &[Entity],
+        adds: &[Entity],
+    ) {
+        let start = self.sources.len();
+        self.sources.extend_from_slice(removes);
+        let middle = self.sources.len();
+        self.sources.extend_from_slice(adds);
+        self.target_edits.push(TargetEdit {
+            target,
+            id,
+            edit,
+            removes: start..middle,
+            adds: middle..self.sources.len(),
+        });
+    }
+
+    /// Empties this, keeping its capacity. Every staged value must have been written or dropped.
+    pub(crate) fn clear(&mut self) {
+        self.staged.clear();
+        self.indices.clear();
+        self.target_edits.clear();
+        self.sources.clear();
+        self.created.clear();
+    }
+
+    /// Drops every staged value.
+    pub(crate) fn drop_values(&mut self) {
+        for staged in &mut self.staged {
+            if let SourceWrite::Insert(value) =
+                core::mem::replace(&mut staged.write, SourceWrite::Cancelled)
+            {
+                value.drop_value();
+            }
+        }
+    }
+
+    fn bundle(&mut self, world: &mut World, id: ComponentId) -> BundleId {
+        if let Some(&(_, bundle)) = self.bundles.iter().find(|(bundle_id, _)| *bundle_id == id) {
+            return bundle;
+        }
+        let bundle = world
+            .bundles
+            .init_component_info(&mut world.storages, &world.components, id);
+        self.bundles.push((id, bundle));
+        bundle
+    }
+
+    /// Resolves the archetype each entity moves to, creating archetypes as needed and reporting them.
+    ///
+    /// Fails without changing anything if a staged entity does not exist.
+    pub(crate) fn prepare(
+        &mut self,
+        world: &mut World,
+        caller: MaybeLocation,
+    ) -> Result<(), EntityNotSpawnedError> {
+        for staged in &mut self.staged {
+            let old = world.entities().get_spawned(staged.entity)?.archetype_id;
+            staged.old = old;
+            staged.new = old;
+        }
+        let change_tick = world.change_tick();
+        // Consecutive entities usually make the same move.
+        let mut last: Option<(bool, ComponentId, ArchetypeId, ArchetypeId)> = None;
+        for index in 0..self.staged.len() {
+            let old = self.staged[index].old;
+            let (inserting, id) = match self.staged[index].write {
+                SourceWrite::Insert(ref value) => (true, value.id),
+                SourceWrite::Remove(id) => (false, id),
+                _ => continue,
+            };
+            let new = match last {
+                Some((was_inserting, last_id, from, to))
+                    if was_inserting == inserting && last_id == id && from == old =>
+                {
+                    to
+                }
+                _ => {
+                    let bundle = self.bundle(world, id);
+                    // SAFETY: `bundle` was initialized above, and `old` is a valid archetype.
+                    let (new, is_new) = unsafe {
+                        let info = world.bundles.get_unchecked(bundle);
+                        if inserting {
+                            info.insert_bundle_into_archetype(
+                                &mut world.archetypes,
+                                &mut world.storages,
+                                &world.components,
+                                &world.observers,
+                                old,
+                                change_tick,
+                            )
+                        } else {
+                            let (new, is_new) = info.remove_bundle_from_archetype(
+                                &mut world.archetypes,
+                                &mut world.storages,
+                                &world.components,
+                                &world.observers,
+                                old,
+                                true,
+                                change_tick,
+                            );
+                            // Removing with `intersection` always succeeds.
+                            (new.unwrap(), is_new)
+                        }
+                    };
+                    if is_new {
+                        self.created.push(new);
+                    }
+                    last = Some((inserting, id, old, new));
+                    new
+                }
+            };
+            self.staged[index].new = new;
+        }
+        let mut deferred = DeferredWorld::from(world);
+        for archetype in self.created.drain(..) {
+            // SAFETY: the ARCHETYPE_CREATED event_key corresponds to the ArchetypeCreated event's type
+            unsafe {
+                deferred.trigger_raw(
+                    ARCHETYPE_CREATED,
+                    &mut ArchetypeCreated(archetype),
+                    &mut GlobalTrigger,
+                    caller,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Calls `trigger` with each staged change, and its entity's archetypes from before and after.
+    fn for_each(
+        &self,
+        world: &mut World,
+        mut trigger: impl FnMut(&mut DeferredWorld, &SourceWrite, &Archetype, &Archetype, Entity),
+    ) {
+        let world: UnsafeWorldCell = world.as_unsafe_world_cell();
+        // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
+        let archetypes = world.archetypes();
+        // SAFETY: We hold no other references into the world.
+        let mut deferred = unsafe { world.into_deferred() };
+        for staged in &self.staged {
+            trigger(
+                &mut deferred,
+                &staged.write,
+                &archetypes[staged.old],
+                &archetypes[staged.new],
+                staged.entity,
+            );
+        }
+    }
+
+    /// Triggers [`Despawn`](crate::lifecycle::Despawn).
+    pub(crate) fn trigger_despawn(&self, world: &mut World, caller: MaybeLocation) {
+        self.for_each(world, |deferred, write, old, _, entity| {
+            if matches!(write, SourceWrite::Despawn) {
+                // SAFETY: All components in the archetype exist in the world.
+                unsafe { deferred.trigger_on_despawn(old, entity, caller) };
+            }
+        });
+    }
+
+    /// Triggers [`Discard`](crate::lifecycle::Discard).
+    pub(crate) fn trigger_discard(&self, world: &mut World, caller: MaybeLocation) {
+        self.for_each(world, |deferred, write, old, new, entity| {
+            if !(old.has_discard_hook() || old.has_discard_observer()) {
+                return;
+            }
+            // SAFETY: Every component comes from an archetype in this world.
+            unsafe {
+                match *write {
+                    SourceWrite::Despawn => {
+                        deferred.trigger_on_discard(
+                            old,
+                            None,
+                            entity,
+                            &mut old.components(),
+                            caller,
+                        );
+                    }
+                    SourceWrite::Insert(PendingValue { id, .. })
+                    | SourceWrite::Remove(id)
+                    | SourceWrite::Retarget { id, .. }
+                        if old.contains(id) =>
+                    {
+                        deferred.trigger_on_discard(
+                            old,
+                            Some(new),
+                            entity,
+                            &mut [id].as_slice(),
+                            caller,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Triggers [`Remove`](crate::lifecycle::Remove).
+    pub(crate) fn trigger_remove(&self, world: &mut World, caller: MaybeLocation) {
+        self.for_each(world, |deferred, write, old, new, entity| {
+            if !(old.has_remove_hook() || old.has_remove_observer()) {
+                return;
+            }
+            // SAFETY: Every component comes from an archetype in this world.
+            unsafe {
+                match *write {
+                    SourceWrite::Despawn => {
+                        deferred.trigger_on_remove(
+                            old,
+                            None,
+                            entity,
+                            &mut old.components(),
+                            caller,
+                        );
+                    }
+                    SourceWrite::Remove(id) if old.contains(id) => {
+                        deferred.trigger_on_remove(
+                            old,
+                            Some(new),
+                            entity,
+                            &mut [id].as_slice(),
+                            caller,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Writes every staged change, then edits the targets, without triggering any lifecycle event.
+    ///
+    /// Returns the despawned entities, which still need to be freed.
+    pub(crate) fn write(
+        &mut self,
+        world: &mut World,
+        caller: MaybeLocation,
+    ) -> SmallVec<[Entity; 1]> {
+        let change_tick = world.change_tick();
+        // Writes trigger nothing, so their order does not matter: group them by kind, component and archetype.
+        let mut index = 0;
+        while index < self.staged.len() {
+            let SourceWrite::Remove(id) = self.staged[index].write else {
+                index += 1;
+                continue;
+            };
+            let from = self.staged[index].old;
+            let bundle = self.bundle(world, id);
+            // SAFETY: `bundle` is initialized, and `from` is valid.
+            // Every archetype was created while preparing, so writing does not invalidate the remover.
+            let Some(mut remover) =
+                (unsafe { BundleRemover::new_with_id(world, from, bundle, change_tick, false) })
+            else {
+                index += 1;
+                continue;
+            };
+            while let Some(staged) = self.staged.get(index)
+                && matches!(staged.write, SourceWrite::Remove(removed) if removed == id)
+                && staged.old == from
+            {
+                // Earlier writes may have moved this entity within its table.
+                let location = remover.entities().get_spawned(staged.entity).unwrap();
+                // Each entity is changed once, from the archetype it was prepared in.
+                assert_eq!(location.archetype_id, from);
+                // SAFETY: `location` is the entity's current location in `from`.
+                unsafe {
+                    remover.write(staged.entity, location, BundleRemover::empty_pre_remove);
+                }
+                index += 1;
+            }
+        }
+
+        let mut index = 0;
+        while index < self.staged.len() {
+            let SourceWrite::Insert(PendingValue { id, .. }) = self.staged[index].write else {
+                index += 1;
+                continue;
+            };
+            let from = self.staged[index].old;
+            let bundle = self.bundle(world, id);
+            // SAFETY: `id` is registered.
+            let storage_type: StorageType =
+                unsafe { world.components().get_info_unchecked(id) }.storage_type();
+            // SAFETY: `bundle` is initialized, and `from` is valid.
+            // Every archetype was created while preparing, so writing does not invalidate the inserter.
+            let mut inserter =
+                unsafe { BundleInserter::new_with_id(world, from, bundle, change_tick) };
+            while let Some(staged) = self.staged.get_mut(index)
+                && matches!(staged.write, SourceWrite::Insert(PendingValue { id: inserted, .. }) if inserted == id)
+                && staged.old == from
+            {
+                // Ownership of the value moves into the world: if writing panics, it leaks instead of being dropped twice.
+                let SourceWrite::Insert(value) =
+                    core::mem::replace(&mut staged.write, SourceWrite::Cancelled)
+                else {
+                    unreachable!();
+                };
+                // Keep reporting the change as an insertion.
+                staged.write = SourceWrite::Insert(PendingValue {
+                    drop: None,
+                    ..value
+                });
+                // Earlier writes may have moved this entity within its table.
+                let location = inserter.entities().get_spawned(staged.entity).unwrap();
+                // Each entity is changed once, from the archetype it was prepared in.
+                assert_eq!(location.archetype_id, from);
+                // SAFETY: `location` is the entity's current location in `from`, and `value` owns a value of
+                // `id`, the bundle's only component, stored as `storage_type`.
+                unsafe {
+                    write_dynamic_bundle(
+                        &mut inserter,
+                        staged.entity,
+                        location,
+                        core::iter::once(OwningPtr::new(value.ptr)),
+                        core::iter::once(storage_type),
+                        InsertMode::Replace,
+                        caller,
+                    );
+                }
+                index += 1;
+            }
+        }
+
+        let mut despawned = SmallVec::new();
+        for staged in &self.staged {
+            match staged.write {
+                SourceWrite::Retarget { id, offset, target } => {
+                    let mut entity = world.entity_mut(staged.entity);
+                    // SAFETY: Relationships are immutable so that their `Entity` field only changes through relationship
+                    // operations; this is one, and it is reported as replacing the relationship.
+                    let relationship = unsafe { entity.get_mut_assume_mutable_by_id(id) };
+                    if let Ok(mut relationship) = relationship {
+                        relationship.set_changed();
+                        relationship.ticks.changed_by.assign(caller);
+                        // SAFETY: `offset` points to the `Entity` field of the component `id`.
+                        unsafe {
+                            *relationship.value.as_ptr().add(offset).cast::<Entity>() = target;
+                        }
+                    }
+                }
+                SourceWrite::Despawn => {
+                    let mut entity = world.entity_mut(staged.entity);
+                    entity.despawn_no_free_no_flush_untriggered(caller);
+                    despawned.push(entity.id());
+                }
+                _ => {}
+            }
+        }
+
+        for edit in &self.target_edits {
+            if let Ok(target) = world.get_entity_mut(edit.target) {
+                (edit.edit)(
+                    target.into(),
+                    edit.id,
+                    &self.sources[edit.removes.clone()],
+                    &self.sources[edit.adds.clone()],
+                );
+            }
+        }
+        despawned
+    }
+
+    /// Triggers [`Add`](crate::lifecycle::Add).
+    pub(crate) fn trigger_add(&self, world: &mut World, caller: MaybeLocation) {
+        self.for_each(world, |deferred, write, old, new, entity| {
+            if !(new.has_add_hook() || new.has_add_observer()) {
+                return;
+            }
+            // SAFETY: Every component comes from an archetype in this world.
+            unsafe {
+                match *write {
+                    SourceWrite::Spawned => {
+                        deferred.trigger_on_add(None, new, entity, new.components(), caller);
+                    }
+                    SourceWrite::Insert(PendingValue { id, .. }) if !old.contains(id) => {
+                        deferred.trigger_on_add(Some(old), new, entity, &[id], caller);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// Triggers [`Insert`](crate::lifecycle::Insert).
+    pub(crate) fn trigger_insert(&self, world: &mut World, caller: MaybeLocation) {
+        self.for_each(world, |deferred, write, old, new, entity| {
+            if !(new.has_insert_hook() || new.has_insert_observer()) {
+                return;
+            }
+            // SAFETY: Every component comes from an archetype in this world.
+            unsafe {
+                match *write {
+                    SourceWrite::Spawned => {
+                        deferred.trigger_on_insert(None, new, entity, new.components(), caller);
+                    }
+                    SourceWrite::Insert(PendingValue { id, .. })
+                    | SourceWrite::Retarget { id, .. } => {
+                        deferred.trigger_on_insert(Some(old), new, entity, &[id], caller);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+}

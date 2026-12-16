@@ -517,17 +517,6 @@ impl<'w> BundleInserter<'w> {
         }
     }
 
-    /// Returns the world this inserter writes to.
-    ///
-    /// # Safety
-    /// No structural change (spawning, despawning, inserting or removing components) may be made through it
-    /// while this inserter is used, as that may invalidate internal pointers.
-    #[inline]
-    pub(crate) unsafe fn world_mut(&mut self) -> &mut World {
-        // SAFETY: we have complete read+write access, and the caller makes no structural changes.
-        unsafe { self.world.world_mut() }
-    }
-
     #[inline]
     pub(crate) fn entities(&mut self) -> &mut Entities {
         // SAFETY: No outstanding references to self.world, changes to entities cannot invalidate our internal pointers

@@ -73,10 +73,7 @@ where
         if let Some(mut changes) = self.relationships.take() {
             // SAFETY: `self.spawner` is not used again.
             let world = unsafe { self.spawner.world_mut() };
-            changes.reindex();
-            if !changes.plan_spawned_relationships(world) {
-                changes.plan_relationships(world);
-            }
+            changes.plan_relationships(world);
             // Spawned entities exist, and other entities are only planned if they exist.
             changes.apply(world).expect("planned entities exist");
             return;
@@ -108,7 +105,7 @@ where
             unsafe {
                 self.spawner.write(entity, bundle, self.caller);
             }
-            changes.push_spawned(entity);
+            changes.spawned(entity);
             return Some(entity);
         }
         Some(if let Some(bulk) = self.allocator.next() {

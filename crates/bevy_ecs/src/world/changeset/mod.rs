@@ -1,27 +1,28 @@
 //! Accumulate structural changes across many entities, then apply them as one operation.
 
+mod planner;
+mod relationship_writes;
+
+pub(crate) use relationship_writes::TargetEditFn;
+#[cfg(test)]
+pub(crate) use relationship_writes::GENERAL_PATH_ONLY;
+use relationship_writes::{RelationshipWrites, SourceWrite};
+
 use alloc::{boxed::Box, vec::Vec};
 use bumpalo::Bump;
 use core::{alloc::Layout, ptr::NonNull};
 
-use bevy_ptr::{OwningPtr, Ptr};
-
-use alloc::format;
-use bevy_platform::hash::FixedHasher;
-use indexmap::IndexMap;
-use log::warn;
+use bevy_ptr::OwningPtr;
 use smallvec::SmallVec;
 
 use crate::{
     archetype::{ArchetypeCreated, ArchetypeId, ARCHETYPE_CREATED},
     bundle::{BundleId, BundleInserter, BundleRemover, InsertMode},
-    change_detection::{MaybeLocation, Tick},
-    component::{Component, ComponentId, Components},
-    entity::{
-        hash_map::EntityHashMap, Entity, EntityHashSet, EntityLocation, EntityNotSpawnedError,
-    },
+    change_detection::{DetectChangesMut, MaybeLocation, Tick},
+    component::{Component, ComponentId, ComponentInfo, Components},
+    entity::{hash_map::EntityHashMap, Entity, EntityLocation, EntityNotSpawnedError},
     event::GlobalTrigger,
-    relationship::{RelationshipAccessor, RelationshipTargetOps},
+    relationship::RelationshipAccessor,
     storage::{SparseSets, Table},
     world::{entity_access::write_dynamic_bundle, DeferredWorld, EntityMut, World},
 };
@@ -49,9 +50,26 @@ use crate::{
 pub(crate) struct Changeset {
     entries: Vec<EntityChanges>,
     indices: EntityHashMap<usize>,
+    /// Pending values and compact changes, reused across changesets. Only taken once applied.
+    buffers: Option<Box<ChangesetScratch>>,
+    /// Whether changes may be stored in the lane.
+    compact: bool,
+    /// Whether relationships are being planned: changes are then only stored in `lane` while `entries` is empty.
+    planning: bool,
+    caller: MaybeLocation,
+}
+
+/// Buffers a [`Changeset`] fills, which a [`World`] keeps for reuse.
+#[derive(Default)]
+pub(crate) struct ChangesetScratch {
     /// Backing storage for pending component values.
     alloc: Bump,
-    caller: MaybeLocation,
+    /// Relationship changes stored without a per-entity record. Their triggers come first in each phase.
+    ///
+    /// Any other change to one of their entities moves all of them into `entries`, first and in order.
+    lane: RelationshipWrites,
+    /// What relationship planning found, kept for its capacity.
+    plan: Box<planner::Plan>,
 }
 
 struct EntityChanges {
@@ -68,6 +86,40 @@ struct EntityChanges {
     keep_existing: bool,
     /// Components that must not be added, even when required by an inserted component.
     suppressed: Vec<ComponentId>,
+}
+
+impl EntityChanges {
+    fn new(entity: Entity) -> Self {
+        Self {
+            entity,
+            inserts: SmallVec::new(),
+            removes: SmallVec::new(),
+            edits: Vec::new(),
+            despawn: false,
+            spawned: false,
+            take: None,
+            keep_existing: false,
+            suppressed: Vec::new(),
+        }
+    }
+}
+
+/// An edit pointing the relationship `id`, whose `Entity` field is at `offset`, at `target`.
+fn retarget_edit(id: ComponentId, offset: usize, target: Entity, caller: MaybeLocation) -> Edit {
+    Edit {
+        replaces: Some(id),
+        retargets: Some(target),
+        run: Box::new(move |mut entity| {
+            // SAFETY: Relationships are immutable so that their `Entity` field only changes through relationship
+            // operations; this is one, and it is reported as replacing the relationship.
+            if let Ok(mut relationship) = unsafe { entity.get_mut_assume_mutable_by_id(id) } {
+                relationship.set_changed();
+                relationship.ticks.changed_by.assign(caller);
+                // SAFETY: `offset` points to the `Entity` field of the component `id`.
+                unsafe { *relationship.value.as_ptr().add(offset).cast::<Entity>() = target };
+            }
+        }),
+    }
 }
 
 /// Takes ownership of the removed components listed, from the given location.
@@ -87,10 +139,12 @@ struct Edit {
     /// A component this edit replaces the value of, which triggers [`Discard`](crate::lifecycle::Discard)
     /// and [`Insert`](crate::lifecycle::Insert) for it.
     replaces: Option<ComponentId>,
+    /// The target the replaced relationship now points at, if this edit retargets it.
+    retargets: Option<Entity>,
     run: Box<dyn FnOnce(EntityMut<'_>)>,
 }
 
-struct PendingValue {
+pub(crate) struct PendingValue {
     id: ComponentId,
     ptr: NonNull<u8>,
     drop: Option<unsafe fn(OwningPtr<'_>)>,
@@ -133,7 +187,9 @@ impl Changeset {
         Self {
             entries: Vec::new(),
             indices: EntityHashMap::default(),
-            alloc: Bump::new(),
+            buffers: Some(Box::default()),
+            compact: relationship_writes::compact_writes_allowed(),
+            planning: false,
             caller,
         }
     }
@@ -147,9 +203,154 @@ impl Changeset {
         }
     }
 
-    /// Returns true if no changes have been recorded.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    fn scratch(&self) -> &ChangesetScratch {
+        self.buffers.as_deref().expect("only taken once applied")
+    }
+
+    fn scratch_mut(&mut self) -> &mut ChangesetScratch {
+        self.buffers
+            .as_deref_mut()
+            .expect("only taken once applied")
+    }
+
+    /// Returns true if `entity` can be changed compactly: nothing else is recorded for it.
+    fn compact_for(&self, entity: Entity) -> bool {
+        self.compact
+            && !(self.planning && !self.entries.is_empty())
+            && self.index_of(entity).is_none()
+            && !self.scratch().lane.contains(entity)
+    }
+
+    /// Moves every compact change into `entries`, before the other entries and in order.
+    fn demote_lane(&mut self) {
+        let caller = self.caller;
+        let mut entries: Vec<EntityChanges> = self
+            .scratch_mut()
+            .lane
+            .take_staged()
+            .map(|(entity, write)| {
+                let mut changes = EntityChanges::new(entity);
+                match write {
+                    SourceWrite::Insert(value) => changes.inserts.push(value),
+                    SourceWrite::Remove(id) => changes.removes.push(id),
+                    SourceWrite::Retarget { id, offset, target } => {
+                        changes
+                            .edits
+                            .push(retarget_edit(id, offset, target, caller));
+                    }
+                    SourceWrite::Despawn => changes.despawn = true,
+                    SourceWrite::Spawned => changes.spawned = true,
+                    SourceWrite::Cancelled => {}
+                }
+                changes
+            })
+            .collect();
+        entries.append(&mut self.entries);
+        self.entries = entries;
+        self.reindex();
+    }
+
+    /// Records inserting the relationship `id` on `entity`, taking ownership of `component`.
+    ///
+    /// # Safety
+    /// - `id` must be a relationship registered in `world`.
+    /// - `component` must point to a valid value of the component `id`.
+    pub(crate) unsafe fn insert_relationship(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        id: ComponentId,
+        component: OwningPtr<'_>,
+    ) {
+        // SAFETY: `id` is registered per precondition.
+        let info = unsafe { world.components().get_info_unchecked(id) };
+        // Required components are inserted with an ordinary record.
+        if !self.compact_for(entity) || !info.required_components().all.is_empty() {
+            // SAFETY: Forwarded from the caller.
+            unsafe { self.insert_by_id(world, entity, id, component) };
+            return;
+        }
+        let value = self.alloc_value(id, info, component);
+        self.scratch_mut()
+            .lane
+            .stage(entity, SourceWrite::Insert(value));
+    }
+
+    /// Records removing the relationship (or relationship target) `id` from `entity`.
+    /// Does nothing if the entity does not have it.
+    pub(crate) fn remove_relationship(&mut self, entity: Entity, id: ComponentId) {
+        if self.compact_for(entity) {
+            self.scratch_mut()
+                .lane
+                .stage(entity, SourceWrite::Remove(id));
+        } else {
+            self.remove_by_id(entity, id);
+        }
+    }
+
+    /// Records pointing `entity`'s existing relationship `id` at `target`, keeping its other fields.
+    ///
+    /// Triggers [`Discard`](crate::lifecycle::Discard) and [`Insert`](crate::lifecycle::Insert) for it.
+    pub(crate) fn retarget_relationship(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        id: ComponentId,
+        target: Entity,
+    ) {
+        let Some(&RelationshipAccessor::Relationship {
+            entity_field_offset: offset,
+            ..
+        }) = world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        else {
+            panic!("{id:?} is not a relationship");
+        };
+        if self.compact_for(entity) {
+            self.scratch_mut()
+                .lane
+                .stage(entity, SourceWrite::Retarget { id, offset, target });
+        } else {
+            let edit = retarget_edit(id, offset, target, self.caller);
+            let changes = self.entry(entity);
+            if !changes.despawn {
+                changes.edits.push(edit);
+            }
+        }
+    }
+
+    /// Records an in-place edit of `target`'s relationship target component `id`, made after every other write:
+    /// `edit` removes `removes`, then adds `adds`.
+    pub(crate) fn edit_target(
+        &mut self,
+        target: Entity,
+        id: ComponentId,
+        edit: TargetEditFn,
+        removes: &[Entity],
+        adds: &[Entity],
+    ) {
+        self.scratch_mut()
+            .lane
+            .edit_target(target, id, edit, removes, adds);
+    }
+
+    fn alloc_value(
+        &mut self,
+        id: ComponentId,
+        info: &ComponentInfo,
+        component: OwningPtr<'_>,
+    ) -> PendingValue {
+        let layout: Layout = info.layout();
+        let ptr = self.scratch_mut().alloc.alloc_layout(layout);
+        // SAFETY: `component` is valid for `layout`, and `ptr` was just allocated with it.
+        unsafe { core::ptr::copy_nonoverlapping(component.as_ptr(), ptr.as_ptr(), layout.size()) };
+        PendingValue {
+            id,
+            ptr,
+            drop: info.drop(),
+        }
     }
 
     /// Changesets touching more entities than this index them by entity.
@@ -167,20 +368,13 @@ impl Changeset {
     }
 
     fn entry(&mut self, entity: Entity) -> &mut EntityChanges {
+        if self.scratch_mut().lane.contains(entity) {
+            self.demote_lane();
+        }
         let index = match self.index_of(entity) {
             Some(index) => index,
             None => {
-                self.entries.push(EntityChanges {
-                    entity,
-                    inserts: SmallVec::new(),
-                    removes: SmallVec::new(),
-                    edits: Vec::new(),
-                    despawn: false,
-                    spawned: false,
-                    take: None,
-                    keep_existing: false,
-                    suppressed: Vec::new(),
-                });
+                self.entries.push(EntityChanges::new(entity));
                 let index = self.entries.len() - 1;
                 if self.entries.len() == Self::INDEXED_LEN + 1 {
                     // Keep any capacity reserved up front.
@@ -201,6 +395,7 @@ impl Changeset {
     }
 
     /// Records inserting `component` on `entity`.
+    #[cfg(test)]
     pub(crate) fn insert<C: Component>(&mut self, world: &mut World, entity: Entity, component: C) {
         let id = world.register_component::<C>();
         OwningPtr::make(component, |ptr| {
@@ -241,22 +436,18 @@ impl Changeset {
     ) {
         // SAFETY: `id` is registered per precondition.
         let info = unsafe { world.components().get_info_unchecked(id) };
-        let layout: Layout = info.layout();
-        let drop = info.drop();
-        let ptr = self.alloc.alloc_layout(layout);
-        // SAFETY: `component` is valid for `layout`, and `ptr` was just allocated with it.
-        unsafe { core::ptr::copy_nonoverlapping(component.as_ptr(), ptr.as_ptr(), layout.size()) };
+        let value = self.alloc_value(id, info, component);
 
         let changes = self.entry(entity);
         if changes.despawn {
-            PendingValue { id, ptr, drop }.drop_value();
+            value.drop_value();
             return;
         }
         changes.removes.retain(|removed| *removed != id);
-        if let Some(existing) = changes.inserts.iter_mut().find(|value| value.id == id) {
-            core::mem::replace(existing, PendingValue { id, ptr, drop }).drop_value();
+        if let Some(existing) = changes.inserts.iter_mut().find(|pending| pending.id == id) {
+            core::mem::replace(existing, value).drop_value();
         } else {
-            changes.inserts.push(PendingValue { id, ptr, drop });
+            changes.inserts.push(value);
         }
     }
 
@@ -291,6 +482,7 @@ impl Changeset {
         }
         changes.edits.push(Edit {
             replaces,
+            retargets: None,
             run: Box::new(run),
         });
     }
@@ -300,7 +492,11 @@ impl Changeset {
     /// Its [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert) events are triggered with this changeset's,
     /// for all of its components.
     pub(crate) fn spawned(&mut self, entity: Entity) {
-        self.entry(entity).spawned = true;
+        if self.compact_for(entity) {
+            self.scratch_mut().lane.stage(entity, SourceWrite::Spawned);
+        } else {
+            self.entry(entity).spawned = true;
+        }
     }
 
     /// Makes values inserted on `entity` keep any component it already has, like [`InsertMode::Keep`](crate::bundle::InsertMode::Keep).
@@ -315,25 +511,8 @@ impl Changeset {
         self.entry(entity).take = Some(take);
     }
 
-    /// Records that `entity`, distinct from every entity already recorded, was just spawned like [`Self::spawned`].
-    ///
-    /// [`Self::reindex`] must be called before looking up any entity.
-    pub(crate) fn push_spawned(&mut self, entity: Entity) {
-        self.entries.push(EntityChanges {
-            entity,
-            inserts: SmallVec::new(),
-            removes: SmallVec::new(),
-            edits: Vec::new(),
-            despawn: false,
-            spawned: true,
-            take: None,
-            keep_existing: false,
-            suppressed: Vec::new(),
-        });
-    }
-
-    /// Rebuilds the index of recorded entities, after [`Self::push_spawned`].
-    pub(crate) fn reindex(&mut self) {
+    /// Rebuilds the index of recorded entities.
+    fn reindex(&mut self) {
         if self.entries.len() > Self::INDEXED_LEN {
             self.indices.clear();
             self.indices.reserve(self.entries.len());
@@ -346,102 +525,12 @@ impl Changeset {
         }
     }
 
-    /// Plans the relationships of entities that were all just spawned, by grouping them by target.
-    ///
-    /// Returns `false`, planning nothing, if the general planner is needed:
-    /// when a target is itself spawned here, does not exist, or a relationship points to its own entity.
-    pub(crate) fn plan_spawned_relationships(&mut self, world: &World) -> bool {
-        struct Group {
-            relationship: ComponentId,
-            ops: RelationshipTargetOps,
-            sources: Vec<Entity>,
-        }
-        if !self.entries.iter().all(|changes| changes.spawned) {
-            return false;
-        }
-        let components = world.components();
-        let mut groups: IndexMap<(Entity, ComponentId), Group, FixedHasher> = IndexMap::default();
-        // The relationships of the last archetype seen: spawned entities usually share one.
-        let mut cached: Option<(ArchetypeId, Vec<(ComponentId, usize, ComponentId)>)> = None;
-        for changes in &self.entries {
-            let source = changes.entity;
-            let Ok(location) = world.entities().get_spawned(source) else {
-                return false;
-            };
-            if cached
-                .as_ref()
-                .is_none_or(|(id, _)| *id != location.archetype_id)
-            {
-                let relationships = world.archetypes[location.archetype_id]
-                    .components()
-                    .iter()
-                    .filter_map(
-                        |&id| match components.get_info(id)?.relationship_accessor()? {
-                            &RelationshipAccessor::Relationship {
-                                entity_field_offset,
-                                relationship_target,
-                                ..
-                            } => Some(Ok((id, entity_field_offset, relationship_target))),
-                            RelationshipAccessor::RelationshipTarget { .. } => Some(Err(())),
-                        },
-                    )
-                    .collect::<Result<Vec<_>, ()>>();
-                // Spawned targets need the general planner.
-                let Ok(relationships) = relationships else {
-                    return false;
-                };
-                cached = Some((location.archetype_id, relationships));
-            }
-            for &(id, offset, relationship_target) in &cached.as_ref().unwrap().1 {
-                let Some(ptr) = world.get_by_id(source, id) else {
-                    return false;
-                };
-                // SAFETY: `offset` points to the `Entity` field of the component `id`.
-                let target = unsafe { *ptr.byte_add(offset).deref::<Entity>() };
-                if target == source
-                    || world.entities().get_spawned(target).is_err()
-                    || self.index_of(target).is_some()
-                {
-                    return false;
-                }
-                let group = match groups.entry((target, relationship_target)) {
-                    indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
-                    indexmap::map::Entry::Vacant(entry) => {
-                        let Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) =
-                            components
-                                .get_info(relationship_target)
-                                .and_then(|info| info.relationship_accessor())
-                        else {
-                            return false;
-                        };
-                        entry.insert(Group {
-                            relationship: id,
-                            ops,
-                            sources: Vec::new(),
-                        })
-                    }
-                };
-                group.sources.push(source);
-            }
-        }
-        for ((target, relationship_target), group) in groups {
-            let evicted = (group.ops.plan_sources)(
-                world,
-                self,
-                target,
-                relationship_target,
-                Vec::new(),
-                group.sources,
-            );
-            for source in evicted {
-                self.remove_by_id(source, group.relationship);
-            }
-        }
-        true
-    }
-
     /// Records despawning `entity`. Discards any other changes recorded for it.
     pub(crate) fn despawn(&mut self, entity: Entity) {
+        if self.compact_for(entity) {
+            self.scratch_mut().lane.stage(entity, SourceWrite::Despawn);
+            return;
+        }
         let changes = self.entry(entity);
         changes.despawn = true;
         changes.removes.clear();
@@ -451,627 +540,16 @@ impl Changeset {
         }
     }
 
-    /// Adds the changes needed to keep every relationship touched by this changeset consistent.
-    ///
-    /// Inserted relationships pointing to missing entities, or to their own entity when not allowed, are dropped with a warning.
-    pub(crate) fn plan_relationships(&mut self, world: &World) {
-        self.stage_required_relationships(world);
-        if !self.plan_relationships_in_place(world) {
-            self.plan_staged_relationships(world);
-        }
-    }
-
-    /// Plans the common case of changing the relationships of a single existing entity,
-    /// when every target can be edited in place.
-    ///
-    /// Returns `false`, planning nothing, if the general planner is needed.
-    fn plan_relationships_in_place(&mut self, world: &World) -> bool {
-        let [changes] = self.entries.as_slice() else {
-            return false;
-        };
-        if changes.despawn || changes.spawned || !changes.suppressed.is_empty() {
-            return false;
-        }
-        let entity = changes.entity;
-        let components = world.components();
-        let accessor = |id| {
-            components
-                .get_info(id)
-                .and_then(|info| info.relationship_accessor())
-        };
-        if changes.removes.iter().any(|&id| accessor(id).is_some()) {
-            return false;
-        }
-        let target_ops = |relationship_target| match accessor(relationship_target) {
-            Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) => Some(ops),
-            _ => None,
-        };
-
-        let mut edits: SmallVec<[(Entity, ComponentId, RelationshipTargetOps, bool); 4]> =
-            SmallVec::new();
-        for value in &changes.inserts {
-            match accessor(value.id) {
-                Some(&RelationshipAccessor::Relationship {
-                    entity_field_offset,
-                    relationship_target,
-                    ..
-                }) => {
-                    let current = world.get_by_id(entity, value.id).map(|ptr| {
-                        // SAFETY: `offset` points to the `Entity` field of the component.
-                        unsafe { *ptr.byte_add(entity_field_offset).deref::<Entity>() }
-                    });
-                    if changes.keep_existing && current.is_some() {
-                        continue;
-                    }
-                    // SAFETY: `value` holds the component, whose `Entity` field is at `entity_field_offset`.
-                    let target =
-                        unsafe { *value.ptr.as_ptr().add(entity_field_offset).cast::<Entity>() };
-                    if current == Some(target) {
-                        continue;
-                    }
-                    let Some(ops) = target_ops(relationship_target) else {
-                        return false;
-                    };
-                    if target == entity
-                        || world.entities().get_spawned(target).is_err()
-                        || !world
-                            .get_by_id(target, relationship_target)
-                            .is_some_and(|sources| (ops.can_add_in_place)(sources))
-                    {
-                        return false;
-                    }
-                    if let Some(previous) = current {
-                        if !world
-                            .get_by_id(previous, relationship_target)
-                            .is_some_and(ops.can_remove_in_place)
-                        {
-                            return false;
-                        }
-                        edits.push((previous, relationship_target, ops, false));
-                    }
-                    edits.push((target, relationship_target, ops, true));
-                }
-                Some(RelationshipAccessor::RelationshipTarget { .. }) => return false,
-                None => {}
-            }
-        }
-        for (target, id, ops, adding) in edits {
-            self.edit(target, None, move |target| {
-                if adding {
-                    (ops.add_in_place)(target, id, entity);
-                } else {
-                    (ops.remove_in_place)(target, id, entity);
-                }
-            });
-        }
-        true
-    }
-
-    /// Stages relationships that inserted components require and the entity lacks,
-    /// so that they are planned like any other relationship instead of being constructed during the write.
-    fn stage_required_relationships(&mut self, world: &World) {
-        let components = world.components();
-        let mut required = Vec::new();
-        for changes in &self.entries {
-            if changes.despawn || changes.spawned {
-                continue;
-            }
-            let Ok(entity) = world.get_entity(changes.entity) else {
-                continue;
-            };
-            let mut seen: Vec<ComponentId> = changes.inserts.iter().map(|value| value.id).collect();
-            for value in &changes.inserts {
-                // SAFETY: staged components are registered.
-                let info = unsafe { components.get_info_unchecked(value.id) };
-                for (&id, component) in &info.required_components().all {
-                    if seen.contains(&id) || entity.contains_id(id) {
-                        continue;
-                    }
-                    seen.push(id);
-                    let is_relationship = matches!(
-                        components
-                            .get_info(id)
-                            .and_then(|info| info.relationship_accessor()),
-                        Some(RelationshipAccessor::Relationship { .. })
-                    );
-                    if is_relationship {
-                        required.push((changes.entity, id, component.constructor.clone()));
-                    }
-                }
-            }
-        }
-        for (entity, id, constructor) in required {
-            constructor.make(&mut |ptr| {
-                // SAFETY: the constructor makes a value of the component `id`, which is registered.
-                unsafe { self.insert_by_id(world, entity, id, ptr) };
-            });
-        }
-    }
-
-    fn plan_staged_relationships(&mut self, world: &World) {
-        struct TargetDelta {
-            relationship: ComponentId,
-            ops: RelationshipTargetOps,
-            removes: Vec<Entity>,
-            adds: Vec<Entity>,
-        }
-
-        let mut deltas: IndexMap<(Entity, ComponentId), TargetDelta, FixedHasher> =
-            IndexMap::default();
-        let mut invalid: Vec<(Entity, ComponentId)> = Vec::new();
-        // Sources losing their relationship because the target `.2` loses its relationship target.
-        let mut detached: Vec<(Entity, ComponentId, Entity)> = Vec::new();
-        // Targets whose new value is being inserted, with the sources to relate to them
-        // and the listed sources that cannot be related.
-        struct InsertedTarget {
-            ops: RelationshipTargetOps,
-            /// The relationship's component id.
-            relationship: ComponentId,
-            /// The listed sources, without duplicates.
-            listed: Vec<Entity>,
-            attach: Vec<Entity>,
-            /// Listed sources that cannot be related.
-            reject: Vec<Entity>,
-            /// Extra entries of sources listed more than once.
-            duplicates: Vec<Entity>,
-        }
-        let mut inserted_targets: IndexMap<(Entity, ComponentId), InsertedTarget, FixedHasher> =
-            IndexMap::default();
-
-        let components = world.components();
-        let current_target = |entity: Entity, id: ComponentId, offset: usize| {
-            world.get_by_id(entity, id).map(|ptr| {
-                // SAFETY: `offset` points to the `Entity` field of the component `id`.
-                unsafe { *ptr.byte_add(offset).deref::<Entity>() }
-            })
-        };
-        let target_ops = |relationship_target: ComponentId| match components
-            .get_info(relationship_target)
-            .and_then(|info| info.relationship_accessor())
-        {
-            Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) => ops,
-            _ => unreachable!("relationship accessors are registered in pairs"),
-        };
-        /// The index of the last delta looked up, as consecutive entities usually share targets.
-        type DeltaCache = Option<((Entity, ComponentId), usize)>;
-        fn delta<'a>(
-            deltas: &'a mut IndexMap<(Entity, ComponentId), TargetDelta, FixedHasher>,
-            cache: &mut DeltaCache,
-            target_ops: impl FnOnce(ComponentId) -> RelationshipTargetOps,
-            target: Entity,
-            relationship: ComponentId,
-            relationship_target: ComponentId,
-        ) -> &'a mut TargetDelta {
-            let key = (target, relationship_target);
-            let index = match *cache {
-                Some((cached, index)) if cached == key => index,
-                _ => {
-                    let entry = deltas.entry(key);
-                    let index = entry.index();
-                    entry.or_insert_with(|| TargetDelta {
-                        relationship,
-                        ops: target_ops(relationship_target),
-                        removes: Vec::new(),
-                        adds: Vec::new(),
-                    });
-                    *cache = Some((key, index));
-                    index
-                }
-            };
-            &mut deltas[index]
-        }
-        let mut removes_cache: DeltaCache = None;
-        let mut adds_cache: DeltaCache = None;
-        // The last relationship target confirmed to exist.
-        let mut last_spawned_target: Option<Entity> = None;
-
-        let despawned = |entity: Entity| {
-            self.index_of(entity)
-                .is_some_and(|index| self.entries[index].despawn)
-        };
-        for changes in self.entries.iter().filter(|changes| changes.despawn) {
-            let source = changes.entity;
-            let location = world.entities().get_spawned(source).unwrap();
-            for &id in world.archetypes[location.archetype_id].components() {
-                match components
-                    .get_info(id)
-                    .and_then(|info| info.relationship_accessor())
-                {
-                    Some(&RelationshipAccessor::Relationship {
-                        entity_field_offset,
-                        relationship_target,
-                        ..
-                    }) => {
-                        if let Some(previous) = current_target(source, id, entity_field_offset)
-                            && !despawned(previous)
-                        {
-                            delta(
-                                &mut deltas,
-                                &mut removes_cache,
-                                target_ops,
-                                previous,
-                                id,
-                                relationship_target,
-                            )
-                            .removes
-                            .push(source);
-                        }
-                    }
-                    Some(&RelationshipAccessor::RelationshipTarget {
-                        iter, relationship, ..
-                    }) => {
-                        let ptr = world.get_by_id(source, id).unwrap();
-                        // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                        detached.extend(
-                            unsafe { iter(ptr) }
-                                .filter(|&s| !despawned(s))
-                                .map(|s| (s, relationship, source)),
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        for changes in self.entries.iter().filter(|changes| !changes.despawn) {
-            let source = changes.entity;
-            // Relationships being written, and the target each points to.
-            let written: SmallVec<[(ComponentId, NonNull<u8>); 2]> = if changes.spawned {
-                let location = world.entities().get_spawned(source).unwrap();
-                if !world.archetypes[location.archetype_id].has_relationships() {
-                    continue;
-                }
-                world.archetypes[location.archetype_id]
-                    .components()
-                    .iter()
-                    .filter(|&&id| {
-                        components
-                            .get_info(id)
-                            .is_some_and(|info| info.relationship_accessor().is_some())
-                    })
-                    .filter_map(|&id| Some((id, world.get_by_id(source, id)?.as_ptr())))
-                    .map(|(id, ptr)| (id, NonNull::new(ptr.cast_mut()).unwrap()))
-                    .collect()
-            } else {
-                changes
-                    .inserts
-                    .iter()
-                    .filter(|value| {
-                        !(changes.keep_existing && world.entity(source).contains_id(value.id))
-                    })
-                    .map(|value| (value.id, value.ptr))
-                    .collect()
-            };
-            for (id, ptr) in written {
-                let accessor = components
-                    .get_info(id)
-                    .and_then(|info| info.relationship_accessor());
-                // An inserted target sets its sources.
-                if let Some(&RelationshipAccessor::RelationshipTarget {
-                    iter,
-                    relationship,
-                    allow_self_referential,
-                    ops,
-                    ..
-                }) = accessor
-                {
-                    let Some(&RelationshipAccessor::Relationship {
-                        entity_field_offset,
-                        ..
-                    }) = components
-                        .get_info(relationship)
-                        .and_then(|info| info.relationship_accessor())
-                    else {
-                        unreachable!("relationship accessors are registered in pairs");
-                    };
-                    // SAFETY: `ptr` holds the component `id`, which `iter` was registered for.
-                    let mut listed: Vec<Entity> = unsafe { iter(Ptr::new(ptr)) }.collect();
-                    // Each source is listed once; extra entries are rejected below.
-                    let mut seen = EntityHashSet::default();
-                    let mut duplicates = Vec::new();
-                    listed.retain(|&listed_source| {
-                        seen.insert(listed_source) || {
-                            duplicates.push(listed_source);
-                            false
-                        }
-                    });
-                    let existing: Vec<Entity> = match world.get_by_id(source, id) {
-                        // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                        Some(ptr) if !changes.spawned => unsafe { iter(ptr) }.collect(),
-                        _ => Vec::new(),
-                    };
-                    detached.extend(
-                        existing
-                            .iter()
-                            .filter(|s| !listed.contains(s))
-                            .map(|&s| (s, relationship, source)),
-                    );
-                    let mut attach = Vec::new();
-                    let mut reject = Vec::new();
-                    for &listed_source in listed.iter().filter(|s| !existing.contains(s)) {
-                        if world.entities().get_spawned(listed_source).is_err() {
-                            warn!(
-                                "{}The {} on entity {source} lists entity {listed_source}, which does not exist. It has been dropped.",
-                                self.caller.map(|location| format!("{location}: ")).unwrap_or_default(),
-                                components.get_name(id).unwrap(),
-                            );
-                            reject.push(listed_source);
-                            continue;
-                        }
-                        if !allow_self_referential && listed_source == source {
-                            reject.push(listed_source);
-                            continue;
-                        }
-                        let staged = self.index_of(listed_source).and_then(|index| {
-                            self.entries[index]
-                                .inserts
-                                .iter()
-                                .find(|value| value.id == relationship)
-                                // SAFETY: the value is the relationship, with its `Entity` at `entity_field_offset`.
-                                .map(|value| unsafe {
-                                    *value.ptr.as_ptr().add(entity_field_offset).cast::<Entity>()
-                                })
-                        });
-                        let previous =
-                            current_target(listed_source, relationship, entity_field_offset);
-                        if staged == Some(source) || (staged.is_none() && previous == Some(source))
-                        {
-                            continue;
-                        }
-                        // A relationship inserted in the same operation wins over the target's list.
-                        if staged.is_some() {
-                            reject.push(listed_source);
-                            continue;
-                        }
-                        if let Some(previous) = previous
-                            && previous != source
-                        {
-                            delta(
-                                &mut deltas,
-                                &mut removes_cache,
-                                target_ops,
-                                previous,
-                                relationship,
-                                id,
-                            )
-                            .removes
-                            .push(listed_source);
-                        }
-                        attach.push(listed_source);
-                    }
-                    inserted_targets.insert(
-                        (source, id),
-                        InsertedTarget {
-                            ops,
-                            relationship,
-                            listed,
-                            attach,
-                            reject,
-                            duplicates,
-                        },
-                    );
-                    continue;
-                }
-                let Some(&RelationshipAccessor::Relationship {
-                    entity_field_offset,
-                    allow_self_referential,
-                    relationship_target,
-                    ..
-                }) = accessor
-                else {
-                    continue;
-                };
-                // SAFETY: `ptr` holds the component `id`, whose `Entity` field is at `entity_field_offset`.
-                let target = unsafe { *ptr.as_ptr().add(entity_field_offset).cast::<Entity>() };
-                let previous = if changes.spawned {
-                    None
-                } else {
-                    current_target(source, id, entity_field_offset)
-                };
-                if previous == Some(target) {
-                    continue;
-                }
-                if last_spawned_target != Some(target)
-                    && world.entities().get_spawned(target).is_err()
-                {
-                    warn!(
-                        "{}The {}({target}) relationship on entity {source} relates to an entity that does not exist. It has not been inserted.",
-                        self.caller.map(|location| format!("{location}: ")).unwrap_or_default(),
-                        components.get_name(id).unwrap(),
-                    );
-                    invalid.push((source, id));
-                    continue;
-                }
-                last_spawned_target = Some(target);
-                if !allow_self_referential && target == source {
-                    warn!(
-                        "{}The {}({target}) relationship on entity {source} points to itself. It has not been inserted.\nIf this is intended behavior self-referential relations can be enabled with the allow_self_referential attribute: #[relationship(allow_self_referential)]",
-                        self.caller.map(|location| format!("{location}: ")).unwrap_or_default(),
-                        components.get_name(id).unwrap(),
-                    );
-                    invalid.push((source, id));
-                    continue;
-                }
-                if let Some(previous) = previous {
-                    delta(
-                        &mut deltas,
-                        &mut removes_cache,
-                        target_ops,
-                        previous,
-                        id,
-                        relationship_target,
-                    )
-                    .removes
-                    .push(source);
-                }
-                delta(
-                    &mut deltas,
-                    &mut adds_cache,
-                    target_ops,
-                    target,
-                    id,
-                    relationship_target,
-                )
-                .adds
-                .push(source);
-            }
-
-            for &id in &changes.removes {
-                match components
-                    .get_info(id)
-                    .and_then(|info| info.relationship_accessor())
-                {
-                    Some(&RelationshipAccessor::Relationship {
-                        entity_field_offset,
-                        relationship_target,
-                        ..
-                    }) => {
-                        if let Some(previous) = current_target(source, id, entity_field_offset) {
-                            delta(
-                                &mut deltas,
-                                &mut removes_cache,
-                                target_ops,
-                                previous,
-                                id,
-                                relationship_target,
-                            )
-                            .removes
-                            .push(source);
-                        }
-                    }
-                    Some(&RelationshipAccessor::RelationshipTarget {
-                        iter, relationship, ..
-                    }) => {
-                        if let Some(ptr) = world.get_by_id(source, id) {
-                            // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                            detached
-                                .extend(unsafe { iter(ptr) }.map(|s| (s, relationship, source)));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        for (entity, id) in invalid {
-            self.remove_by_id(entity, id);
-            // An invalid insert must leave the entity's existing components untouched,
-            // but spawned entities already hold the invalid value, which must be removed.
-            let had_component = world.entity(entity).contains_id(id);
-            let changes = self.entry(entity);
-            if !changes.spawned {
-                changes.removes.retain(|removed| *removed != id);
-                // A component requiring the relationship must not bring it back.
-                if !had_component {
-                    changes.suppressed.push(id);
-                }
-            }
-        }
-        for (source, relationship, target) in detached {
-            let replaced = self.index_of(source).is_some_and(|index| {
-                let changes = &self.entries[index];
-                changes.inserts.iter().any(|value| value.id == relationship)
-                    || changes
-                        .edits
-                        .iter()
-                        .any(|edit| edit.replaces == Some(relationship))
-            });
-            let Some(&RelationshipAccessor::Relationship {
-                entity_field_offset,
-                ..
-            }) = components
-                .get_info(relationship)
-                .and_then(|info| info.relationship_accessor())
-            else {
-                unreachable!("relationship accessors are registered in pairs");
-            };
-            let still_related =
-                current_target(source, relationship, entity_field_offset) == Some(target);
-            if still_related && !replaced {
-                self.remove_by_id(source, relationship);
-            }
-        }
-        for ((target, relationship_target), mut delta) in deltas {
-            let target_removed = self.index_of(target).is_some_and(|index| {
-                let changes = &self.entries[index];
-                changes.despawn || changes.removes.contains(&relationship_target)
-            });
-            if target_removed || world.entities().get_spawned(target).is_err() {
-                continue;
-            }
-            // A target whose value is being inserted already lists its sources; merge into it instead.
-            if let Some(inserted) = inserted_targets.get_mut(&(target, relationship_target)) {
-                delta.removes.append(&mut inserted.reject);
-                let remaining = inserted
-                    .listed
-                    .iter()
-                    .filter(|listed| !delta.removes.contains(listed))
-                    .count()
-                    + delta
-                        .adds
-                        .iter()
-                        .filter(|added| !inserted.listed.contains(added))
-                        .count();
-                if remaining == 0 {
-                    self.remove_by_id(target, relationship_target);
-                } else {
-                    delta.removes.append(&mut inserted.duplicates);
-                    (delta.ops.edit_inserted)(
-                        self,
-                        target,
-                        relationship_target,
-                        delta.removes,
-                        delta.adds,
-                    );
-                }
-                continue;
-            }
-            let evicted = (delta.ops.plan_sources)(
-                world,
-                self,
-                target,
-                relationship_target,
-                delta.removes,
-                delta.adds,
-            );
-            for source in evicted {
-                self.remove_by_id(source, delta.relationship);
-            }
-        }
-        for ((target, relationship_target), inserted) in inserted_targets {
-            (inserted.ops.attach_sources)(
-                world,
-                self,
-                target,
-                inserted.relationship,
-                &inserted.attach,
-            );
-            let remaining = inserted
-                .listed
-                .iter()
-                .filter(|listed| !inserted.reject.contains(listed))
-                .count();
-            if remaining == 0 && !inserted.listed.is_empty() {
-                self.remove_by_id(target, relationship_target);
-            } else if !inserted.reject.is_empty() || !inserted.duplicates.is_empty() {
-                let mut removes = inserted.reject;
-                removes.extend(inserted.duplicates);
-                (inserted.ops.edit_inserted)(
-                    self,
-                    target,
-                    relationship_target,
-                    removes,
-                    Vec::new(),
-                );
-            }
-        }
-    }
-
     /// Creates an empty changeset, reusing the world's scratch space for pending values.
     pub(crate) fn new_in(world: &mut World, caller: MaybeLocation) -> Self {
-        let mut changes = Self::new(caller);
-        changes.alloc = core::mem::take(world.changeset_scratch.get());
-        changes
+        Self {
+            entries: Vec::new(),
+            indices: EntityHashMap::default(),
+            buffers: Some(world.changeset_scratch.get().take().unwrap_or_default()),
+            compact: relationship_writes::compact_writes_allowed(),
+            planning: false,
+            caller,
+        }
     }
 
     /// Returns this changeset's scratch space to `world` for reuse.
@@ -1082,27 +560,18 @@ impl Changeset {
             .entries
             .iter()
             .all(|changes| changes.inserts.is_empty()));
-        let mut alloc = core::mem::take(&mut self.alloc);
-        alloc.reset();
-        *world.changeset_scratch.get() = alloc;
+        if let Some(mut buffers) = self.buffers.take() {
+            buffers.alloc.reset();
+            buffers.lane.clear();
+            *world.changeset_scratch.get() = Some(buffers);
+        }
     }
 
     /// Applies every recorded change as one operation.
     ///
     /// If any changed entity does not exist, nothing is applied and every pending value is dropped.
     pub(crate) fn apply(self, world: &mut World) -> Result<(), EntityNotSpawnedError> {
-        self.apply_alongside(world, &mut ())
-    }
-
-    /// Applies every recorded change as one operation, together with the `alongside` changes.
-    ///
-    /// In each phase, the triggers of `alongside` come before the changeset's.
-    pub(crate) fn apply_alongside(
-        self,
-        world: &mut World,
-        alongside: &mut dyn Alongside,
-    ) -> Result<(), EntityNotSpawnedError> {
-        let despawned = self.apply_without_cleanup_alongside(world, alongside)?;
+        let despawned = self.apply_without_cleanup(world)?;
         world.flush();
         for entity in despawned {
             // A command may have respawned the entity; only free it if it is still empty.
@@ -1115,36 +584,61 @@ impl Changeset {
 
     /// Applies every recorded change as one operation, without flushing commands or freeing despawned entities.
     ///
-    /// Returns the despawned entities, which must be freed once commands have been applied.
+    /// Returns the despawned entities, in the order they were recorded, which must be freed once commands have been applied.
     pub(crate) fn apply_without_cleanup(
-        self,
-        world: &mut World,
-    ) -> Result<Vec<Entity>, EntityNotSpawnedError> {
-        self.apply_without_cleanup_alongside(world, &mut ())
-    }
-
-    fn apply_without_cleanup_alongside(
         mut self,
         world: &mut World,
-        alongside: &mut dyn Alongside,
-    ) -> Result<Vec<Entity>, EntityNotSpawnedError> {
+    ) -> Result<SmallVec<[Entity; 1]>, EntityNotSpawnedError> {
         for changes in &self.entries {
             world.entities().get_spawned(changes.entity)?;
         }
-        alongside.trigger_created(world);
-        let plans = self.plan(world);
-        self.trigger_despawned(world, &plans);
-        alongside.trigger_discard(world);
-        self.trigger_discarded(world, &plans);
-        alongside.trigger_remove(world);
-        self.trigger_removed(world, &plans);
-        alongside.write(world);
-        let despawned = self.write(world, &plans);
+        let caller = self.caller;
+        // Compact changes come first in each phase; either kind may be absent.
+        let lane = !self.scratch_mut().lane.is_staged_empty();
+        let entries = !self.entries.is_empty();
+        if lane {
+            self.scratch_mut().lane.prepare(world, caller)?;
+        }
+        let plans = if entries {
+            self.plan(world)
+        } else {
+            Vec::new()
+        };
+        if lane {
+            self.scratch_mut().lane.trigger_despawn(world, caller);
+        }
+        if entries {
+            self.trigger_despawned(world, &plans);
+        }
+        if lane {
+            self.scratch_mut().lane.trigger_discard(world, caller);
+        }
+        if entries {
+            self.trigger_discarded(world, &plans);
+        }
+        if lane {
+            self.scratch_mut().lane.trigger_remove(world, caller);
+        }
+        if entries {
+            self.trigger_removed(world, &plans);
+        }
+        let mut despawned = self.scratch_mut().lane.write(world, caller);
+        if entries {
+            despawned.extend(self.write(world, &plans));
+        }
+        if lane {
+            self.scratch_mut().lane.trigger_add(world, caller);
+        }
+        if entries {
+            self.trigger_added(world, &plans);
+        }
+        if lane {
+            self.scratch_mut().lane.trigger_insert(world, caller);
+        }
+        if entries {
+            self.trigger_inserted(world, &plans);
+        }
         self.recycle(world);
-        alongside.trigger_add(world);
-        self.trigger_added(world, &plans);
-        alongside.trigger_insert(world);
-        self.trigger_inserted(world, &plans);
         Ok(despawned)
     }
 
@@ -1689,35 +1183,11 @@ impl Changeset {
     }
 }
 
-/// Changes applied together with a [`Changeset`], outside of it.
-///
-/// They must not despawn entities, and must not touch any entity the changeset changes.
-pub(crate) trait Alongside {
-    /// Reports the archetypes created while planning these changes with [`ArchetypeCreated`], before the changeset's.
-    fn trigger_created(&mut self, world: &mut World);
-    /// Triggers [`Discard`](crate::lifecycle::Discard), before the changeset's.
-    fn trigger_discard(&mut self, world: &mut World);
-    /// Triggers [`Remove`](crate::lifecycle::Remove), before the changeset's.
-    fn trigger_remove(&mut self, world: &mut World);
-    /// Writes the changes, without triggering any lifecycle event, before the changeset's.
-    fn write(&mut self, world: &mut World);
-    /// Triggers [`Add`](crate::lifecycle::Add), before the changeset's.
-    fn trigger_add(&mut self, world: &mut World);
-    /// Triggers [`Insert`](crate::lifecycle::Insert), before the changeset's.
-    fn trigger_insert(&mut self, world: &mut World);
-}
-
-impl Alongside for () {
-    fn trigger_created(&mut self, _: &mut World) {}
-    fn trigger_discard(&mut self, _: &mut World) {}
-    fn trigger_remove(&mut self, _: &mut World) {}
-    fn write(&mut self, _: &mut World) {}
-    fn trigger_add(&mut self, _: &mut World) {}
-    fn trigger_insert(&mut self, _: &mut World) {}
-}
-
 impl Drop for Changeset {
     fn drop(&mut self) {
+        if let Some(buffers) = &mut self.buffers {
+            buffers.lane.drop_values();
+        }
         for changes in &mut self.entries {
             for value in changes.inserts.drain(..) {
                 value.drop_value();
