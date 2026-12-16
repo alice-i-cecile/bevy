@@ -6,7 +6,9 @@ use crate::{
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{Component, ComponentId, Components, Mutable, StorageType},
-    entity::{Entity, EntityCloner, EntityClonerBuilder, EntityLocation, OptIn, OptOut},
+    entity::{
+        Entity, EntityCloner, EntityClonerBuilder, EntityHashSet, EntityLocation, OptIn, OptOut,
+    },
     event::{EntityEvent, EventTriggerState},
     observer::IntoEntityObserver,
     query::{
@@ -15,7 +17,8 @@ use crate::{
     },
     relationship::{
         sync::{
-            relate_inserted, reset_bundle_values, take_bundle_values, BundleValues, RelatedChanges,
+            linked_subtree, relate_inserted, reset_bundle_values, take_bundle_values, BundleValues,
+            RelatedChanges,
         },
         RelationshipHookMode,
     },
@@ -1877,21 +1880,68 @@ impl<'w> EntityWorldMut<'w> {
             return;
         };
         let archetype = &self.world.archetypes[location.archetype_id];
-        if archetype.has_relationships() && !archetype.has_linked_relationship_targets() {
-            self.despawn_relating(location, caller);
+        if archetype.has_linked_relationship_targets() {
+            self.despawn_linked(caller);
+        }
+        let Some(location) = self.location else {
+            return;
+        };
+        if self.world.archetypes[location.archetype_id].has_relationships() {
+            self.despawn_relating(location, caller, None);
         } else {
             self.trigger_before_despawn(caller, RelationshipHookMode::Run);
             self.despawn_no_free_no_flush_untriggered(caller);
         }
     }
 
-    /// Despawns this entity, at `location`, which has relationships but no linked relationship targets:
+    /// Despawns every entity linked to this one through its linked relationship targets, leaves first,
+    /// each in its own operation that keeps both sides of its relationships in sync.
+    ///
+    /// Relationship targets of entities being despawned this way are kept until they are despawned, even if they end up empty.
+    /// The linked entities are freed once commands have been applied.
+    #[inline(never)]
+    fn despawn_linked(&mut self, caller: MaybeLocation) {
+        let linked = linked_subtree(self.world, self.entity);
+        let mut despawning: EntityHashSet = linked.iter().copied().collect();
+        despawning.insert(self.entity);
+        for &entity in linked.iter().rev() {
+            let Ok(location) = self.world.entities().get_spawned(entity) else {
+                continue;
+            };
+            let relates = self.world.archetypes[location.archetype_id].has_relationships();
+            // SAFETY: `location` is `entity`'s current location.
+            let mut linked = unsafe { EntityWorldMut::new(self.world, entity, Some(location)) };
+            if relates {
+                linked.despawn_relating(location, caller, Some(&despawning));
+            } else {
+                linked.trigger_before_despawn(caller, RelationshipHookMode::Run);
+                linked.despawn_no_free_no_flush_untriggered(caller);
+            }
+        }
+        self.world.commands().queue(move |world: &mut World| {
+            for entity in linked {
+                // A command may have respawned the entity; only free it if it is still empty.
+                if let Ok(None) = world.entities.get(entity) {
+                    world.entity_allocator.free(entity);
+                }
+            }
+        });
+        self.location = self.world.entities().get_spawned(self.entity).ok();
+    }
+
+    /// Despawns this entity, at `location`, which has relationships:
     /// each of its targets stops listing it, and each of its sources loses its relationship.
     #[inline(never)]
-    fn despawn_relating(&mut self, location: EntityLocation, caller: MaybeLocation) {
+    fn despawn_relating(
+        &mut self,
+        location: EntityLocation,
+        caller: MaybeLocation,
+        despawning: Option<&EntityHashSet>,
+    ) {
         let world: &World = self.world;
         let archetype = &world.archetypes[location.archetype_id];
-        let mut changes = RelatedChanges::default();
+        let mut changes =
+            despawning.map_or_else(RelatedChanges::default, RelatedChanges::despawning);
         for &id in archetype.components() {
             changes.unrelate(world, self.entity, id);
         }

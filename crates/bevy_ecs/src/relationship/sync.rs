@@ -10,7 +10,7 @@
 //! [`Add`]: crate::lifecycle::Add
 //! [`Insert`]: crate::lifecycle::Insert
 
-use alloc::format;
+use alloc::{format, vec::Vec};
 use bevy_ptr::{MovingPtr, OwningPtr, Ptr, PtrMut};
 use core::ptr::NonNull;
 use log::warn;
@@ -21,7 +21,7 @@ use crate::{
     bundle::{BundleId, BundleInserter, BundleRemover, DynamicBundle, InsertMode},
     change_detection::{DetectChangesMut, MaybeLocation},
     component::{ComponentId, StorageType},
-    entity::{Entity, EntityLocation},
+    entity::{Entity, EntityHashSet, EntityLocation},
     relationship::{RelationshipAccessor, RelationshipCollectionOps, RelationshipHookMode},
     world::{DynamicInsertBundle, World},
 };
@@ -70,7 +70,9 @@ pub(crate) type Written = SmallVec<[(Entity, ArchetypeId, BundleId); 1]>;
 
 /// How a change to one entity affects the entities it is related to.
 #[derive(Default)]
-pub(crate) struct RelatedChanges {
+pub(crate) struct RelatedChanges<'a> {
+    /// Entities about to be despawned by the same operation, which keep relationship targets that end up empty.
+    despawning: Option<&'a EntityHashSet>,
     edits: SmallVec<[Edit; 2]>,
     /// Components other entities lose: targets losing their last source, and sources losing their relationship.
     removes: SmallVec<[(Entity, ComponentId); 1]>,
@@ -78,7 +80,15 @@ pub(crate) struct RelatedChanges {
     gains: SmallVec<[Gain; 1]>,
 }
 
-impl RelatedChanges {
+impl<'a> RelatedChanges<'a> {
+    /// No changes yet, as part of an operation that despawns `despawning` as well.
+    pub(crate) fn despawning(despawning: &'a EntityHashSet) -> Self {
+        Self {
+            despawning: Some(despawning),
+            ..Self::default()
+        }
+    }
+
     /// Returns true if the changes only edit existing collections in place, without any structural change or trigger.
     pub(crate) fn is_in_place(&self) -> bool {
         self.removes.is_empty() && self.retargets.is_empty() && self.gains.is_empty()
@@ -169,8 +179,11 @@ impl RelatedChanges {
             .iter()
             .filter(|edit| edit.target == target && edit.id == id && !edit.adds)
             .count();
+        let despawning = self
+            .despawning
+            .is_some_and(|despawning| despawning.contains(&target));
         // SAFETY: `listed` is the component `id`, which `ops` were registered for.
-        if unsafe { (ops.len)(listed) } > leaving + 1 {
+        if despawning || unsafe { (ops.len)(listed) } > leaving + 1 {
             self.edits.push(Edit {
                 target,
                 id,
@@ -502,7 +515,7 @@ pub(crate) unsafe fn relate_inserted(
     values: &mut BundleValues,
     keep_existing: bool,
     caller: MaybeLocation,
-) -> (BundleId, RelatedChanges) {
+) -> (BundleId, RelatedChanges<'static>) {
     let mut changes = RelatedChanges::default();
     let mut invalid = SmallVec::<[usize; 1]>::new();
     // SAFETY: The caller ensures `bundle_id` is registered.
@@ -620,6 +633,45 @@ unsafe fn valid_sources(
         }
     }
     sources
+}
+
+/// Every entity linked to `root` through linked relationship targets, transitively, breadth-first, without `root`.
+pub(crate) fn linked_subtree(world: &World, root: Entity) -> Vec<Entity> {
+    let mut linked = Vec::new();
+    let mut seen = EntityHashSet::default();
+    seen.insert(root);
+    let mut next = Some(root);
+    let mut index = 0;
+    while let Some(entity) = next {
+        if let Ok(entity) = world.get_entity(entity)
+            && entity.archetype().has_linked_relationship_targets()
+        {
+            for &id in entity.archetype().components() {
+                if let Some(&RelationshipAccessor::RelationshipTarget {
+                    linked_spawn: true,
+                    ops,
+                    ..
+                }) = world
+                    .components()
+                    .get_info(id)
+                    .and_then(|info| info.relationship_accessor())
+                    && let Ok(listed) = entity.get_by_id(id)
+                {
+                    // SAFETY: `listed` is the component `id`, which `ops` were registered for.
+                    unsafe {
+                        (ops.for_each)(listed, &mut |source| {
+                            if seen.insert(source) {
+                                linked.push(source);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        next = linked.get(index).copied();
+        index += 1;
+    }
+    linked
 }
 
 /// A remover of `entity`'s component `id`, which does not run relationship hooks.

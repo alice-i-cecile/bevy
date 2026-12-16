@@ -227,17 +227,37 @@ fn despawn_target() {
 }
 
 #[test]
-#[ignore = "linked sources are despawned through commands, after their target"]
 fn linked_despawn() {
     let (mut world, log) = watched_world();
     let root = world.spawn_empty().id();
     let child = world.spawn(ChildOf(root)).id();
-    world.spawn(ChildOf(child));
-    world.spawn(ChildOf(child));
-    world.spawn(ChildOf(root));
+    let grandchildren = [
+        world.spawn(ChildOf(child)).id(),
+        world.spawn(ChildOf(child)).id(),
+    ];
+    let other = world.spawn(ChildOf(root)).id();
+    events(&log);
     world.despawn(root);
     assert_consistent(&mut world, &log);
-    assert_eq!(world.query::<Entity>().iter(&world).count(), 0);
+    for entity in [root, child, other].into_iter().chain(grandchildren) {
+        assert!(world.get_entity(entity).is_err());
+    }
+    // Leaves go first, and every target is despawned with its relationship target, as is.
+    let despawns: Vec<String> = events(&log)
+        .into_iter()
+        .filter(|event| event.starts_with("Despawn"))
+        .collect();
+    assert_eq!(
+        despawns,
+        vec![
+            format!("Despawn ChildOf {}", grandchildren[1]),
+            format!("Despawn ChildOf {}", grandchildren[0]),
+            format!("Despawn ChildOf {other}"),
+            format!("Despawn ChildOf {child}"),
+            format!("Despawn Children {child}"),
+            format!("Despawn Children {root}"),
+        ]
+    );
 }
 
 #[test]

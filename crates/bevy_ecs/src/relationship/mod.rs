@@ -332,17 +332,6 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
         }
     }
 
-    /// The `on_despawn` component hook that despawns entities stored in an entity's [`RelationshipTarget`] when
-    /// that entity is despawned.
-    // note: think of this as "on_drop"
-    fn on_despawn(mut world: DeferredWorld, HookContext { entity, .. }: HookContext) {
-        let (entities, mut commands) = world.entities_and_commands();
-        let relationship_target = entities.get(entity).unwrap().get::<Self>().unwrap();
-        for source_entity in relationship_target.iter() {
-            commands.entity(source_entity).try_despawn();
-        }
-    }
-
     /// Creates this [`RelationshipTarget`] with the given pre-allocated entity capacity.
     fn with_capacity(capacity: usize) -> Self {
         let collection =
