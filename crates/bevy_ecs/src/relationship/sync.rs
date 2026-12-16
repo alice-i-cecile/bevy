@@ -274,9 +274,6 @@ impl<'a> RelatedChanges<'a> {
     /// Records `entity` losing its component `id`, if it is part of a relationship:
     /// a relationship's target stops listing `entity`, and a relationship target's sources lose their relationship.
     pub(crate) fn unrelate(&mut self, world: &World, entity: Entity, id: ComponentId) {
-        let Some(value) = world.get_by_id(entity, id) else {
-            return;
-        };
         match world
             .components()
             .get_info(id)
@@ -286,6 +283,9 @@ impl<'a> RelatedChanges<'a> {
                 entity_field_offset,
                 ..
             }) => {
+                let Some(value) = world.get_by_id(entity, id) else {
+                    return;
+                };
                 // SAFETY: `value` is the relationship, whose `Entity` field is at `entity_field_offset`.
                 let target = unsafe { *value.byte_add(entity_field_offset).deref::<Entity>() };
                 self.relate(world, entity, id, Some(target), None);
