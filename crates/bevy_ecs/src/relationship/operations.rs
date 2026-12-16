@@ -108,7 +108,12 @@ impl World {
         if let Some(arrange) = edit.arrange.take() {
             arrange(&mut sources);
         }
-        let kept: EntityHashSet = sources.iter().collect();
+        // Without evictions, every present source is kept.
+        let kept: EntityHashSet = if sources.len() == present.len() {
+            present
+        } else {
+            sources.iter().collect()
+        };
 
         let mut changes = Changeset::new_in(self, caller);
         changes.reserve(existing.len() + added.len() + 1);

@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use crate::{
     archetype::{ArchetypeCreated, ArchetypeId, ARCHETYPE_CREATED},
     bundle::{BundleId, BundleInserter, BundleRemover, InsertMode},
-    change_detection::MaybeLocation,
+    change_detection::{MaybeLocation, Tick},
     component::{Component, ComponentId, Components},
     entity::{
         hash_map::EntityHashMap, Entity, EntityHashSet, EntityLocation, EntityNotSpawnedError,
@@ -192,12 +192,14 @@ impl Changeset {
                 });
                 let index = self.entries.len() - 1;
                 if self.entries.len() == Self::INDEXED_LEN + 1 {
-                    self.indices = self
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .map(|(index, changes)| (changes.entity, index))
-                        .collect();
+                    // Keep any capacity reserved up front.
+                    self.indices.clear();
+                    self.indices.extend(
+                        self.entries
+                            .iter()
+                            .enumerate()
+                            .map(|(index, changes)| (changes.entity, index)),
+                    );
                 } else if self.entries.len() > Self::INDEXED_LEN + 1 {
                     self.indices.insert(entity, index);
                 }
@@ -339,12 +341,14 @@ impl Changeset {
     /// Rebuilds the index of recorded entities, after [`Self::push_spawned`].
     pub(crate) fn reindex(&mut self) {
         if self.entries.len() > Self::INDEXED_LEN {
-            self.indices = self
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(index, changes)| (changes.entity, index))
-                .collect();
+            self.indices.clear();
+            self.indices.reserve(self.entries.len());
+            self.indices.extend(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, changes)| (changes.entity, index)),
+            );
         }
     }
 
@@ -1042,6 +1046,7 @@ impl Changeset {
         let change_tick = world.change_tick();
         let mut created = Vec::new();
         let mut plans = Vec::with_capacity(self.entries.len());
+        let mut last_insert: Option<(SmallVec<[ComponentId; 4]>, BundleId)> = None;
 
         for changes in &self.entries {
             // Checked in `apply`.
@@ -1102,10 +1107,19 @@ impl Changeset {
             if !changes.inserts.is_empty() {
                 let ids: SmallVec<[ComponentId; 4]> =
                     changes.inserts.iter().map(|value| value.id).collect();
-                let bundle_id =
-                    world
-                        .bundles
-                        .init_dynamic_info(&mut world.storages, &world.components, &ids);
+                // Entities changed together usually insert the same components: reuse the previous lookup.
+                let bundle_id = match &last_insert {
+                    Some((last_ids, bundle_id)) if *last_ids == ids => *bundle_id,
+                    _ => {
+                        let bundle_id = world.bundles.init_dynamic_info(
+                            &mut world.storages,
+                            &world.components,
+                            &ids,
+                        );
+                        last_insert = Some((ids, bundle_id));
+                        bundle_id
+                    }
+                };
                 let from = plan.new();
                 // SAFETY: `bundle_id` was just initialized, and `from` is a valid archetype.
                 let (archetype, is_new) = unsafe {
@@ -1266,6 +1280,47 @@ impl Changeset {
     fn write(&mut self, world: &mut World, plans: &[EntityPlan]) -> Vec<Entity> {
         let change_tick = world.change_tick();
         let mut despawned = Vec::new();
+        // Consecutive entities only inserting the same bundle from the same archetype share one inserter.
+        let simple_insert = |changes: &EntityChanges, plan: &EntityPlan| {
+            plan.inserted.is_some()
+                && plan.removed.is_none()
+                && plan.suppressed.is_none()
+                && !changes.despawn
+                && changes.edits.is_empty()
+                && changes.take.is_none()
+        };
+        let mut index = 0;
+        while index < self.entries.len() {
+            let (changes, plan) = (&self.entries[index], &plans[index]);
+            if !simple_insert(changes, plan) {
+                index += 1;
+                continue;
+            }
+            let (bundle_id, _) = plan.inserted.unwrap();
+            let keep_existing = changes.keep_existing;
+            let from = plan.old;
+            let mut end = index + 1;
+            while end < self.entries.len()
+                && simple_insert(&self.entries[end], &plans[end])
+                && plans[end].inserted.map(|(id, _)| id) == Some(bundle_id)
+                && plans[end].old == from
+                && self.entries[end].keep_existing == keep_existing
+            {
+                end += 1;
+            }
+            if end - index > 1 {
+                self.write_insert_run(
+                    world,
+                    index..end,
+                    bundle_id,
+                    from,
+                    keep_existing,
+                    change_tick,
+                );
+            }
+            index = end;
+        }
+
         for (changes, plan) in self.entries.iter_mut().zip(plans) {
             if changes.despawn {
                 let mut entity = world.entity_mut(changes.entity);
@@ -1301,7 +1356,8 @@ impl Changeset {
                 }
             }
 
-            if let Some((bundle_id, _)) = plan.inserted {
+            // Entities written by `write_insert_run` have no pending values left.
+            if let Some((bundle_id, _)) = plan.inserted.filter(|_| !changes.inserts.is_empty()) {
                 let location = world.entities().get_spawned(changes.entity).unwrap();
                 // SAFETY: `bundle_id` was initialized in `plan`.
                 let mut storage_types =
@@ -1364,6 +1420,54 @@ impl Changeset {
             }
         }
         despawned
+    }
+
+    /// Writes the inserted values of the entities in `range`, which only insert the bundle `bundle_id`
+    /// and are all in the archetype `from`, with one inserter.
+    fn write_insert_run(
+        &mut self,
+        world: &mut World,
+        range: core::ops::Range<usize>,
+        bundle_id: BundleId,
+        from: ArchetypeId,
+        keep_existing: bool,
+        change_tick: Tick,
+    ) {
+        let insert_mode = if keep_existing {
+            InsertMode::Keep
+        } else {
+            InsertMode::Replace
+        };
+        // SAFETY: `bundle_id` was initialized in `plan`.
+        let storage_types =
+            core::mem::take(unsafe { world.bundles.get_storages_unchecked(bundle_id) });
+        {
+            // SAFETY: `bundle_id` was initialized in `plan`, and `from` is valid.
+            // Every archetype was created in `plan`, so writing does not invalidate the inserter.
+            let mut inserter =
+                unsafe { BundleInserter::new_with_id(world, from, bundle_id, change_tick) };
+            for changes in &mut self.entries[range] {
+                // Earlier writes may have moved this entity within its table.
+                let location = inserter.entities().get_spawned(changes.entity).unwrap();
+                debug_assert_eq!(location.archetype_id, from);
+                // Ownership of the values moves into the world: if writing panics, they leak instead of being dropped twice.
+                let values = core::mem::take(&mut changes.inserts);
+                // SAFETY: every pointer holds an owned value of its component, in the bundle's order.
+                unsafe {
+                    write_dynamic_bundle(
+                        &mut inserter,
+                        changes.entity,
+                        location,
+                        values.iter().map(|value| OwningPtr::new(value.ptr)),
+                        storage_types.iter().copied(),
+                        insert_mode,
+                        self.caller,
+                    );
+                }
+            }
+        }
+        // SAFETY: `bundle_id` was initialized in `plan`.
+        *unsafe { world.bundles.get_storages_unchecked(bundle_id) } = storage_types;
     }
 
     fn trigger_after(&self, world: &mut World, plans: &[EntityPlan]) {
