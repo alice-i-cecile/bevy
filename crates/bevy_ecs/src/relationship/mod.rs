@@ -27,7 +27,6 @@ use crate::{
     world::{changeset::Changeset, EntityMut, World},
 };
 use alloc::vec::Vec;
-use smallvec::SmallVec;
 
 /// A [`Component`] on a "source" [`Entity`] that references another target [`Entity`], creating a "relationship" between them. Every [`Relationship`]
 /// has a corresponding [`RelationshipTarget`] type (and vice-versa), which exists on the "target" entity of a relationship and contains the list of all
@@ -337,6 +336,9 @@ fn target_ops(world: &World, id: ComponentId) -> RelationshipTargetOps {
     }
 }
 
+/// A target, its relationship target component, and the edit applied to it.
+type TargetEdit = (Entity, ComponentId, fn(EntityMut<'_>, ComponentId, Entity));
+
 /// Relationship changes for one entity that can all be made by editing existing target collections in place.
 ///
 /// When possible, this skips planning a [`Changeset`]: the entity's own change is made as usual,
@@ -344,8 +346,12 @@ fn target_ops(world: &World, id: ComponentId) -> RelationshipTargetOps {
 /// is triggered, keeping both sides consistent for observers.
 pub(crate) struct InPlaceEdits {
     entity: Entity,
-    /// Each target, its relationship target component, and whether `entity` is added to (or removed from) it.
-    targets: SmallVec<[(Entity, ComponentId, bool); 1]>,
+    /// Each target, its relationship target component, and the edit adding or removing `entity`:
+    /// [`RelationshipTargetOps::add_in_place`] or [`RelationshipTargetOps::remove_in_place`].
+    ///
+    /// Entities usually have one relationship, so the first target is stored inline.
+    first: Option<TargetEdit>,
+    rest: Vec<TargetEdit>,
 }
 
 impl InPlaceEdits {
@@ -353,7 +359,8 @@ impl InPlaceEdits {
     pub(crate) fn none(entity: Entity) -> Self {
         Self {
             entity,
-            targets: SmallVec::new(),
+            first: None,
+            rest: Vec::new(),
         }
     }
 
@@ -433,24 +440,27 @@ impl InPlaceEdits {
         };
         let target_ref = world.get_entity(target).ok()?;
         let sources = target_ref.get_by_id(relationship_target).ok()?;
-        let in_place = if adding {
-            (ops.can_add_in_place)(sources, world, self.entity)
+        let (in_place, edit) = if adding {
+            (
+                (ops.can_add_in_place)(sources, world, self.entity),
+                ops.add_in_place,
+            )
         } else {
-            (ops.can_remove_in_place)(sources)
+            ((ops.can_remove_in_place)(sources), ops.remove_in_place)
         };
-        in_place.then(|| self.targets.push((target, relationship_target, adding)))
+        in_place.then(|| {
+            let target_edit = (target, relationship_target, edit);
+            match self.first {
+                None => self.first = Some(target_edit),
+                Some(_) => self.rest.push(target_edit),
+            }
+        })
     }
 
     /// Edits the targets, without triggering any lifecycle event.
     pub(crate) fn apply(self, world: &mut World) {
-        for (target, id, adding) in self.targets {
-            let ops = target_ops(world, id);
-            let target = world.entity_mut(target).into();
-            if adding {
-                (ops.add_in_place)(target, id, self.entity);
-            } else {
-                (ops.remove_in_place)(target, id, self.entity);
-            }
+        for (target, id, edit) in self.first.into_iter().chain(self.rest) {
+            edit(world.entity_mut(target).into(), id, self.entity);
         }
     }
 }

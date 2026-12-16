@@ -128,8 +128,12 @@ impl World {
         let mut previous_targets: EntityIndexMap<Vec<Entity>> = EntityIndexMap::default();
 
         // Existing sources that are no longer related.
+        // Only sources still relating to `target` lose their relationship: the collection may list sources
+        // that were never related to it, such as sources listed before they existed.
         for &source in &existing {
-            if !kept.contains(&source) {
+            if !kept.contains(&source)
+                && self.get::<R>(source).map(Relationship::get) == Some(target)
+            {
                 source_edits.push((source, SourceEdit::Remove));
             }
         }
@@ -143,7 +147,8 @@ impl World {
                 previous_targets.entry(previous).or_default().push(source);
             }
             if !kept.contains(&source) {
-                if current.is_some() {
+                // Evicted sources already related to `target` are existing sources, removed above.
+                if current.is_some_and(|current| current != target) {
                     source_edits.push((source, SourceEdit::Remove));
                 }
                 continue;
@@ -208,6 +213,7 @@ impl World {
                         // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
                         if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
                             r.set_risky(target);
+                            r.ticks.changed_by.assign(caller);
                         }
                     });
                 }
@@ -356,6 +362,7 @@ impl World {
                     // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
                     if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
                         r.set_risky(to);
+                        r.ticks.changed_by.assign(caller);
                     }
                 });
             } else {
@@ -404,7 +411,9 @@ mod tests {
 
     use super::{RelatedEdit, RelationshipError};
     use crate::{
+        archetype::{ArchetypeCreated, Archetypes},
         change_detection::MaybeLocation,
+        component::Components,
         lifecycle::{Add, Despawn, Discard, Insert, Remove},
         observer::On,
         prelude::*,
@@ -731,6 +740,21 @@ mod tests {
             observe!(Insert, R::RelationshipTarget);
             observe!(Discard, R::RelationshipTarget);
             observe!(Remove, R::RelationshipTarget);
+            let l = log.clone();
+            world.add_observer(
+                move |on: On<ArchetypeCreated>,
+                      archetypes: &Archetypes,
+                      components: &Components| {
+                    let names: Vec<String> = archetypes[on.event().0]
+                        .components()
+                        .iter()
+                        .map(|&id| format!("{}", components.get_name(id).unwrap()))
+                        .collect();
+                    l.lock()
+                        .unwrap()
+                        .push(format!("ArchetypeCreated {names:?}"));
+                },
+            );
             scenario(&mut world);
             crate::relationship::batch::GENERAL_PATH_ONLY.set(false);
             let mut log = core::mem::take(&mut *log.lock().unwrap());
@@ -739,6 +763,21 @@ mod tests {
             let relationships = relationships.query(&world);
             let targets = targets.query(&world);
             log.push(related::<R>(&relationships, &targets));
+            // Change detection agrees too.
+            let mut ticks: Vec<String> = world
+                .query::<(Entity, Ref<R>)>()
+                .iter(&world)
+                .map(|(e, r)| {
+                    format!(
+                        "{e} {:?} {:?} {:?}",
+                        r.added(),
+                        r.last_changed(),
+                        r.changed_by()
+                    )
+                })
+                .collect();
+            ticks.sort();
+            log.extend(ticks);
             log
         }
         assert_eq!(run::<R>(false, &scenario), run::<R>(true, &scenario));
@@ -753,7 +792,10 @@ mod tests {
             let fresh = (0..2).map(|_| world.spawn_empty().id()).collect();
             (p1, p2, kids, fresh)
         }
-        let scenarios: [fn(&mut World); 9] = [
+        #[derive(Component)]
+        struct Marker;
+
+        let scenarios: [fn(&mut World); 13] = [
             |world| {
                 let (_, p2, _, fresh) = family(world);
                 world.entity_mut(p2).add_related::<ChildOf>(&fresh).unwrap();
@@ -825,6 +867,51 @@ mod tests {
                 world.insert_batch(kids.iter().map(|&kid| (kid, ChildOf(p2))));
                 world.insert_batch([(kids[0], ChildOf(p1)), (p1, ChildOf(p2))]);
             },
+            |world| {
+                // New archetypes on both sides.
+                let [p1, p2] = core::array::from_fn(|_| world.spawn_empty().id());
+                let a = world.spawn(Marker).id();
+                let b = world.spawn((Marker, Name::new("b"))).id();
+                world.insert_batch([(a, ChildOf(p1))]);
+                world.entity_mut(p2).add_related::<ChildOf>(&[b]).unwrap();
+            },
+            |world| {
+                // A source listed before it existed, never related.
+                let t = world.spawn_empty().id();
+                let s = world.entity_allocator().alloc();
+                world
+                    .entity_mut(t)
+                    .insert(Children::from_collection_risky(vec![s]));
+                world.spawn_empty_at(s).unwrap();
+                world.entity_mut(t).detach_all_related::<ChildOf>();
+            },
+            |world| {
+                // A source listed before it existed, then related elsewhere.
+                let [t, u] = core::array::from_fn(|_| world.spawn_empty().id());
+                let kid = world.spawn(ChildOf(t)).id();
+                let s = world.entity_allocator().alloc();
+                world
+                    .entity_mut(t)
+                    .insert(Children::from_collection_risky(vec![kid, s]));
+                world.spawn_empty_at(s).unwrap();
+                world.entity_mut(s).insert(ChildOf(u));
+                world.entity_mut(t).detach_all_related::<ChildOf>();
+                assert_eq!(world.get::<ChildOf>(s).map(ChildOf::parent), Some(u));
+            },
+            |world| {
+                let (p1, p2, kids, fresh) = family(world);
+                let gone = world.spawn_empty().id();
+                world.despawn(gone);
+                world.insert_batch([(kids[0], ChildOf(kids[0])), (fresh[0], ChildOf(p2))]);
+                let missing = world
+                    .try_insert_batch([
+                        (gone, ChildOf(p2)),
+                        (kids[1], ChildOf(p2)),
+                        (fresh[1], ChildOf(p1)),
+                    ])
+                    .unwrap_err();
+                assert_eq!(missing.entities, vec![gone]);
+            },
         ];
         for scenario in scenarios {
             assert_paths_match::<ChildOf>(scenario);
@@ -847,6 +934,23 @@ mod tests {
             world.entity_mut(c).insert(OwnedBy(o2));
             world.entity_mut(o2).add_related::<OwnedBy>(&[b]).unwrap();
             world.insert_batch([(a, OwnedBy(o2)), (c, OwnedBy(o1))]);
+        });
+        assert_paths_match::<OwnedBy>(|world| {
+            // `a` is listed again, then evicted by `b`: it must only be removed once.
+            let [owner, a, b] = core::array::from_fn(|_| world.spawn_empty().id());
+            let bystanders: Vec<Entity> =
+                (0..4).map(|_| world.spawn(OwnedBy(owner)).id()).collect();
+            world
+                .entity_mut(owner)
+                .add_related::<OwnedBy>(&[a])
+                .unwrap();
+            world
+                .entity_mut(owner)
+                .replace_related::<OwnedBy>(&[a, b])
+                .unwrap();
+            for bystander in bystanders {
+                assert!(world.get_entity(bystander).is_ok());
+            }
         });
     }
 
@@ -1502,7 +1606,7 @@ mod tests {
             name: &'static str,
             counterpart: Arc<AtomicUsize>,
         ) -> ComponentDescriptor {
-            let lookup = Arc::new(move |_: &crate::component::Components| {
+            let lookup = Arc::new(move |_: &Components| {
                 let id = counterpart.load(Ordering::Relaxed);
                 (id != usize::MAX).then(|| ComponentId::new(id))
             });

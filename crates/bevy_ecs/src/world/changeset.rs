@@ -1146,6 +1146,7 @@ impl Changeset {
         world
             .unresolved_relationship_sources
             .extend(self.unresolved_sources.drain(..));
+        alongside.trigger_created(world);
         let plans = self.plan(world);
         self.trigger_despawned(world, &plans);
         alongside.trigger_discard(world);
@@ -1707,6 +1708,8 @@ impl Changeset {
 ///
 /// They must not despawn entities, and must not touch any entity the changeset changes.
 pub(crate) trait Alongside {
+    /// Reports the archetypes created while planning these changes with [`ArchetypeCreated`], before the changeset's.
+    fn trigger_created(&mut self, world: &mut World);
     /// Triggers [`Discard`](crate::lifecycle::Discard), before the changeset's.
     fn trigger_discard(&mut self, world: &mut World);
     /// Triggers [`Remove`](crate::lifecycle::Remove), before the changeset's.
@@ -1720,6 +1723,7 @@ pub(crate) trait Alongside {
 }
 
 impl Alongside for () {
+    fn trigger_created(&mut self, _: &mut World) {}
     fn trigger_discard(&mut self, _: &mut World) {}
     fn trigger_remove(&mut self, _: &mut World) {}
     fn write(&mut self, _: &mut World) {}

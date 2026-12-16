@@ -9,7 +9,7 @@ use log::warn;
 use crate::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId, ARCHETYPE_CREATED},
     bundle::{Bundle, BundleId, BundleInserter, BundleRemover, InsertMode, NoBundleEffect},
-    change_detection::MaybeLocation,
+    change_detection::{DetectChangesMut, MaybeLocation},
     component::ComponentId,
     entity::{Entity, EntityHashSet},
     event::GlobalTrigger,
@@ -80,7 +80,7 @@ pub(crate) struct SourceBatch<B: Bundle> {
     changes: Vec<SourceChange>,
     /// The value of each [`SourceChange::Insert`], in order.
     values: Vec<B>,
-    /// Archetypes created while planning, reported before any other trigger.
+    /// Archetypes created while planning, reported before the changeset's.
     created: Vec<ArchetypeId>,
     /// The archetypes of the last insertion and removal, as consecutive sources usually share them.
     last_insert: Option<(ArchetypeId, ArchetypeId)>,
@@ -331,10 +331,15 @@ impl<B: Bundle> SourceBatch<B> {
         self.values.push(value);
     }
 
-    /// Removes the relationship from `entity`, which must have it.
+    /// Removes the relationship from `entity`.
+    ///
+    /// Does nothing if `entity` does not have it, such as a source listed by its target before it existed.
     pub(crate) fn remove(&mut self, world: &mut World, entity: Entity) {
         let change_tick = world.change_tick();
         let old = world.entities().get_spawned(entity).unwrap().archetype_id;
+        if !world.archetypes()[old].contains(self.id) {
+            return;
+        }
         let new = match self.last_remove {
             Some((from, to)) if from == old => to,
             _ => {
@@ -413,8 +418,8 @@ impl<B: Bundle> SourceBatch<B> {
 }
 
 impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
-    fn trigger_discard(&mut self, world: &mut World) {
-        let mut deferred = DeferredWorld::from(&mut *world);
+    fn trigger_created(&mut self, world: &mut World) {
+        let mut deferred = DeferredWorld::from(world);
         for archetype in self.created.drain(..) {
             // SAFETY: the ARCHETYPE_CREATED event_key corresponds to the ArchetypeCreated event's type
             unsafe {
@@ -426,6 +431,9 @@ impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
                 );
             }
         }
+    }
+
+    fn trigger_discard(&mut self, world: &mut World) {
         let (id, caller) = (self.id, self.caller);
         self.for_each_change(world, |deferred, _, old, new, entity| {
             // Replaced, retargeted and removed relationships are all discarded.
@@ -448,6 +456,7 @@ impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
         let (id, caller) = (self.id, self.caller);
         self.for_each_change(world, |deferred, change, old, new, entity| {
             if matches!(change, SourceChange::Remove { .. })
+                && old.contains(id)
                 && (old.has_remove_hook() || old.has_remove_observer())
             {
                 // SAFETY: `id` exists in `old`, and both archetypes are from this world.
@@ -486,6 +495,8 @@ impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
                 while let Some((entity, _)) = removes.next_if(|&(_, old)| old == from) {
                     // Earlier writes may have moved this entity within its table.
                     let location = remover.entities().get_spawned(entity).unwrap();
+                    // Planning assumed each source is changed once, from the archetype it was in.
+                    assert_eq!(location.archetype_id, from);
                     // SAFETY: `location` is the entity's current location in `from`.
                     unsafe { remover.write(entity, location, BundleRemover::empty_pre_remove) };
                 }
@@ -513,6 +524,8 @@ impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
                 // Earlier writes may have moved this entity within its table.
                 let location = inserter.entities().get_spawned(entity).unwrap();
                 move_as_ptr!(value);
+                // Planning assumed each source is changed once, from the archetype it was in.
+                assert_eq!(location.archetype_id, from);
                 // SAFETY: `location` is the entity's current location in `from`, `value` is the bundle,
                 // and `B::Effect: NoBundleEffect`.
                 unsafe { inserter.write(entity, location, value, self.insert_mode, self.caller) };
@@ -523,14 +536,19 @@ impl<B: Bundle<Effect: NoBundleEffect>> Alongside for SourceBatch<B> {
         for change in &self.changes {
             if let SourceChange::Retarget { entity, target, .. } = *change {
                 let mut entity = world.entity_mut(entity);
-                // SAFETY: Only the `Entity` field changes, which is reported as replacing the relationship.
-                if let Ok(relationship) = unsafe { entity.get_mut_assume_mutable_by_id(self.id) } {
+                // SAFETY: Relationships are immutable so that their `Entity` field only changes through relationship
+                // operations; this is one, and it is reported as replacing the relationship.
+                let relationship = unsafe { entity.get_mut_assume_mutable_by_id(self.id) };
+                if let Ok(mut relationship) = relationship {
+                    relationship.set_changed();
+                    relationship.ticks.changed_by.assign(self.caller);
                     // SAFETY: `entity_field_offset` points to the `Entity` field of the component `id`.
                     unsafe {
                         *relationship
-                            .into_inner()
-                            .byte_add(self.entity_field_offset)
-                            .deref_mut::<Entity>() = target;
+                            .value
+                            .as_ptr()
+                            .add(self.entity_field_offset)
+                            .cast::<Entity>() = target;
                     }
                 }
             }
