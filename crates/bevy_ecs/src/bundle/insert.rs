@@ -372,6 +372,12 @@ impl<'w> BundleInserter<'w> {
         new_location
     }
 
+    /// Reads the world's change tick again, for a write made after observers that may have advanced it.
+    #[inline]
+    pub(crate) fn refresh_change_tick(&mut self) {
+        self.change_tick = self.world.change_tick();
+    }
+
     /// Moves `entity` to the target archetype and writes the bundle, without running any lifecycle hooks or observers.
     ///
     /// Pair with [`Self::trigger_before_insert`] and [`Self::trigger_after_insert`],

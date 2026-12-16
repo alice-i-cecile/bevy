@@ -747,10 +747,19 @@ mod tests {
         #[derive(Component)]
         struct Marker;
 
-        let scenarios: [fn(&mut World); 13] = [
+        let scenarios: [fn(&mut World); 14] = [
             |world| {
                 let (_, p2, _, fresh) = family(world);
                 world.entity_mut(p2).add_related::<ChildOf>(&fresh).unwrap();
+            },
+            // Changes that only edit targets in place.
+            |world| {
+                let (_, p2, kids, fresh) = family(world);
+                world.entity_mut(fresh[0]).insert(ChildOf(p2));
+                world.entity_mut(kids[0]).insert(ChildOf(p2));
+                world.entity_mut(kids[1]).remove::<ChildOf>();
+                world.despawn(fresh[0]);
+                world.spawn(ChildOf(p2));
             },
             |world| {
                 let (_, p2, kids, fresh) = family(world);

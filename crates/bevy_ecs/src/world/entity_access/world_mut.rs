@@ -1114,6 +1114,8 @@ impl<'w> EntityWorldMut<'w> {
                 // Discard observers see the old targets, and Add and Insert observers the new ones.
                 Some(edits) => {
                     bundle_inserter.trigger_before_insert(self.entity, mode, caller);
+                    // As the planner does, write at the tick after any observer ran.
+                    bundle_inserter.refresh_change_tick();
                     let location =
                         bundle_inserter.write(self.entity, location, bundle, mode, caller);
                     // Editing target collections in place makes no structural change.
@@ -1223,7 +1225,6 @@ impl<'w> EntityWorldMut<'w> {
         self
     }
 
-    /// Returns whether `component_id` is part of a relationship.
     /// Plans inserting `bundle` by editing its target collections in place,
     /// if it is a lone relationship component and each target it leaves or joins can be edited in place.
     fn plan_lone_relationship_in_place<T: Bundle>(
@@ -1269,6 +1270,7 @@ impl<'w> EntityWorldMut<'w> {
         InPlaceEdits::plan_change(self.world, self.entity, id, current, target)
     }
 
+    /// Returns whether `component_id` is part of a relationship.
     fn is_relationship(&self, component_id: ComponentId) -> bool {
         self.world
             .components()
