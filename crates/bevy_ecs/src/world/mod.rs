@@ -14,6 +14,7 @@ pub mod reflect;
 pub mod unsafe_world_cell;
 
 pub use crate::{
+    entity::EntityHashSet,
     change_detection::{Mut, Ref, CHECK_TICK_THRESHOLD},
     world::command_queue::CommandQueue,
 };
@@ -106,6 +107,9 @@ pub struct World {
     pub(crate) bundles: Bundles,
     pub(crate) observers: Observers,
     pub(crate) removed_components: RemovedComponentMessages,
+    /// Entities listed by an inserted [`RelationshipTarget`](crate::relationship::RelationshipTarget)
+    /// before they existed, which may already be listed when they relate themselves.
+    pub(crate) unresolved_relationship_sources: EntityHashSet,
     pub(crate) change_tick: AtomicU32,
     pub(crate) last_change_tick: Tick,
     pub(crate) last_check_tick: Tick,
@@ -138,6 +142,7 @@ impl Default for World {
             bundles: Default::default(),
             observers: Observers::default(),
             removed_components: Default::default(),
+            unresolved_relationship_sources: Default::default(),
             // Default value is `1`, and `last_change_tick`s default to `0`, such that changes
             // are detected on first system runs and for direct world queries.
             change_tick: AtomicU32::new(1),

@@ -322,7 +322,13 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 component.apply(reflected_component);
             },
             apply_or_insert_mapped: |entity, reflected_component, registry, mut mapper| {
-                if C::Mutability::MUTABLE {
+                // Relationships are kept in sync on insertion, so they are never modified in place.
+                let is_relationship = entity
+                    .world()
+                    .component_id::<C>()
+                    .and_then(|id| entity.world().components().get_info(id))
+                    .is_some_and(|info| info.relationship_accessor().is_some());
+                if C::Mutability::MUTABLE && !is_relationship {
                     // SAFETY: guard ensures `C` is a mutable component
                     if let Some(mut component) = unsafe { entity.get_mut_assume_mutable::<C>() } {
                         component.apply(reflected_component.as_partial_reflect());

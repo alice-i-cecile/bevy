@@ -229,6 +229,12 @@ impl World {
         if unrelated.is_empty() {
             return;
         }
+        for source in &unrelated {
+            self.unresolved_relationship_sources.remove(*source);
+        }
+        let Some(sources) = self.get::<T>(target) else {
+            return;
+        };
         if unrelated.len() == sources.len() {
             self.entity_mut(target).remove::<T>();
             return;
@@ -309,6 +315,14 @@ fn plan_sources<T: RelationshipTarget>(
         if adds.is_empty() && current.len() == removes.len() {
             changes.remove_by_id(target, id);
         } else {
+            // A target inserted directly may already list sources that only relate to it later.
+            let mut unresolved = Vec::new();
+            for &source in adds {
+                if world.unresolved_relationship_sources.contains(&source) {
+                    unresolved.push(source);
+                    changes.resolve_source(source);
+                }
+            }
             let (removes, adds) = (removes.to_vec(), adds.to_vec());
             changes.edit(target, None, move |mut entity| {
                 if let Some(mut relationship_target) = entity.get_mut::<T>() {
@@ -316,11 +330,13 @@ fn plan_sources<T: RelationshipTarget>(
                     for source in removes {
                         collection.remove(source);
                     }
-                    // A target inserted directly may already list sources that relate to it later.
                     for source in adds {
-                        if !collection.iter().any(|listed| listed == source) {
-                            collection.add(source);
+                        if unresolved.contains(&source)
+                            && collection.iter().any(|listed| listed == source)
+                        {
+                            continue;
                         }
+                        collection.add(source);
                     }
                 }
             });
