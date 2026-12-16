@@ -22,9 +22,10 @@ use crate::{
         Component, ComponentCloneBehavior, ComponentId, Components, ComponentsRegistrator, Mutable,
     },
     entity::{ComponentCloneCtx, Entity},
-    world::{changeset::Changeset, World},
+    world::{changeset::Changeset, EntityMut, World},
 };
 use alloc::vec::Vec;
+use smallvec::SmallVec;
 
 /// A [`Component`] on a "source" [`Entity`] that references another target [`Entity`], creating a "relationship" between them. Every [`Relationship`]
 /// has a corresponding [`RelationshipTarget`] type (and vice-versa), which exists on the "target" entity of a relationship and contains the list of all
@@ -314,6 +315,120 @@ impl World {
             }
         }
         subtree
+    }
+}
+
+/// Relationship changes for one entity that can all be made by editing existing target collections in place.
+///
+/// When possible, this skips planning a [`Changeset`]: the entity's own change is made as usual,
+/// and the targets are edited before any [`Add`](crate::lifecycle::Add) or [`Insert`](crate::lifecycle::Insert)
+/// is triggered, keeping both sides consistent for observers.
+pub(crate) struct InPlaceEdits {
+    entity: Entity,
+    /// Each target, its operations, and whether `entity` is added to (or removed from) it.
+    targets: SmallVec<[(Entity, RelationshipTargetOps, bool); 2]>,
+}
+
+impl InPlaceEdits {
+    /// No edits: the relationships of `entity` do not change.
+    pub(crate) fn none(entity: Entity) -> Self {
+        Self {
+            entity,
+            targets: SmallVec::new(),
+        }
+    }
+
+    /// Plans relating `entity` to the targets of its relationship components among `components`
+    /// (`adding`), or unrelating it from them.
+    ///
+    /// Returns `None` if any change needs more than an in-place edit, such as creating, emptying or evicting from a target,
+    /// or if `entity` has a relationship target among `components`.
+    pub(crate) fn plan(
+        world: &World,
+        entity: Entity,
+        components: impl IntoIterator<Item = ComponentId>,
+        adding: bool,
+    ) -> Option<Self> {
+        let mut edits = Self::none(entity);
+        for id in components {
+            match world.components().get_info(id)?.relationship_accessor() {
+                Some(&RelationshipAccessor::Relationship {
+                    entity_field_offset,
+                    relationship_target,
+                    ..
+                }) => {
+                    let ptr = world.get_by_id(entity, id)?;
+                    // SAFETY: `ptr` points to the component `id`, whose `Entity` field is at `entity_field_offset`.
+                    let target = unsafe { *ptr.byte_add(entity_field_offset).deref::<Entity>() };
+                    edits.push(world, relationship_target, target, adding)?;
+                }
+                Some(RelationshipAccessor::RelationshipTarget { .. }) => return None,
+                None => {}
+            }
+        }
+        Some(edits)
+    }
+
+    /// Plans changing the target of `entity`'s relationship `id` from `previous` to `target`.
+    ///
+    /// Returns `None` if either target needs more than an in-place edit.
+    pub(crate) fn plan_change(
+        world: &World,
+        entity: Entity,
+        id: ComponentId,
+        previous: Option<Entity>,
+        target: Entity,
+    ) -> Option<Self> {
+        let Some(&RelationshipAccessor::Relationship {
+            relationship_target,
+            ..
+        }) = world.components().get_info(id)?.relationship_accessor()
+        else {
+            return None;
+        };
+        let mut edits = Self::none(entity);
+        if let Some(previous) = previous {
+            edits.push(world, relationship_target, previous, false)?;
+        }
+        edits.push(world, relationship_target, target, true)?;
+        Some(edits)
+    }
+
+    fn push(
+        &mut self,
+        world: &World,
+        relationship_target: ComponentId,
+        target: Entity,
+        adding: bool,
+    ) -> Option<()> {
+        if target == self.entity || world.entities().get_spawned(target).is_err() {
+            return None;
+        }
+        let Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) = world
+            .components()
+            .get_info(relationship_target)
+            .and_then(|info| info.relationship_accessor())
+        else {
+            return None;
+        };
+        let in_place = if adding {
+            (ops.can_add_in_place)(world, target, self.entity)
+        } else {
+            (ops.can_remove_in_place)(world, target)
+        };
+        in_place.then(|| self.targets.push((target, ops, adding)))
+    }
+
+    /// Edits the targets, without triggering any lifecycle event.
+    pub(crate) fn apply(self, world: &mut World) {
+        for (target, ops, adding) in self.targets {
+            let target = world.entity_mut(target).into();
+            if adding {
+                (ops.add_in_place)(target, self.entity);
+            } else {
+                (ops.remove_in_place)(target, self.entity);
+            }
+        }
     }
 }
 
@@ -661,6 +776,15 @@ pub struct RelationshipTargetOps {
     pub(crate) attach_sources: fn(&World, &mut Changeset, Entity, &[Entity]),
     /// Edits a target whose new value is being inserted: removes and then adds sources.
     pub(crate) edit_inserted: fn(&mut Changeset, Entity, Vec<Entity>, Vec<Entity>),
+    /// Whether `source` can be added to `target`'s existing collection in place:
+    /// the collection holds many sources, and `source` cannot already be listed.
+    pub(crate) can_add_in_place: fn(&World, Entity, Entity) -> bool,
+    /// Whether `source` can be removed from `target`'s collection in place, without emptying it.
+    pub(crate) can_remove_in_place: fn(&World, Entity) -> bool,
+    /// Adds the given source to the target's collection, which [`Self::can_add_in_place`] must allow.
+    pub(crate) add_in_place: fn(EntityMut<'_>, Entity),
+    /// Removes the given source from the target's collection, which [`Self::can_remove_in_place`] must allow.
+    pub(crate) remove_in_place: fn(EntityMut<'_>, Entity),
 }
 
 impl RelationshipTargetOps {
@@ -670,6 +794,28 @@ impl RelationshipTargetOps {
             plan_sources: plan_sources::<T>,
             attach_sources: attach_sources::<T>,
             edit_inserted: edit_inserted::<T>,
+            can_add_in_place: |world, target, source| {
+                world.get::<T>(target).is_some_and(|sources| {
+                    // A non-empty collection that never evicts holds many sources.
+                    !sources.is_empty()
+                        && sources.collection().source_to_remove_before_add().is_none()
+                }) && !world.unresolved_relationship_sources.contains(&source)
+            },
+            can_remove_in_place: |world, target| {
+                world
+                    .get::<T>(target)
+                    .is_some_and(|sources| sources.len() > 1)
+            },
+            add_in_place: |mut target, source| {
+                if let Some(mut sources) = target.get_mut::<T>() {
+                    sources.collection_mut_risky().add(source);
+                }
+            },
+            remove_in_place: |mut target, source| {
+                if let Some(mut sources) = target.get_mut::<T>() {
+                    sources.collection_mut_risky().remove(source);
+                }
+            },
         }
     }
 }

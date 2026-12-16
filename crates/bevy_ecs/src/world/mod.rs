@@ -53,6 +53,7 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
+    relationship::InPlaceEdits,
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
@@ -1161,11 +1162,18 @@ impl World {
         });
 
         if has_relationships {
-            let mut changes = Changeset::new_in(self, caller);
-            changes.spawned(entity);
-            changes.plan_relationships(self);
-            // The entity was just spawned, and other entities are only planned if they exist.
-            changes.apply(self).expect("planned entities exist");
+            let archetype_id = entity_location.archetype_id;
+            let components = self.archetypes[archetype_id].components().iter().copied();
+            if let Some(edits) = InPlaceEdits::plan(self, entity, components, true) {
+                edits.apply(self);
+                self.trigger_spawned(entity, archetype_id, caller);
+            } else {
+                let mut changes = Changeset::new_in(self, caller);
+                changes.spawned(entity);
+                changes.plan_relationships(self);
+                // The entity was just spawned, and other entities are only planned if they exist.
+                changes.apply(self).expect("planned entities exist");
+            }
         }
 
         let mut entity_location = Some(entity_location);
@@ -2607,6 +2615,26 @@ impl World {
         B: Bundle<Effect: NoBundleEffect>,
     {
         self.insert_batch_with_caller(batch, InsertMode::Keep, MaybeLocation::caller());
+    }
+
+    /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert) for every component of
+    /// `entity`, which was just spawned in `archetype_id` without triggering any lifecycle events.
+    fn trigger_spawned(
+        &mut self,
+        entity: Entity,
+        archetype_id: ArchetypeId,
+        caller: MaybeLocation,
+    ) {
+        let world = self.as_unsafe_world_cell();
+        // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
+        let archetype = &world.archetypes()[archetype_id];
+        // SAFETY: We hold no other references into the world.
+        let mut deferred = unsafe { world.into_deferred() };
+        // SAFETY: All components come from an archetype in this world.
+        unsafe {
+            deferred.trigger_on_add(None, archetype, entity, archetype.components(), caller);
+            deferred.trigger_on_insert(None, archetype, entity, archetype.components(), caller);
+        }
     }
 
     /// Stages a batch of bundles containing relationships in one [`Changeset`].

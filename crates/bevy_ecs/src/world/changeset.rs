@@ -10,6 +10,7 @@ use alloc::format;
 use bevy_platform::hash::FixedHasher;
 use indexmap::IndexMap;
 use log::warn;
+use smallvec::SmallVec;
 
 use crate::{
     archetype::{ArchetypeCreated, ArchetypeId, ARCHETYPE_CREATED},
@@ -326,7 +327,89 @@ impl Changeset {
     /// Inserted relationships pointing to missing entities, or to their own entity when not allowed, are dropped with a warning.
     pub(crate) fn plan_relationships(&mut self, world: &World) {
         self.stage_required_relationships(world);
-        self.plan_staged_relationships(world);
+        if !self.plan_relationships_in_place(world) {
+            self.plan_staged_relationships(world);
+        }
+    }
+
+    /// Plans the common case of changing the relationships of a single existing entity,
+    /// when every target can be edited in place.
+    ///
+    /// Returns `false`, planning nothing, if the general planner is needed.
+    fn plan_relationships_in_place(&mut self, world: &World) -> bool {
+        let [changes] = self.entries.as_slice() else {
+            return false;
+        };
+        if changes.despawn || changes.spawned || !changes.suppressed.is_empty() {
+            return false;
+        }
+        let entity = changes.entity;
+        let components = world.components();
+        let accessor = |id| {
+            components
+                .get_info(id)
+                .and_then(|info| info.relationship_accessor())
+        };
+        if changes.removes.iter().any(|&id| accessor(id).is_some()) {
+            return false;
+        }
+        let target_ops = |relationship_target| match accessor(relationship_target) {
+            Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) => Some(ops),
+            _ => None,
+        };
+
+        let mut edits: SmallVec<[(Entity, RelationshipTargetOps, bool); 4]> = SmallVec::new();
+        for value in &changes.inserts {
+            match accessor(value.id) {
+                Some(&RelationshipAccessor::Relationship {
+                    entity_field_offset,
+                    relationship_target,
+                    ..
+                }) => {
+                    let current = world.get_by_id(entity, value.id).map(|ptr| {
+                        // SAFETY: `offset` points to the `Entity` field of the component.
+                        unsafe { *ptr.byte_add(entity_field_offset).deref::<Entity>() }
+                    });
+                    if changes.keep_existing && current.is_some() {
+                        continue;
+                    }
+                    // SAFETY: `value` holds the component, whose `Entity` field is at `entity_field_offset`.
+                    let target =
+                        unsafe { *value.ptr.as_ptr().add(entity_field_offset).cast::<Entity>() };
+                    if current == Some(target) {
+                        continue;
+                    }
+                    let Some(ops) = target_ops(relationship_target) else {
+                        return false;
+                    };
+                    if target == entity
+                        || world.entities().get_spawned(target).is_err()
+                        || !(ops.can_add_in_place)(world, target, entity)
+                    {
+                        return false;
+                    }
+                    if let Some(previous) = current {
+                        if !(ops.can_remove_in_place)(world, previous) {
+                            return false;
+                        }
+                        edits.push((previous, ops, false));
+                    }
+                    edits.push((target, ops, true));
+                }
+                Some(RelationshipAccessor::RelationshipTarget { .. }) => return false,
+                None => {}
+            }
+        }
+        for (target, ops, adding) in edits {
+            self.edit(target, None, move |target| {
+                if adding {
+                    (ops.add_in_place)(target, entity);
+                } else {
+                    (ops.remove_in_place)(target, entity);
+                }
+            });
+        }
+        true
     }
 
     /// Stages relationships that inserted components require and the entity lacks,
@@ -430,6 +513,10 @@ impl Changeset {
                 })
         }
 
+        let despawned = |entity: Entity| {
+            self.index_of(entity)
+                .is_some_and(|index| self.entries[index].despawn)
+        };
         for changes in self.entries.iter().filter(|changes| changes.despawn) {
             let source = changes.entity;
             let location = world.entities().get_spawned(source).unwrap();
@@ -443,7 +530,9 @@ impl Changeset {
                         relationship_target,
                         ..
                     }) => {
-                        if let Some(previous) = current_target(source, id, entity_field_offset) {
+                        if let Some(previous) = current_target(source, id, entity_field_offset)
+                            && !despawned(previous)
+                        {
                             delta(&mut deltas, target_ops, previous, id, relationship_target)
                                 .removes
                                 .push(source);
@@ -454,7 +543,11 @@ impl Changeset {
                     }) => {
                         let ptr = world.get_by_id(source, id).unwrap();
                         // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                        detached.extend(unsafe { iter(ptr) }.map(|s| (s, relationship, source)));
+                        detached.extend(
+                            unsafe { iter(ptr) }
+                                .filter(|&s| !despawned(s))
+                                .map(|s| (s, relationship, source)),
+                        );
                     }
                     _ => {}
                 }
@@ -469,6 +562,11 @@ impl Changeset {
                 world.archetypes[location.archetype_id]
                     .components()
                     .iter()
+                    .filter(|&&id| {
+                        components
+                            .get_info(id)
+                            .is_some_and(|info| info.relationship_accessor().is_some())
+                    })
                     .filter_map(|&id| Some((id, world.get_by_id(source, id)?.as_ptr())))
                     .map(|(id, ptr)| (id, NonNull::new(ptr.cast_mut()).unwrap()))
                     .collect()

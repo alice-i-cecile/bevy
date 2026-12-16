@@ -1,7 +1,8 @@
 use crate::{
     archetype::Archetype,
     bundle::{
-        Bundle, BundleFromComponents, BundleInserter, BundleRemover, DynamicBundle, InsertMode,
+        Bundle, BundleFromComponents, BundleId, BundleInserter, BundleRemover, DynamicBundle,
+        InsertMode,
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{Component, ComponentId, Components, Mutable, StorageType},
@@ -12,6 +13,7 @@ use crate::{
         has_conflicts, QueryAccessError, ReadOnlyQueryData, ReleaseStateQueryData,
         SingleEntityQueryData,
     },
+    relationship::{InPlaceEdits, RelationshipAccessor},
     resource::{Resource, ResourceEntities},
     storage::{SparseSets, Table},
     system::EntityCommands,
@@ -1003,6 +1005,50 @@ impl<'w> EntityWorldMut<'w> {
         }
     }
 
+    /// Plans relating this entity through `bundle` by editing its targets in place,
+    /// if the bundle is a single relationship component and every target can be edited in place.
+    fn plan_single_relationship_in_place<T: Bundle>(
+        &self,
+        bundle: &MovingPtr<'_, T>,
+        bundle_id: BundleId,
+        mode: InsertMode,
+    ) -> Option<InPlaceEdits> {
+        // SAFETY: `bundle_id` is registered.
+        let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        let &[id] = bundle_info.contributed_components() else {
+            return None;
+        };
+        let info = self.world.components().get_info(id)?;
+        if info.type_id() != Some(TypeId::of::<T>()) {
+            return None;
+        }
+        let &RelationshipAccessor::Relationship {
+            entity_field_offset,
+            ..
+        } = info.relationship_accessor()?
+        else {
+            return None;
+        };
+        let current = self.world.get_by_id(self.entity, id).map(|ptr| {
+            // SAFETY: `entity_field_offset` points to the `Entity` field of the component `id`.
+            unsafe { *ptr.byte_add(entity_field_offset).deref::<Entity>() }
+        });
+        if mode == InsertMode::Keep && current.is_some() {
+            return Some(InPlaceEdits::none(self.entity));
+        }
+        // SAFETY: `T` is the component `id`, whose `Entity` field is at `entity_field_offset`.
+        let target = unsafe {
+            *(&**bundle as *const T)
+                .cast::<u8>()
+                .add(entity_field_offset)
+                .cast::<Entity>()
+        };
+        if current == Some(target) {
+            return Some(InPlaceEdits::none(self.entity));
+        }
+        InPlaceEdits::plan_change(self.world, self.entity, id, current, target)
+    }
+
     /// Adds a [`Bundle`] of components to the entity.
     ///
     /// This will overwrite any previous value(s) of the same component type.
@@ -1042,7 +1088,13 @@ impl<'w> EntityWorldMut<'w> {
         let bundle_id = self.world.register_bundle_info::<T>();
         // SAFETY: `bundle_id` was just registered.
         let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        let mut in_place = None;
         if bundle_info.has_relationships {
+            in_place = self.plan_single_relationship_in_place::<T>(&bundle, bundle_id, mode);
+        }
+        if bundle_info.has_relationships && in_place.is_none() {
+            // SAFETY: `bundle_id` was registered above.
+            let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
             let ids: Vec<ComponentId> = bundle_info.explicit_components().to_vec();
             let entity = self.entity;
             let mut changes = Changeset::new_in(self.world, caller);
@@ -1087,7 +1139,19 @@ impl<'w> EntityWorldMut<'w> {
         //   and the caller ensures that the value is not accessed or dropped after this function
         //   returns.
         let (bundle, location) = bundle.partial_move(|bundle| unsafe {
-            bundle_inserter.insert(self.entity, location, bundle, mode, caller)
+            match in_place {
+                None => bundle_inserter.insert(self.entity, location, bundle, mode, caller),
+                // Observers see the targets updated together with the relationship.
+                Some(edits) => {
+                    bundle_inserter.trigger_before_insert(self.entity, mode, caller);
+                    let location =
+                        bundle_inserter.write(self.entity, location, bundle, mode, caller);
+                    // Editing collections in place does not invalidate the inserter.
+                    edits.apply(bundle_inserter.world_mut());
+                    bundle_inserter.trigger_after_insert(self.entity, mode, caller);
+                    location
+                }
+            }
         });
         self.location = Some(location);
         self.world.flush();
@@ -1456,8 +1520,21 @@ impl<'w> EntityWorldMut<'w> {
         if !affects_relationships {
             return false;
         }
+        let present: Vec<ComponentId> = component_ids
+            .iter()
+            .copied()
+            .filter(|&id| archetype.contains(id))
+            .collect();
+        if let Some(edits) =
+            InPlaceEdits::plan(self.world, self.entity, present.iter().copied(), false)
+        {
+            // Observers see the targets still listing this entity, which is removed from them with the components.
+            self.remove_by_ids_with_caller(&present, caller, BundleRemover::empty_pre_remove);
+            edits.apply(self.world);
+            return true;
+        }
         let mut changes = Changeset::new(caller);
-        for &id in component_ids.iter().filter(present) {
+        for &id in present.iter() {
             changes.remove_by_id(self.entity, id);
         }
         changes.plan_relationships(self.world);
@@ -1876,6 +1953,17 @@ impl<'w> EntityWorldMut<'w> {
             .iter()
             .any(|&id| self.is_relationship(id));
         if has_relationships {
+            let components = self.world.archetypes[location.archetype_id].components();
+            if let Some(edits) =
+                InPlaceEdits::plan(self.world, self.entity, components.iter().copied(), false)
+            {
+                // Observers see the targets still listing this entity, which is removed from them with it.
+                self.trigger_before_despawn(caller);
+                self.despawn_no_free_no_flush_untriggered(caller);
+                edits.apply(self.world);
+                self.location = None;
+                return;
+            }
             let mut changes = Changeset::new_in(self.world, caller);
             for entity in self.world.linked_subtree(&[self.entity]) {
                 changes.despawn(entity);
