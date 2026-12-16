@@ -13,7 +13,10 @@ use crate::{
     archetype::ArchetypeId,
     component::ComponentId,
     entity::{Entity, EntityHashSet},
-    relationship::{RelationshipAccessor, RelationshipTargetOps},
+    relationship::{
+        attach_sources, collect_sources, edit_inserted, plan_sources, RelationshipAccessor,
+        RelationshipTargetOps,
+    },
     world::World,
 };
 
@@ -313,15 +316,17 @@ impl Changeset {
                         }
                     }
                     Some(&RelationshipAccessor::RelationshipTarget {
-                        iter, relationship, ..
+                        ops, relationship, ..
                     }) => {
                         let ptr = world.get_by_id(source, id).unwrap();
-                        // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                        plan.detached.extend(
-                            unsafe { iter(ptr) }
-                                .filter(|&s| !self.despawns(s))
-                                .map(|s| (s, relationship, source)),
-                        );
+                        // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
+                        unsafe {
+                            (ops.for_each)(ptr, &mut |s| {
+                                if !self.despawns(s) {
+                                    plan.detached.push((s, relationship, source));
+                                }
+                            });
+                        }
                     }
                     None => {}
                 }
@@ -434,7 +439,6 @@ impl Changeset {
                 self.gather_relationship(world, plan, source, id, target, spawned);
             }
             Some(&RelationshipAccessor::RelationshipTarget {
-                iter,
                 relationship,
                 allow_self_referential,
                 ops,
@@ -445,8 +449,8 @@ impl Changeset {
                     plan,
                     source,
                     id,
-                    // SAFETY: `ptr` holds the component `id`, which `iter` was registered for.
-                    unsafe { iter(Ptr::new(ptr)) }.collect(),
+                    // SAFETY: `ptr` holds the component `id`, which `ops` were registered for.
+                    unsafe { collect_sources(&ops, Ptr::new(ptr)) },
                     relationship,
                     allow_self_referential,
                     ops,
@@ -539,12 +543,13 @@ impl Changeset {
                 }
             }
             Some(&RelationshipAccessor::RelationshipTarget {
-                iter, relationship, ..
+                ops, relationship, ..
             }) => {
                 if let Some(ptr) = world.get_by_id(source, id) {
-                    // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                    plan.detached
-                        .extend(unsafe { iter(ptr) }.map(|s| (s, relationship, source)));
+                    // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
+                    unsafe {
+                        (ops.for_each)(ptr, &mut |s| plan.detached.push((s, relationship, source)));
+                    }
                 }
             }
             None => {}
@@ -584,17 +589,8 @@ impl Changeset {
             }
         });
         let existing: Vec<Entity> = match world.get_by_id(target, id) {
-            Some(ptr) if !spawned => {
-                let Some(&RelationshipAccessor::RelationshipTarget { iter, .. }) = world
-                    .components()
-                    .get_info(id)
-                    .and_then(|info| info.relationship_accessor())
-                else {
-                    unreachable!();
-                };
-                // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                unsafe { iter(ptr) }.collect()
-            }
+            // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
+            Some(ptr) if !spawned => unsafe { collect_sources(&ops, ptr) },
             _ => Vec::new(),
         };
         plan.detached.extend(
@@ -772,21 +768,23 @@ impl Changeset {
                     self.remove_by_id(target, relationship_target);
                 } else {
                     removes.append(&mut inserted.duplicates);
-                    (delta.ops.edit_inserted)(
+                    edit_inserted(
                         self,
                         target,
                         relationship_target,
+                        delta.ops,
                         removes,
                         delta.adds.to_vec(),
                     );
                 }
                 continue;
             }
-            (delta.ops.plan_sources)(
+            plan_sources(
                 world,
                 self,
                 target,
                 relationship_target,
+                delta.ops,
                 &delta.removes,
                 &delta.adds,
                 &mut evicted,
@@ -796,13 +794,7 @@ impl Changeset {
             }
         }
         for ((target, relationship_target), inserted) in plan.inserted_targets.drain(..) {
-            (inserted.ops.attach_sources)(
-                world,
-                self,
-                target,
-                inserted.relationship,
-                &inserted.attach,
-            );
+            attach_sources(world, self, target, inserted.relationship, &inserted.attach);
             let remaining = inserted
                 .listed
                 .iter()
@@ -813,10 +805,11 @@ impl Changeset {
             } else if !inserted.reject.is_empty() || !inserted.duplicates.is_empty() {
                 let mut removes = inserted.reject;
                 removes.extend(inserted.duplicates);
-                (inserted.ops.edit_inserted)(
+                edit_inserted(
                     self,
                     target,
                     relationship_target,
+                    inserted.ops,
                     removes,
                     Vec::new(),
                 );

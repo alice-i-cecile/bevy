@@ -1710,6 +1710,7 @@ mod tests {
                     linked_spawn,
                     allow_self_referential,
                     register_counterpart,
+                    from,
                     ..
                 } => RelationshipAccessorInitializer::Relationship {
                     entity_field_offset,
@@ -1717,16 +1718,15 @@ mod tests {
                     allow_self_referential,
                     relationship_target_getter: lookup,
                     register_counterpart,
+                    from,
                 },
                 RelationshipAccessorInitializer::RelationshipTarget {
-                    iter,
                     linked_spawn,
                     allow_self_referential,
                     register_counterpart,
                     ops,
                     ..
                 } => RelationshipAccessorInitializer::RelationshipTarget {
-                    iter,
                     linked_spawn,
                     allow_self_referential,
                     relationship_getter: lookup,
@@ -1782,5 +1782,198 @@ mod tests {
 
         world.despawn(source);
         assert!(!world.entity(target).contains_id(liked_by));
+    }
+
+    #[test]
+    fn untyped_relationships_are_kept_in_sync() {
+        use crate::{
+            component::{ComponentDescriptor, ComponentId, StorageType},
+            relationship::{RelationshipAccessorInitializer, RelationshipTargetOps},
+        };
+        use bevy_platform::sync::Arc;
+        use bevy_ptr::{OwningPtr, Ptr};
+        use core::{
+            alloc::Layout,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        // Untyped components, as a scripting layer would describe them: relationships store one `Entity`,
+        // targets either a list of entities or a single one (`Entity::PLACEHOLDER` when empty).
+        // SAFETY (every operation below): the engine passes a pointer to the component the operations
+        // are registered for, whose layout is the one read and written here.
+        let list = RelationshipTargetOps {
+            for_each: |ptr, f| {
+                // SAFETY: see above.
+                let sources = unsafe { ptr.deref::<Vec<Entity>>() };
+                sources.iter().copied().for_each(f);
+            },
+            // SAFETY: see above.
+            len: |ptr| unsafe { ptr.deref::<Vec<Entity>>() }.len(),
+            // SAFETY: see above.
+            add: |ptr, source| unsafe { ptr.deref_mut::<Vec<Entity>>() }.push(source),
+            remove: |ptr, source| {
+                // SAFETY: see above.
+                let sources = unsafe { ptr.deref_mut::<Vec<Entity>>() };
+                sources.retain(|&s| s != source);
+            },
+            // SAFETY: see above.
+            clear: |ptr| unsafe { ptr.deref_mut::<Vec<Entity>>() }.clear(),
+            from_sources: |sources, f| OwningPtr::make(sources.to_vec(), f),
+            single: false,
+        };
+        let one = RelationshipTargetOps {
+            for_each: |ptr, f| {
+                // SAFETY: see above.
+                let source = *unsafe { ptr.deref::<Entity>() };
+                if source != Entity::PLACEHOLDER {
+                    f(source);
+                }
+            },
+            // SAFETY: see above.
+            len: |ptr| usize::from(*unsafe { ptr.deref::<Entity>() } != Entity::PLACEHOLDER),
+            // SAFETY: see above.
+            add: |ptr, source| *unsafe { ptr.deref_mut::<Entity>() } = source,
+            remove: |ptr, source| {
+                // SAFETY: see above.
+                let current = unsafe { ptr.deref_mut::<Entity>() };
+                if *current == source {
+                    *current = Entity::PLACEHOLDER;
+                }
+            },
+            // SAFETY: see above.
+            clear: |ptr| *unsafe { ptr.deref_mut::<Entity>() } = Entity::PLACEHOLDER,
+            from_sources: |sources, f| {
+                OwningPtr::make(sources.last().copied().unwrap_or(Entity::PLACEHOLDER), f);
+            },
+            single: true,
+        };
+
+        /// Registers an untyped relationship and its target, each finding the other by id.
+        fn register(
+            world: &mut World,
+            ops: RelationshipTargetOps,
+            layout: Layout,
+            drop: unsafe fn(OwningPtr<'_>),
+        ) -> (ComponentId, ComponentId) {
+            let relationship_id = Arc::new(AtomicUsize::new(usize::MAX));
+            let target_id = Arc::new(AtomicUsize::new(usize::MAX));
+            let lookup = |id: &Arc<AtomicUsize>| {
+                let id = id.clone();
+                Arc::new(move |_: &Components| {
+                    let id = id.load(Ordering::Relaxed);
+                    (id != usize::MAX).then(|| ComponentId::new(id))
+                })
+            };
+            // SAFETY: the layouts, drop functions and accessors describe the values the operations read and write.
+            let relationship = world.register_component_with_descriptor(unsafe {
+                ComponentDescriptor::new_with_layout(
+                    "Relates",
+                    StorageType::Table,
+                    Layout::new::<Entity>(),
+                    None,
+                    true,
+                    false,
+                    crate::component::ComponentCloneBehavior::Ignore,
+                    Some(RelationshipAccessorInitializer::Relationship {
+                        entity_field_offset: 0,
+                        linked_spawn: false,
+                        allow_self_referential: false,
+                        relationship_target_getter: lookup(&target_id),
+                        register_counterpart: None,
+                        from: |target, f| OwningPtr::make(target, f),
+                    }),
+                )
+            });
+            relationship_id.store(relationship.index(), Ordering::Relaxed);
+            // SAFETY: as for the relationship above.
+            let target = world.register_component_with_descriptor(unsafe {
+                ComponentDescriptor::new_with_layout(
+                    "RelatedBy",
+                    StorageType::Table,
+                    layout,
+                    Some(drop),
+                    true,
+                    false,
+                    crate::component::ComponentCloneBehavior::Ignore,
+                    Some(RelationshipAccessorInitializer::RelationshipTarget {
+                        linked_spawn: false,
+                        allow_self_referential: false,
+                        relationship_getter: lookup(&relationship_id),
+                        register_counterpart: None,
+                        ops,
+                    }),
+                )
+            });
+            target_id.store(target.index(), Ordering::Relaxed);
+            (relationship, target)
+        }
+        fn relate(world: &mut World, source: Entity, id: ComponentId, target: Entity) {
+            // SAFETY: `id` stores an `Entity`.
+            OwningPtr::make(target, |ptr| unsafe {
+                world.entity_mut(source).insert_by_id(id, ptr);
+            });
+        }
+        fn sources(
+            world: &World,
+            target: Entity,
+            id: ComponentId,
+            ops: &RelationshipTargetOps,
+        ) -> Vec<Entity> {
+            world
+                .get_by_id(target, id)
+                .map_or_else(Vec::new, |ptr: Ptr<'_>| {
+                    // SAFETY: `ptr` is the component `id`, described by `ops`.
+                    unsafe { crate::relationship::collect_sources(ops, ptr) }
+                })
+        }
+        fn target_of(world: &World, source: Entity, id: ComponentId) -> Option<Entity> {
+            // SAFETY: `id` stores an `Entity`.
+            world
+                .get_by_id(source, id)
+                .map(|ptr| *unsafe { ptr.deref::<Entity>() })
+        }
+
+        let mut world = World::new();
+        let (relates, related_by) = register(
+            &mut world,
+            list,
+            Layout::new::<Vec<Entity>>(),
+            // SAFETY: the component is a `Vec<Entity>`.
+            |ptr| unsafe { ptr.drop_as::<Vec<Entity>>() },
+        );
+        let [t, u, s1, s2, s3] = core::array::from_fn(|_| world.spawn_empty().id());
+
+        relate(&mut world, s1, relates, t);
+        relate(&mut world, s2, relates, t);
+        assert_eq!(sources(&world, t, related_by, &list), [s1, s2]);
+        relate(&mut world, s1, relates, u);
+        assert_eq!(sources(&world, t, related_by, &list), [s2]);
+        assert_eq!(sources(&world, u, related_by, &list), [s1]);
+
+        // Inserting a target sets its sources: `s1` is detached, `s3` gains a relationship built by `from`.
+        // SAFETY: `related_by` stores a `Vec<Entity>`.
+        OwningPtr::make(vec![s3], |ptr| unsafe {
+            world.entity_mut(u).insert_by_id(related_by, ptr);
+        });
+        assert_eq!(target_of(&world, s1, relates), None);
+        assert_eq!(target_of(&world, s3, relates), Some(u));
+
+        world.entity_mut(s2).remove_by_id(relates);
+        assert!(!world.entity(t).contains_id(related_by));
+        world.despawn(u);
+        assert_eq!(target_of(&world, s3, relates), None);
+
+        // A target holding a single source evicts the previous one.
+        let (holds, held_by) = register(
+            &mut world,
+            one,
+            Layout::new::<Entity>(),
+            // SAFETY: the component is an `Entity`.
+            |ptr| unsafe { ptr.drop_as::<Entity>() },
+        );
+        relate(&mut world, s1, holds, t);
+        relate(&mut world, s2, holds, t);
+        assert_eq!(sources(&world, t, held_by, &one), [s2]);
+        assert_eq!(target_of(&world, s1, holds), None);
     }
 }

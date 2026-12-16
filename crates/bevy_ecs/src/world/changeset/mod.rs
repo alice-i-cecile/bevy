@@ -3,7 +3,6 @@
 mod planner;
 mod relationship_writes;
 
-pub(crate) use relationship_writes::TargetEditFn;
 #[cfg(test)]
 pub(crate) use relationship_writes::GENERAL_PATH_ONLY;
 use relationship_writes::{RelationshipWrites, SourceWrite};
@@ -22,7 +21,7 @@ use crate::{
     component::{Component, ComponentId, ComponentInfo, Components},
     entity::{hash_map::EntityHashMap, Entity, EntityLocation, EntityNotSpawnedError},
     event::GlobalTrigger,
-    relationship::RelationshipAccessor,
+    relationship::{RelationshipAccessor, RelationshipTargetOps},
     storage::{SparseSets, Table},
     world::{entity_access::write_dynamic_bundle, DeferredWorld, EntityMut, World},
 };
@@ -322,18 +321,18 @@ impl Changeset {
     }
 
     /// Records an in-place edit of `target`'s relationship target component `id`, made after every other write:
-    /// `edit` removes `removes`, then adds `adds`.
+    /// it removes `removes`, then adds `adds`.
     pub(crate) fn edit_target(
         &mut self,
         target: Entity,
         id: ComponentId,
-        edit: TargetEditFn,
+        ops: RelationshipTargetOps,
         removes: &[Entity],
         adds: &[Entity],
     ) {
         self.scratch_mut()
             .lane
-            .edit_target(target, id, edit, removes, adds);
+            .edit_target(target, id, ops, removes, adds);
     }
 
     fn alloc_value(

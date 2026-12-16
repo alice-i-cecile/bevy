@@ -7,7 +7,7 @@ mod relationship_source_collection;
 
 use alloc::boxed::Box;
 use bevy_platform::sync::Arc;
-use bevy_ptr::{OwningPtr, Ptr};
+use bevy_ptr::{OwningPtr, Ptr, PtrMut};
 use core::{any::TypeId, marker::PhantomData};
 
 pub(crate) use operations::RelatedEdit;
@@ -257,7 +257,7 @@ impl World {
             }
             for &id in archetype.components() {
                 let Some(&RelationshipAccessor::RelationshipTarget {
-                    iter,
+                    ops,
                     linked_spawn: true,
                     ..
                 }) = self
@@ -268,11 +268,13 @@ impl World {
                     continue;
                 };
                 let ptr = self.get_by_id(entity, id).unwrap();
-                // SAFETY: `ptr` points to the component `id`, which `iter` was registered for.
-                for source in unsafe { iter(ptr) } {
-                    if spawned(source) && visited.insert(source) {
-                        subtree.push(source);
-                    }
+                // SAFETY: `ptr` points to the component `id`, which `ops` were registered for.
+                unsafe {
+                    (ops.for_each)(ptr, &mut |source| {
+                        if spawned(source) && visited.insert(source) {
+                            subtree.push(source);
+                        }
+                    });
                 }
             }
         }
@@ -280,14 +282,27 @@ impl World {
     }
 }
 
-/// Plans the new sources of `target`'s `T`, after removing `removes` and then adding `adds` in order.
+/// The sources listed by the relationship target at `ptr`, in order.
+///
+/// # Safety
+/// `ptr` must point to the component `ops` was registered for.
+pub(crate) unsafe fn collect_sources(ops: &RelationshipTargetOps, ptr: Ptr<'_>) -> Vec<Entity> {
+    // SAFETY: guaranteed by the caller.
+    let mut sources = Vec::with_capacity(unsafe { (ops.len)(ptr) });
+    // SAFETY: guaranteed by the caller.
+    unsafe { (ops.for_each)(ptr, &mut |source| sources.push(source)) };
+    sources
+}
+
+/// Plans the new sources of `target`'s relationship target `id`, after removing `removes` and then adding `adds` in order.
 ///
 /// Pushes the sources that end up unrelated without being removed to `evicted`, such as sources evicted from a one-to-one relationship.
-fn plan_sources<T: RelationshipTarget>(
+pub(crate) fn plan_sources(
     world: &World,
     changes: &mut Changeset,
     target: Entity,
     id: ComponentId,
+    ops: RelationshipTargetOps,
     removes: &[Entity],
     adds: &[Entity],
     evicted: &mut Vec<Entity>,
@@ -297,75 +312,61 @@ fn plan_sources<T: RelationshipTarget>(
     let Ok(target_ref) = world.get_entity(target) else {
         return;
     };
-    // Looked up by id: dynamically registered relationships have no type id.
-    // SAFETY: `id` is the component `T`.
-    let current = target_ref
-        .get_by_id(id)
-        .ok()
-        .map(|ptr| unsafe { ptr.deref::<T>() });
+    let current = target_ref.get_by_id(id).ok();
 
     // Common case: sources are only added to or removed from a collection that can hold all of them.
     // Every removed source is in the collection, and added sources are only added once, so the final size
-    // is at least the size of the collection after removals.
-    // A collection is known to hold many sources if it already does; otherwise only one may be added.
-    // Several changes may remove the same source.
-    let removes_all = |current: &T| {
-        removes.len() >= current.len()
-            && removes.iter().copied().collect::<EntityHashSet>().len() == current.len()
-    };
+    // is at least the size of the collection after removals. Several changes may remove the same source.
     if let Some(current) = current
-        && current.collection().source_to_remove_before_add().is_none()
-        && (adds.len() <= 1 || current.len() > 1)
+        && !ops.single
     {
-        if adds.is_empty() && removes_all(current) {
+        // SAFETY: `current` is the component `id`, which `ops` was registered for.
+        let len = unsafe { (ops.len)(current) };
+        let removes_all =
+            removes.len() >= len && removes.iter().copied().collect::<EntityHashSet>().len() == len;
+        if adds.is_empty() && removes_all {
             changes.remove_relationship(target, id);
         } else {
-            changes.edit_target(target, id, edit_in_place::<T>, removes, adds);
+            changes.edit_target(target, id, ops, removes, adds);
         }
         return;
     }
 
     // A new collection: every added source is distinct, so only evictions need checking.
-    if current.is_none() && removes.is_empty() {
-        let mut sources = T::Collection::with_capacity(adds.len());
-        for &source in adds {
-            sources.add(source);
-        }
-        if sources.len() == adds.len() {
-            if !sources.is_empty() {
-                OwningPtr::make(T::from_collection_risky(sources), |ptr| {
-                    // SAFETY: `ptr` is a `T`, the component `id`.
-                    unsafe { changes.insert_relationship(world, target, id, ptr) };
-                });
-            }
+    if current.is_none() && removes.is_empty() && (!ops.single || adds.len() <= 1) {
+        if adds.is_empty() {
             return;
         }
+        (ops.from_sources)(adds, &mut |ptr| {
+            // SAFETY: `ptr` is the component `id`, built by its own operations.
+            unsafe { changes.insert_relationship(world, target, id, ptr) };
+        });
+        return;
     }
 
-    // Otherwise, simulate the edit so that collections with limited capacity
-    // (like one-to-one relationships) evict exactly as they would if edited directly.
-    let existing: Vec<Entity> = current.map(|t| t.iter().collect()).unwrap_or_default();
+    // Otherwise, simulate the edit so that collections holding a single source evict exactly as they would if edited directly.
+    // SAFETY: `current` is the component `id`, which `ops` was registered for.
+    let existing = current.map_or_else(Vec::new, |ptr| unsafe { collect_sources(&ops, ptr) });
     let removed: EntityHashSet = removes.iter().copied().collect();
-
-    let mut sources = T::Collection::with_capacity(existing.len() + adds.len());
-    sources.extend_from_iter(
-        existing
-            .as_slice()
-            .iter()
-            .copied()
-            .filter(|e| !removed.contains(e)),
-    );
-    let mut present: EntityHashSet = sources.iter().collect();
+    let mut sources: Vec<Entity> = existing
+        .as_slice()
+        .iter()
+        .copied()
+        .filter(|e| !removed.contains(e))
+        .collect();
+    let mut present: EntityHashSet = sources.as_slice().iter().copied().collect();
     for &source in adds {
         if present.insert(source) {
-            sources.add(source);
+            sources.push(source);
         }
     }
+    if ops.single && sources.len() > 1 {
+        sources.drain(..sources.len() - 1);
+    }
 
-    let kept: EntityHashSet = sources.iter().collect();
     let first_evicted = evicted.len();
     for &source in existing.as_slice().iter().chain(adds) {
-        if !kept.contains(&source)
+        if !sources.contains(&source)
             && !removed.contains(&source)
             && !evicted[first_evicted..].contains(&source)
         {
@@ -379,91 +380,110 @@ fn plan_sources<T: RelationshipTarget>(
         }
     } else if current.is_some() {
         changes.edit(target, None, move |mut entity| {
-            if let Ok(relationship_target) = entity.get_mut_by_id(id) {
-                // SAFETY: `id` is the component `T`.
-                let mut relationship_target = unsafe { relationship_target.with_type::<T>() };
-                *relationship_target.collection_mut_risky() = sources;
+            if let Ok(mut relationship_target) = entity.get_mut_by_id(id) {
+                // SAFETY: `relationship_target` is the component `id`, which `ops` was registered for.
+                unsafe {
+                    (ops.clear)(relationship_target.as_mut());
+                    for source in sources {
+                        (ops.add)(relationship_target.as_mut(), source);
+                    }
+                }
             }
         });
     } else {
-        OwningPtr::make(T::from_collection_risky(sources), |ptr| {
-            // SAFETY: `ptr` is a `T`, the component `id`.
+        (ops.from_sources)(&sources, &mut |ptr| {
+            // SAFETY: `ptr` is the component `id`, built by its own operations.
             unsafe { changes.insert_relationship(world, target, id, ptr) };
         });
     }
 }
 
-/// Removes, then adds, sources to `target`'s `T` (the component `id`) in place.
-fn edit_in_place<T: RelationshipTarget>(
+/// Removes, then adds, sources to `target`'s relationship target `id` in place.
+pub(crate) fn edit_in_place(
     mut target: EntityMut<'_>,
     id: ComponentId,
+    ops: &RelationshipTargetOps,
     removes: &[Entity],
     adds: &[Entity],
 ) {
-    if let Ok(relationship_target) = target.get_mut_by_id(id) {
-        // SAFETY: `id` is the component `T`.
-        let mut relationship_target = unsafe { relationship_target.with_type::<T>() };
-        let collection = relationship_target.collection_mut_risky();
+    let Ok(mut relationship_target) = target.get_mut_by_id(id) else {
+        return;
+    };
+    // SAFETY: `relationship_target` is the component `id`, which `ops` was registered for.
+    unsafe {
         // Removing one by one can be linear in the collection's size each time: filter once instead.
         if removes.len() > 4 {
             let removed: crate::entity::EntityHashSet = removes.iter().copied().collect();
-            let kept: Vec<Entity> = collection
-                .iter()
-                .filter(|source| !removed.contains(source))
-                .collect();
-            collection.clear();
-            collection.extend_from_iter(kept);
+            let mut kept = collect_sources(ops, relationship_target.as_ref());
+            kept.retain(|source| !removed.contains(source));
+            (ops.clear)(relationship_target.as_mut());
+            for source in kept {
+                (ops.add)(relationship_target.as_mut(), source);
+            }
         } else {
             for &source in removes {
-                collection.remove(source);
+                (ops.remove)(relationship_target.as_mut(), source);
             }
         }
         for &source in adds {
-            collection.add(source);
+            (ops.add)(relationship_target.as_mut(), source);
         }
     }
 }
 
-/// Relates each source to `target`: sources with the relationship `id` are pointed at it, keeping their other data,
-/// and the others gain `R::from(target)`.
-fn attach_sources<T: RelationshipTarget>(
+/// Relates each source to `target` through the relationship `id`: sources that have it are pointed at `target`,
+/// keeping their other data, and the others gain a new relationship to `target`.
+pub(crate) fn attach_sources(
     world: &World,
     changes: &mut Changeset,
     target: Entity,
     id: ComponentId,
     sources: &[Entity],
 ) {
+    let Some(&RelationshipAccessor::Relationship { from, .. }) = world
+        .components()
+        .get_info(id)
+        .and_then(|info| info.relationship_accessor())
+    else {
+        unreachable!("relationship accessors are registered in pairs");
+    };
     for &source in sources {
         if world.get_by_id(source, id).is_some() {
             changes.retarget_relationship(world, source, id, target);
         } else {
-            OwningPtr::make(<T::Relationship as Relationship>::from(target), |ptr| {
-                // SAFETY: `ptr` is a `T::Relationship`, the component `id`.
+            from(target, &mut |ptr| {
+                // SAFETY: `ptr` is the component `id`, built by its own accessor.
                 unsafe { changes.insert_relationship(world, source, id, ptr) };
             });
         }
     }
 }
 
-fn edit_inserted<T: RelationshipTarget>(
+/// Edits a target whose new value is being inserted: removes and then adds sources that are not listed yet.
+pub(crate) fn edit_inserted(
     changes: &mut Changeset,
     target: Entity,
     id: ComponentId,
+    ops: RelationshipTargetOps,
     removes: Vec<Entity>,
     adds: Vec<Entity>,
 ) {
     changes.edit(target, None, move |mut entity| {
-        if let Ok(relationship_target) = entity.get_mut_by_id(id) {
-            // SAFETY: `id` is the component `T`.
-            let mut relationship_target = unsafe { relationship_target.with_type::<T>() };
-            let collection = relationship_target.collection_mut_risky();
+        let Ok(mut relationship_target) = entity.get_mut_by_id(id) else {
+            return;
+        };
+        // SAFETY: `relationship_target` is the component `id`, which `ops` was registered for.
+        unsafe {
             for source in removes {
-                collection.remove(source);
+                (ops.remove)(relationship_target.as_mut(), source);
             }
-            let present: crate::entity::EntityHashSet = collection.iter().collect();
+            let present: crate::entity::EntityHashSet =
+                collect_sources(&ops, relationship_target.as_ref())
+                    .into_iter()
+                    .collect();
             for source in adds {
                 if !present.contains(&source) {
-                    collection.add(source);
+                    (ops.add)(relationship_target.as_mut(), source);
                 }
             }
         }
@@ -641,17 +661,15 @@ pub enum RelationshipAccessorInitializer {
         /// Getter for [`ComponentId`] of the [`RelationshipTarget`] counterpart.
         /// Should return `None` if [`RelationshipTarget`] isn't registered yet.
         relationship_target_getter: Arc<dyn Fn(&Components) -> Option<ComponentId>>,
-        /// Registers the [`RelationshipTarget`] counterpart.
-        register_counterpart: fn(&mut ComponentsRegistrator) -> ComponentId,
+        /// Registers the [`RelationshipTarget`] counterpart, if it is not registered separately.
+        register_counterpart: Option<fn(&mut ComponentsRegistrator) -> ComponentId>,
+        /// Creates a value of this component pointing to the given entity, and passes it to the callback.
+        ///
+        /// Dynamic equivalent of [`Relationship::from`].
+        from: fn(Entity, &mut dyn FnMut(OwningPtr<'_>)),
     },
     /// Describes a [`RelationshipTarget`] component.
     RelationshipTarget {
-        /// Function that returns an iterator over all [`Entity`]s of this [`RelationshipTarget`]'s collection.
-        ///
-        /// Dynamic equivalent of [`RelationshipTarget::iter`].
-        /// # Safety
-        /// Passed pointer must point to the value of the same component as the one that this accessor was registered to.
-        iter: for<'a> unsafe fn(Ptr<'a>) -> Box<dyn Iterator<Item = Entity> + 'a>,
         /// Value of [`RelationshipTarget::LINKED_SPAWN`] of this [`RelationshipTarget`].
         linked_spawn: bool,
         /// Value of [`Relationship::ALLOW_SELF_REFERENTIAL`] for the [`Relationship`] of this [`RelationshipTarget`].
@@ -659,34 +677,83 @@ pub enum RelationshipAccessorInitializer {
         /// Getter for [`ComponentId`] of the [`Relationship`] counterpart.
         /// Should return `None` if [`Relationship`] isn't registered yet.
         relationship_getter: Arc<dyn Fn(&Components) -> Option<ComponentId>>,
-        /// Registers the [`Relationship`] counterpart.
-        register_counterpart: fn(&mut ComponentsRegistrator) -> ComponentId,
+        /// Registers the [`Relationship`] counterpart, if it is not registered separately.
+        register_counterpart: Option<fn(&mut ComponentsRegistrator) -> ComponentId>,
         /// Type-erased operations on this [`RelationshipTarget`].
         ops: RelationshipTargetOps,
     },
 }
 
-/// Type-erased operations used to keep a [`RelationshipTarget`] in sync with its sources.
+/// Type-erased operations on the collection of a [`RelationshipTarget`] component, used to keep it in sync with its sources.
+///
+/// [`ComponentRelationshipAccessor::relationship_target`] builds them for typed components.
+/// Dynamic components provide their own: each function is called with a pointer to a value of the component
+/// they are registered for, as part of a [`RelationshipAccessorInitializer`].
 #[derive(Clone, Copy)]
 pub struct RelationshipTargetOps {
-    /// Plans the target's new set of sources, after removing and then adding sources.
+    /// Calls the function with each listed source, in order.
     ///
-    /// Pushes the sources that must lose their relationship, such as sources evicted from a one-to-one relationship.
-    pub(crate) plan_sources:
-        fn(&World, &mut Changeset, Entity, ComponentId, &[Entity], &[Entity], &mut Vec<Entity>),
-    /// Relates each source to the target. Takes the relationship's component id.
-    pub(crate) attach_sources: fn(&World, &mut Changeset, Entity, ComponentId, &[Entity]),
-    /// Edits a target whose new value is being inserted: removes and then adds sources.
-    pub(crate) edit_inserted: fn(&mut Changeset, Entity, ComponentId, Vec<Entity>, Vec<Entity>),
+    /// Dynamic equivalent of [`RelationshipTarget::iter`].
+    pub for_each: unsafe fn(Ptr<'_>, &mut dyn FnMut(Entity)),
+    /// Returns the number of listed sources.
+    ///
+    /// Dynamic equivalent of [`RelationshipTarget::len`].
+    pub len: unsafe fn(Ptr<'_>) -> usize,
+    /// Lists a source that is not listed yet, after the others.
+    ///
+    /// Dynamic equivalent of [`RelationshipSourceCollection::add`].
+    pub add: unsafe fn(PtrMut<'_>, Entity),
+    /// Stops listing a source. Does nothing if it is not listed.
+    ///
+    /// Dynamic equivalent of [`RelationshipSourceCollection::remove`].
+    pub remove: unsafe fn(PtrMut<'_>, Entity),
+    /// Stops listing every source.
+    ///
+    /// Dynamic equivalent of [`RelationshipSourceCollection::clear`].
+    pub clear: unsafe fn(PtrMut<'_>),
+    /// Creates a value of the component listing the given distinct sources, in order, and passes it to the callback.
+    ///
+    /// Dynamic equivalent of [`RelationshipTarget::from_collection_risky`].
+    pub from_sources: fn(&[Entity], &mut dyn FnMut(OwningPtr<'_>)),
+    /// Whether the component lists at most one source: listing another one replaces it.
+    pub single: bool,
 }
 
 impl RelationshipTargetOps {
     /// Creates the operations for the [`RelationshipTarget`] `T`.
     pub fn new<T: RelationshipTarget>() -> Self {
         Self {
-            plan_sources: plan_sources::<T>,
-            attach_sources: attach_sources::<T>,
-            edit_inserted: edit_inserted::<T>,
+            // SAFETY: callers pass a pointer to the component these operations are registered for, a `T`.
+            for_each: |ptr, f| unsafe { ptr.deref::<T>() }.iter().for_each(f),
+            // SAFETY: as above.
+            len: |ptr| unsafe { ptr.deref::<T>() }.len(),
+            add: |ptr, source| {
+                // SAFETY: as above.
+                let target = unsafe { ptr.deref_mut::<T>() };
+                target.collection_mut_risky().add(source);
+            },
+            remove: |ptr, source| {
+                // SAFETY: as above.
+                let target = unsafe { ptr.deref_mut::<T>() };
+                target.collection_mut_risky().remove(source);
+            },
+            clear: |ptr| {
+                // SAFETY: as above.
+                let target = unsafe { ptr.deref_mut::<T>() };
+                target.collection_mut_risky().clear();
+            },
+            from_sources: |sources, f| {
+                let mut collection = T::Collection::with_capacity(sources.len());
+                for &source in sources {
+                    collection.add(source);
+                }
+                OwningPtr::make(T::from_collection_risky(collection), f);
+            },
+            single: {
+                let mut probe = T::Collection::with_capacity(1);
+                probe.add(Entity::from_raw_u32(0).unwrap());
+                probe.source_to_remove_before_add().is_some()
+            },
         }
     }
 }
@@ -694,13 +761,16 @@ impl RelationshipTargetOps {
 impl core::fmt::Debug for RelationshipTargetOps {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RelationshipTargetOps")
+            .field("single", &self.single)
             .finish_non_exhaustive()
     }
 }
 
 impl RelationshipAccessorInitializer {
     /// Returns the function registering the other component of this relationship.
-    pub(crate) fn counterpart_registrator(&self) -> fn(&mut ComponentsRegistrator) -> ComponentId {
+    pub(crate) fn counterpart_registrator(
+        &self,
+    ) -> Option<fn(&mut ComponentsRegistrator) -> ComponentId> {
         match self {
             Self::Relationship {
                 register_counterpart,
@@ -723,6 +793,7 @@ impl core::fmt::Debug for RelationshipAccessorInitializer {
                 allow_self_referential,
                 relationship_target_getter: _,
                 register_counterpart: _,
+                from: _,
             } => f
                 .debug_struct("Relationship")
                 .field("entity_field_offset", entity_field_offset)
@@ -730,15 +801,14 @@ impl core::fmt::Debug for RelationshipAccessorInitializer {
                 .field("allow_self_referential", allow_self_referential)
                 .finish(),
             Self::RelationshipTarget {
-                iter,
                 linked_spawn,
                 allow_self_referential,
                 relationship_getter: _,
                 register_counterpart: _,
-                ops: _,
+                ops,
             } => f
                 .debug_struct("RelationshipTarget")
-                .field("iter", iter)
+                .field("ops", ops)
                 .field("linked_spawn", linked_spawn)
                 .field("allow_self_referential", allow_self_referential)
                 .finish(),
@@ -765,7 +835,7 @@ impl MaybeRelationshipAccessor {
     ) -> Option<fn(&mut ComponentsRegistrator) -> ComponentId> {
         match self {
             MaybeRelationshipAccessor::Initializer(initializer) => {
-                Some(initializer.counterpart_registrator())
+                initializer.counterpart_registrator()
             }
             _ => None,
         }
@@ -810,6 +880,7 @@ impl MaybeRelationshipAccessor {
                 allow_self_referential,
                 ref relationship_target_getter,
                 register_counterpart: _,
+                from,
             } => {
                 let relationship_target = mapper(relationship_target_getter.as_ref())?;
                 RelationshipAccessor::Relationship {
@@ -817,10 +888,10 @@ impl MaybeRelationshipAccessor {
                     linked_spawn,
                     allow_self_referential,
                     relationship_target,
+                    from,
                 }
             }
             RelationshipAccessorInitializer::RelationshipTarget {
-                iter,
                 linked_spawn,
                 allow_self_referential,
                 ref relationship_getter,
@@ -829,7 +900,6 @@ impl MaybeRelationshipAccessor {
             } => {
                 let relationship = mapper(relationship_getter.as_ref())?;
                 RelationshipAccessor::RelationshipTarget {
-                    iter,
                     linked_spawn,
                     allow_self_referential,
                     relationship,
@@ -864,15 +934,13 @@ pub enum RelationshipAccessor {
         allow_self_referential: bool,
         /// [`ComponentId`] of the [`RelationshipTarget`] counterpart.
         relationship_target: ComponentId,
+        /// Creates a value of this component pointing to the given entity, and passes it to the callback.
+        ///
+        /// Dynamic equivalent of [`Relationship::from`].
+        from: fn(Entity, &mut dyn FnMut(OwningPtr<'_>)),
     },
     /// This component is a [`RelationshipTarget`].
     RelationshipTarget {
-        /// Function that returns an iterator over all [`Entity`]s of this [`RelationshipTarget`]'s collection.
-        ///
-        /// Dynamic equivalent of [`RelationshipTarget::iter`].
-        /// # Safety
-        /// Passed pointer must point to the value of the same component as the one that this accessor was registered to.
-        iter: for<'a> unsafe fn(Ptr<'a>) -> Box<dyn Iterator<Item = Entity> + 'a>,
         /// Value of [`RelationshipTarget::LINKED_SPAWN`] of this [`RelationshipTarget`].
         linked_spawn: bool,
         /// Value of [`Relationship::ALLOW_SELF_REFERENTIAL`] for the [`Relationship`] of this [`RelationshipTarget`].
@@ -943,9 +1011,10 @@ impl<C> ComponentRelationshipAccessor<C> {
                 linked_spawn: C::RelationshipTarget::LINKED_SPAWN,
                 allow_self_referential: C::ALLOW_SELF_REFERENTIAL,
                 relationship_target_getter: Arc::from(getter),
-                register_counterpart: |components| {
+                register_counterpart: Some(|components| {
                     components.register_component::<C::RelationshipTarget>()
-                },
+                }),
+                from: |target, f| OwningPtr::make(C::from(target), f),
             },
             phantom: Default::default(),
         }
@@ -961,14 +1030,12 @@ impl<C> ComponentRelationshipAccessor<C> {
             Box::new(|components| components.get_id(TypeId::of::<C::Relationship>()));
         Self {
             initializer: RelationshipAccessorInitializer::RelationshipTarget {
-                // Safety: caller ensures that `ptr` is of type `C`.
-                iter: |ptr| unsafe { Box::new(RelationshipTarget::iter(ptr.deref::<C>())) },
                 linked_spawn: C::LINKED_SPAWN,
                 allow_self_referential: C::Relationship::ALLOW_SELF_REFERENTIAL,
                 relationship_getter: Arc::from(getter),
-                register_counterpart: |components| {
+                register_counterpart: Some(|components| {
                     components.register_component::<C::Relationship>()
-                },
+                }),
                 ops: RelationshipTargetOps::new::<C>(),
             },
             phantom: Default::default(),
@@ -1252,7 +1319,7 @@ mod tests {
         world.flush();
 
         let children_ptr = world.get_by_id(parent, children_id).unwrap();
-        let RelationshipAccessor::RelationshipTarget { iter, .. } = world
+        let RelationshipAccessor::RelationshipTarget { ops, .. } = world
             .components()
             .get_info(children_id)
             .unwrap()
@@ -1262,7 +1329,7 @@ mod tests {
             unreachable!()
         };
         // Safety: `children_ptr` contains value of the same type as the one this accessor was registered for.
-        let children: Vec<_> = unsafe { iter(children_ptr).collect() };
+        let children: Vec<_> = unsafe { super::collect_sources(ops, children_ptr) };
         assert_eq!(children, alloc::vec![child]);
 
         let child_of_ptr = world.get_by_id(child, child_of_id).unwrap();
@@ -1317,6 +1384,7 @@ mod tests {
                 linked_spawn,
                 allow_self_referential,
                 relationship_target,
+                ..
             } => {
                 assert_eq!(entity_field_offset, core::mem::offset_of!(Likes, e));
                 assert!(!linked_spawn);
@@ -1336,7 +1404,7 @@ mod tests {
             .unwrap();
         match *liked_by_accessor {
             RelationshipAccessor::RelationshipTarget {
-                iter,
+                ops,
                 linked_spawn,
                 allow_self_referential,
                 relationship,
@@ -1349,7 +1417,7 @@ mod tests {
                 ]);
                 // SAFETY: liked_by is of type LikedBy
                 unsafe {
-                    assert_eq!(iter((&liked_by).into()).collect::<Vec<_>>(), liked_by.0);
+                    assert_eq!(super::collect_sources(&ops, (&liked_by).into()), liked_by.0);
                 }
                 assert!(!linked_spawn);
                 assert!(!allow_self_referential);

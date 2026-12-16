@@ -15,9 +15,10 @@ use crate::{
     component::{ComponentId, StorageType},
     entity::{hash_map::EntityHashMap, Entity, EntityNotSpawnedError},
     event::GlobalTrigger,
+    relationship::{edit_in_place, RelationshipTargetOps},
     world::{
         entity_access::write_dynamic_bundle, unsafe_world_cell::UnsafeWorldCell, DeferredWorld,
-        EntityMut, World, WorldId,
+        World, WorldId,
     },
 };
 
@@ -71,14 +72,11 @@ struct Staged {
 struct TargetEdit {
     target: Entity,
     id: ComponentId,
-    edit: TargetEditFn,
+    ops: RelationshipTargetOps,
     /// The sources to remove, then add, in [`RelationshipWrites::sources`].
     removes: Range<usize>,
     adds: Range<usize>,
 }
-
-/// Removes, then adds, sources to the collection of the relationship target component.
-pub(crate) type TargetEditFn = fn(EntityMut<'_>, ComponentId, &[Entity], &[Entity]);
 
 /// Relationship changes that need no per-entity record: changes that only insert, remove or retarget
 /// one relationship of an entity, despawn it, or report it as spawned, and in-place edits of relationship targets.
@@ -184,12 +182,12 @@ impl RelationshipWrites {
             .map(|staged| (staged.entity, staged.write))
     }
 
-    /// Stages an in-place edit of `target`'s relationship target component `id`: `edit` removes, then adds, sources.
+    /// Stages an in-place edit of `target`'s relationship target component `id`, which removes, then adds, sources.
     pub(crate) fn edit_target(
         &mut self,
         target: Entity,
         id: ComponentId,
-        edit: TargetEditFn,
+        ops: RelationshipTargetOps,
         removes: &[Entity],
         adds: &[Entity],
     ) {
@@ -200,7 +198,7 @@ impl RelationshipWrites {
         self.target_edits.push(TargetEdit {
             target,
             id,
-            edit,
+            ops,
             removes: start..middle,
             adds: middle..self.sources.len(),
         });
@@ -554,9 +552,10 @@ impl RelationshipWrites {
     fn edit_targets(&self, world: &mut World) {
         for edit in &self.target_edits {
             if let Ok(target) = world.get_entity_mut(edit.target) {
-                (edit.edit)(
+                edit_in_place(
                     target.into(),
                     edit.id,
+                    &edit.ops,
                     &self.sources[edit.removes.clone()],
                     &self.sources[edit.adds.clone()],
                 );
