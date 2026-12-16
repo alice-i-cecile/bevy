@@ -132,7 +132,7 @@ impl Plan {
                         .copied()
                 };
                 let index = found.unwrap_or_else(|| {
-                    // Builds the delta in place: `push` copies it through the stack, which stalls.
+                    // `push` would build the delta on the stack and copy it, which slows down single operations.
                     self.deltas
                         .resize_with(self.deltas.len() + 1, || TargetDelta {
                             target,
