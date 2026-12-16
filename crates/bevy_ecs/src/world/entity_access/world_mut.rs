@@ -15,8 +15,7 @@ use crate::{
     },
     relationship::{
         sync::{
-            relate_inserted, reset_bundle_values, take_bundle_values, target_of, BundleValues,
-            TargetChanges,
+            relate_inserted, reset_bundle_values, take_bundle_values, BundleValues, RelatedChanges,
         },
         RelationshipHookMode,
     },
@@ -1151,9 +1150,7 @@ impl<'w> EntityWorldMut<'w> {
         // SAFETY: Only called with registered bundles.
         let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
         matches!(relationship_hook_mode, RelationshipHookMode::Run)
-            && !bundle_info.relationships.is_empty()
-            && !bundle_info.has_relationship_targets
-            && !bundle_info.requires_relationships
+            && bundle_info.syncs_relationships()
     }
 
     /// Removes the components of the bundle `bundle_id` this entity has, as [`BundleRemover::write`] does,
@@ -1180,8 +1177,7 @@ impl<'w> EntityWorldMut<'w> {
         // SAFETY: The caller ensures `bundle_id` is registered.
         let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
         if matches!(relationship_hook_mode, RelationshipHookMode::Run)
-            && !bundle_info.relationships.is_empty()
-            && !bundle_info.has_relationship_targets
+            && bundle_info.syncs_relationships()
             && self.world.archetypes[location.archetype_id].has_relationships()
         {
             // SAFETY: Forwarded from the caller.
@@ -1235,14 +1231,9 @@ impl<'w> EntityWorldMut<'w> {
         let world: &World = self.world;
         // SAFETY: The caller ensures `bundle_id` is registered.
         let bundle_info = unsafe { world.bundles.get_unchecked(bundle_id) };
-        let mut changes = TargetChanges::new(entity);
+        let mut changes = RelatedChanges::default();
         for &id in bundle_info.explicit_components() {
-            if let Some(value) = world.get_by_id(entity, id)
-                // SAFETY: `value` is the component `id`.
-                && let Some(previous) = unsafe { target_of(world, id, value) }
-            {
-                changes.relate(world, id, Some(previous), None);
-            }
+            changes.unrelate(world, entity, id);
         }
         let change_tick = self.world.change_tick();
         // SAFETY: The caller ensures `bundle_id` is registered, and the archetype is valid, since this entity is in it.
@@ -1360,7 +1351,7 @@ impl<'w> EntityWorldMut<'w> {
                 )
             };
             inserter.trigger_after_insert(entity, mode, caller, RelationshipHookMode::Skip);
-            TargetChanges::trigger_after(self.world, &created, caller);
+            RelatedChanges::trigger_after(self.world, &created, caller);
         }
         reset_bundle_values(self.world);
         self.world.flush();
@@ -1886,7 +1877,7 @@ impl<'w> EntityWorldMut<'w> {
             return;
         };
         let archetype = &self.world.archetypes[location.archetype_id];
-        if archetype.has_relationships() && !archetype.has_relationship_targets() {
+        if archetype.has_relationships() && !archetype.has_linked_relationship_targets() {
             self.despawn_relating(location, caller);
         } else {
             self.trigger_before_despawn(caller, RelationshipHookMode::Run);
@@ -1894,20 +1885,15 @@ impl<'w> EntityWorldMut<'w> {
         }
     }
 
-    /// Despawns this entity, at `location`, which has relationships but no relationship targets,
-    /// with each of its targets ceasing to list it.
+    /// Despawns this entity, at `location`, which has relationships but no linked relationship targets:
+    /// each of its targets stops listing it, and each of its sources loses its relationship.
     #[inline(never)]
     fn despawn_relating(&mut self, location: EntityLocation, caller: MaybeLocation) {
         let world: &World = self.world;
         let archetype = &world.archetypes[location.archetype_id];
-        let mut changes = TargetChanges::new(self.entity);
+        let mut changes = RelatedChanges::default();
         for &id in archetype.components() {
-            if let Some(value) = world.get_by_id(self.entity, id)
-                // SAFETY: `value` is the component `id`.
-                && let Some(previous) = unsafe { target_of(world, id, value) }
-            {
-                changes.relate(world, id, Some(previous), None);
-            }
+            changes.unrelate(world, self.entity, id);
         }
         self.trigger_before_despawn(caller, RelationshipHookMode::Skip);
         changes.trigger_before(self.world, caller);

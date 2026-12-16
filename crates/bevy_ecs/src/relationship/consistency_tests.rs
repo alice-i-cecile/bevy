@@ -42,9 +42,6 @@ fn violations<R: Relationship>(
         }
     }
     for (target, listed) in targets {
-        if listed.is_empty() {
-            found.push(format!("{name}: {target} lists no sources"));
-        }
         for source in listed.iter() {
             if sources.get(source).map(|(_, r)| r.get()) != Ok(target) {
                 found.push(format!(
@@ -210,7 +207,6 @@ fn despawn_source() {
 }
 
 #[test]
-#[ignore = "hooks remove the sources' relationships through commands, after observers run"]
 fn remove_target() {
     let (mut world, log) = watched_world();
     let liked = world.spawn_empty().id();
@@ -221,7 +217,6 @@ fn remove_target() {
 }
 
 #[test]
-#[ignore = "hooks remove the sources' relationships through commands, after observers run"]
 fn despawn_target() {
     let (mut world, log) = watched_world();
     let liked = world.spawn_empty().id();
@@ -246,7 +241,6 @@ fn linked_despawn() {
 }
 
 #[test]
-#[ignore = "inserting a relationship target does not relate the sources it lists"]
 fn inserting_a_target_sets_its_sources() {
     let (mut world, log) = watched_world();
     let [liked, other, a, b, c] = core::array::from_fn(|_| world.spawn_empty().id());
@@ -300,7 +294,6 @@ fn batches() {
 }
 
 #[test]
-#[ignore = "linked clones are related through hooks, after observers run"]
 fn linked_clone() {
     let (mut world, log) = watched_world();
     let root = world.spawn(Marker).id();

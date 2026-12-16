@@ -527,7 +527,6 @@ impl EntityCloner {
         source: Entity,
         mapper: &mut dyn EntityMapper,
     ) -> Entity {
-        // All relationships on the root should have their hooks run
         let target = Self::clone_entity_internal(
             state,
             filter,
@@ -536,25 +535,17 @@ impl EntityCloner {
             mapper,
             RelationshipHookMode::Run,
         );
-        let child_hook_insert_mode = if state.linked_cloning {
-            // When spawning "linked relationships", we want to ignore hooks for relationships we are spawning, while
-            // still registering with original relationship targets that are "not linked" to the current recursive spawn.
-            RelationshipHookMode::RunIfNotLinked
-        } else {
-            // If we are not cloning "linked relationships" recursively, then we want any cloned relationship components to
-            // register themselves with their original relationship target.
-            RelationshipHookMode::Run
-        };
         loop {
             let queued = state.clone_queue.pop_front();
             if let Some(queued) = queued {
+                // Linked clones relate themselves to their cloned targets.
                 Self::clone_entity_internal(
                     state,
                     filter,
                     world,
                     queued,
                     mapper,
-                    child_hook_insert_mode,
+                    RelationshipHookMode::Run,
                 );
             } else {
                 break;

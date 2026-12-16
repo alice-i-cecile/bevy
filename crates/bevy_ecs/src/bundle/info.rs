@@ -78,10 +78,19 @@ pub struct BundleInfo {
 
     /// The positions, among the explicit components, of those that are [`Relationship`](crate::relationship::Relationship)s.
     pub(crate) relationships: Box<[usize]>,
-    /// Whether any explicit component is a [`RelationshipTarget`](crate::relationship::RelationshipTarget).
-    pub(crate) has_relationship_targets: bool,
+    /// The positions, among the explicit components, of those that are [`RelationshipTarget`](crate::relationship::RelationshipTarget)s.
+    pub(crate) relationship_targets: Box<[usize]>,
     /// Whether any required component is part of a relationship.
     pub(crate) requires_relationships: bool,
+}
+
+impl BundleInfo {
+    /// Returns true if inserting or removing this bundle keeps both sides of its relationships in sync natively.
+    #[inline]
+    pub(crate) fn syncs_relationships(&self) -> bool {
+        !(self.relationships.is_empty() && self.relationship_targets.is_empty())
+            && !self.requires_relationships
+    }
 }
 
 impl BundleInfo {
@@ -168,12 +177,17 @@ impl BundleInfo {
             })
             .map(|(index, _)| index)
             .collect();
-        let has_relationship_targets = explicit.iter().any(|id| {
-            matches!(
-                accessor(id),
-                Some(RelationshipAccessor::RelationshipTarget { .. })
-            )
-        });
+        let relationship_targets = explicit
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| {
+                matches!(
+                    accessor(id),
+                    Some(RelationshipAccessor::RelationshipTarget { .. })
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
         let requires_relationships = required.iter().any(|id| accessor(id).is_some());
 
         // SAFETY: The caller ensures that component_ids:
@@ -185,7 +199,7 @@ impl BundleInfo {
             contributed_component_ids: component_ids.into(),
             required_component_constructors: required_components,
             relationships,
-            has_relationship_targets,
+            relationship_targets,
             requires_relationships,
         }
     }

@@ -381,9 +381,8 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
     context: &mut ComponentCloneCtx,
 ) {
     if context.linked_cloning() && T::LINKED_SPAWN {
-        let collection = cloned.collection_mut_risky();
+        // Each clone adds itself once it is spawned, in order.
         for entity in component.iter() {
-            collection.add(entity);
             context.queue_entity_clone(entity);
         }
     } else if context.moving() {

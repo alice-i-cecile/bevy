@@ -57,7 +57,7 @@ use crate::{
     relationship::{
         is_relationship,
         sync::{
-            relate_inserted, reset_bundle_values, take_bundle_values, BundleValues, TargetChanges,
+            relate_inserted, reset_bundle_values, take_bundle_values, BundleValues, RelatedChanges,
         },
         warn_relationship_mutation_refused, RelationshipHookMode,
     },
@@ -1150,10 +1150,7 @@ impl World {
         let bundle_id = self.register_bundle_info::<B>();
         // SAFETY: `bundle_id` was just registered.
         let bundle_info = unsafe { self.bundles.get_unchecked(bundle_id) };
-        let (bundle, entity_location) = if !bundle_info.relationships.is_empty()
-            && !bundle_info.has_relationship_targets
-            && !bundle_info.requires_relationships
-        {
+        let (bundle, entity_location) = if bundle_info.syncs_relationships() {
             bundle.partial_move(|bundle| {
                 // SAFETY:
                 // - `bundle_id` is the bundle of `B`, and `bundle` is only used afterwards to apply its effect.
@@ -1245,7 +1242,7 @@ impl World {
         // SAFETY: As above; this only triggers the spawn.
         let spawner = unsafe { BundleSpawner::new_with_id(self, bundle_id, change_tick) };
         spawner.trigger_after_spawn(entity, caller, RelationshipHookMode::Skip);
-        TargetChanges::trigger_after(self, &created, caller);
+        RelatedChanges::trigger_after(self, &created, caller);
         reset_bundle_values(self);
         // Other entities' changes may have moved this one.
         self.entities.get_spawned(entity).unwrap()

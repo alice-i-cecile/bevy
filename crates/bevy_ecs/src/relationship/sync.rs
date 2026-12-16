@@ -1,8 +1,8 @@
-//! Keeps the other side of a relationship in sync when one entity's relationships change.
+//! Keeps both sides of each relationship in sync when one entity changes.
 //!
-//! An operation on one entity first works out, without changing anything, how its relationship changes affect
-//! other entities: [`TargetChanges`]. It then triggers [`Discard`] and [`Remove`] for its own components and for
-//! every other entity's, writes every change, and finally triggers [`Add`] and [`Insert`] in the same order.
+//! An operation on one entity first works out, without changing anything, how it affects the entities it is related to:
+//! its [`RelatedChanges`]. It then triggers [`Discard`] and [`Remove`] for its own components and for every other
+//! entity's, makes every change, and finally triggers [`Add`] and [`Insert`] in the same order.
 //! Every lifecycle observer of the operation therefore sees both sides of each relationship in sync.
 //!
 //! [`Discard`]: crate::lifecycle::Discard
@@ -19,9 +19,9 @@ use smallvec::SmallVec;
 use crate::{
     archetype::ArchetypeId,
     bundle::{BundleId, BundleInserter, BundleRemover, DynamicBundle, InsertMode},
-    change_detection::MaybeLocation,
+    change_detection::{DetectChangesMut, MaybeLocation},
     component::{ComponentId, StorageType},
-    entity::Entity,
+    entity::{Entity, EntityLocation},
     relationship::{RelationshipAccessor, RelationshipCollectionOps, RelationshipHookMode},
     world::{DynamicInsertBundle, World},
 };
@@ -31,57 +31,67 @@ struct Edit {
     target: Entity,
     /// The relationship target component.
     id: ComponentId,
-    /// Adds or removes the source: [`RelationshipCollectionOps::add`] or [`RelationshipCollectionOps::remove`].
+    source: Entity,
+    /// Whether the source is added, rather than removed.
+    adds: bool,
+    /// [`RelationshipCollectionOps::add`] or [`RelationshipCollectionOps::remove`].
     edit: unsafe fn(PtrMut<'_>, Entity),
 }
 
-/// A target gaining its relationship target component, listing the source.
-struct Create {
-    target: Entity,
-    id: ComponentId,
-    /// [`RelationshipCollectionOps::from_entities`].
-    from_entities: fn(&[Entity], &mut dyn FnMut(OwningPtr<'_>)),
-}
-
-/// A target created by [`TargetChanges::write`], with what is needed to trigger its insertion afterwards.
-pub(crate) struct Created {
-    target: Entity,
-    old_archetype: ArchetypeId,
-    bundle: BundleId,
-}
-
-/// How a change to the relationships of one entity, the source, affects other entities.
-pub(crate) struct TargetChanges {
+/// A source pointing its existing relationship at another target in place, keeping its other data.
+struct Retarget {
     source: Entity,
-    edits: SmallVec<[Edit; 2]>,
-    creates: SmallVec<[Create; 1]>,
-    /// Components other entities lose: targets losing their last source, and sources evicted from a target that holds one.
-    removes: SmallVec<[(Entity, ComponentId); 1]>,
+    /// The relationship component.
+    id: ComponentId,
+    /// The offset of the relationship's `Entity` field.
+    offset: usize,
+    target: Entity,
 }
 
-impl TargetChanges {
-    /// No changes, for `source`.
-    pub(crate) fn new(source: Entity) -> Self {
-        Self {
-            source,
-            edits: SmallVec::new(),
-            creates: SmallVec::new(),
-            removes: SmallVec::new(),
-        }
-    }
+/// How a component that an entity gains is made.
+#[derive(Clone, Copy)]
+enum Make {
+    /// A relationship target listing one source, with [`RelationshipCollectionOps::from_entities`].
+    Target(fn(&[Entity], &mut dyn FnMut(OwningPtr<'_>)), Entity),
+    /// A relationship pointing at a target, with the relationship's `from`.
+    Relationship(fn(Entity, &mut dyn FnMut(OwningPtr<'_>)), Entity),
+}
 
+/// An entity gaining a component: a target its first source, or a source a relationship.
+struct Gain {
+    entity: Entity,
+    id: ComponentId,
+    make: Make,
+}
+
+/// A change [`RelatedChanges::write`] made that still needs [`Add`](crate::lifecycle::Add) or
+/// [`Insert`](crate::lifecycle::Insert) triggered: the entity, its archetype before, and the bundle written.
+pub(crate) type Written = SmallVec<[(Entity, ArchetypeId, BundleId); 1]>;
+
+/// How a change to one entity affects the entities it is related to.
+#[derive(Default)]
+pub(crate) struct RelatedChanges {
+    edits: SmallVec<[Edit; 2]>,
+    /// Components other entities lose: targets losing their last source, and sources losing their relationship.
+    removes: SmallVec<[(Entity, ComponentId); 1]>,
+    retargets: SmallVec<[Retarget; 1]>,
+    gains: SmallVec<[Gain; 1]>,
+}
+
+impl RelatedChanges {
     /// Returns true if the changes only edit existing collections in place, without any structural change or trigger.
     pub(crate) fn is_in_place(&self) -> bool {
-        self.creates.is_empty() && self.removes.is_empty()
+        self.removes.is_empty() && self.retargets.is_empty() && self.gains.is_empty()
     }
 
-    /// Records the source's relationship `id` changing from `previous` to `target`, either of which may be absent.
+    /// Records `source`'s relationship `id` changing from `previous` to `target`, either of which may be absent.
     ///
     /// `target` must be valid: see [`invalid_target`].
     #[inline]
     pub(crate) fn relate(
         &mut self,
         world: &World,
+        source: Entity,
         id: ComponentId,
         previous: Option<Entity>,
         target: Option<Entity>,
@@ -100,27 +110,8 @@ impl TargetChanges {
             return;
         };
         let ops = target_ops(world, relationship_target);
-        let source = self.source;
-        if let Some(previous) = previous
-            && let Ok(previous) = world.get_entity(previous)
-            && let Some(listed) = previous.get_by_id(relationship_target).ok()
-        {
-            // SAFETY: `listed` is the component `relationship_target`, which `ops` were registered for.
-            if unsafe { (ops.len)(listed) } <= 1 {
-                // The target ends up empty, unless it lists another source.
-                let mut empty = true;
-                // SAFETY: As above.
-                unsafe { (ops.for_each)(listed, &mut |listed| empty &= listed == source) };
-                if empty {
-                    self.removes.push((previous.id(), relationship_target));
-                }
-            } else {
-                self.edits.push(Edit {
-                    target: previous.id(),
-                    id: relationship_target,
-                    edit: ops.remove,
-                });
-            }
+        if let Some(previous) = previous {
+            self.leave(world, source, relationship_target, ops, previous);
         }
         let Some(target) = target else {
             return;
@@ -144,20 +135,190 @@ impl TargetChanges {
                 self.edits.push(Edit {
                     target,
                     id: relationship_target,
+                    source,
+                    adds: true,
                     edit: ops.add,
                 });
             }
-            None => self.creates.push(Create {
-                target,
+            None => self.gains.push(Gain {
+                entity: target,
                 id: relationship_target,
-                from_entities: ops.from_entities,
+                make: Make::Target(ops.from_entities, source),
             }),
         }
     }
 
-    /// Makes the in-place edits, without triggering anything.
+    /// Records `source` leaving `target`'s relationship target `id`, which `ops` operate on.
+    fn leave(
+        &mut self,
+        world: &World,
+        source: Entity,
+        id: ComponentId,
+        ops: &RelationshipCollectionOps,
+        target: Entity,
+    ) {
+        let Some(listed) = world
+            .get_entity(target)
+            .ok()
+            .and_then(|target| target.get_by_id(id).ok())
+        else {
+            return;
+        };
+        let leaving = self
+            .edits
+            .iter()
+            .filter(|edit| edit.target == target && edit.id == id && !edit.adds)
+            .count();
+        // SAFETY: `listed` is the component `id`, which `ops` were registered for.
+        if unsafe { (ops.len)(listed) } > leaving + 1 {
+            self.edits.push(Edit {
+                target,
+                id,
+                source,
+                adds: false,
+                edit: ops.remove,
+            });
+            return;
+        }
+        // The target ends up empty, unless it lists a source that stays.
+        let mut empty = true;
+        // SAFETY: As above.
+        unsafe {
+            (ops.for_each)(listed, &mut |listed| {
+                empty &= listed == source
+                    || self.edits.iter().any(|edit| {
+                        edit.target == target
+                            && edit.id == id
+                            && !edit.adds
+                            && edit.source == listed
+                    });
+            });
+        }
+        if !empty {
+            self.edits.push(Edit {
+                target,
+                id,
+                source,
+                adds: false,
+                edit: ops.remove,
+            });
+        } else if !self.removes.contains(&(target, id)) {
+            self.removes.push((target, id));
+        }
+    }
+
+    /// Records `entity` losing its component `id`, if it is part of a relationship:
+    /// a relationship's target stops listing `entity`, and a relationship target's sources lose their relationship.
+    pub(crate) fn unrelate(&mut self, world: &World, entity: Entity, id: ComponentId) {
+        let Some(value) = world.get_by_id(entity, id) else {
+            return;
+        };
+        match world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        {
+            Some(&RelationshipAccessor::Relationship {
+                entity_field_offset,
+                ..
+            }) => {
+                // SAFETY: `value` is the relationship, whose `Entity` field is at `entity_field_offset`.
+                let target = unsafe { *value.byte_add(entity_field_offset).deref::<Entity>() };
+                self.relate(world, entity, id, Some(target), None);
+            }
+            Some(RelationshipAccessor::RelationshipTarget { .. }) => {
+                self.unrelate_sources(world, entity, id);
+            }
+            None => {}
+        }
+    }
+
+    /// Records every source listed by `target`'s relationship target `id`, other than `target` itself, losing its relationship.
+    fn unrelate_sources(&mut self, world: &World, target: Entity, id: ComponentId) {
+        let Some(&RelationshipAccessor::RelationshipTarget {
+            relationship, ops, ..
+        }) = world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        else {
+            return;
+        };
+        let Some(listed) = world.get_by_id(target, id) else {
+            return;
+        };
+        // SAFETY: `listed` is the component `id`, which `ops` were registered for.
+        unsafe {
+            (ops.for_each)(listed, &mut |source| {
+                if source != target {
+                    self.removes.push((source, relationship));
+                }
+            });
+        }
+    }
+
+    /// Records `target`'s relationship target `id` changing from listing `previous` to listing `sources`:
+    /// sources it no longer lists lose their relationship, and the others point at `target`.
     ///
-    /// Only the source's relationship components may have changed since these changes were worked out.
+    /// `sources` must be distinct and valid, and `target`'s new value is written separately.
+    pub(crate) fn set_sources(
+        &mut self,
+        world: &World,
+        target: Entity,
+        id: ComponentId,
+        previous: &[Entity],
+        sources: &[Entity],
+    ) {
+        let Some(&RelationshipAccessor::RelationshipTarget { relationship, .. }) = world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        else {
+            return;
+        };
+        let Some(&RelationshipAccessor::Relationship {
+            entity_field_offset,
+            from,
+            ..
+        }) = world
+            .components()
+            .get_info(relationship)
+            .and_then(|info| info.relationship_accessor())
+        else {
+            return;
+        };
+        let ops = target_ops(world, id);
+        for &source in previous {
+            if !sources.contains(&source) && source != target {
+                self.removes.push((source, relationship));
+            }
+        }
+        for &source in sources {
+            match world.get_by_id(source, relationship) {
+                Some(value) => {
+                    // SAFETY: `value` is the relationship, whose `Entity` field is at `entity_field_offset`.
+                    let current = unsafe { *value.byte_add(entity_field_offset).deref::<Entity>() };
+                    if current == target {
+                        continue;
+                    }
+                    self.leave(world, source, id, ops, current);
+                    self.retargets.push(Retarget {
+                        source,
+                        id: relationship,
+                        offset: entity_field_offset,
+                        target,
+                    });
+                }
+                None => self.gains.push(Gain {
+                    entity: source,
+                    id: relationship,
+                    make: Make::Relationship(from, target),
+                }),
+            }
+        }
+    }
+
+    /// Makes the in-place edits, without triggering anything.
     pub(crate) fn edit_in_place(&self, world: &mut World) {
         for edit in &self.edits {
             let Ok(mut target) = world.get_entity_mut(edit.target) else {
@@ -167,23 +328,34 @@ impl TargetChanges {
                 continue;
             };
             // SAFETY: `listed` is the component `edit.id`, which `edit.edit` was registered for.
-            unsafe { (edit.edit)(listed.as_mut(), self.source) };
+            unsafe { (edit.edit)(listed.as_mut(), edit.source) };
         }
     }
 
-    /// Triggers [`Discard`](crate::lifecycle::Discard) and [`Remove`](crate::lifecycle::Remove) for the components other entities lose.
+    /// Triggers [`Discard`](crate::lifecycle::Discard) and [`Remove`](crate::lifecycle::Remove)
+    /// for the components other entities lose or replace.
     pub(crate) fn trigger_before(&self, world: &mut World, caller: MaybeLocation) {
         for &(entity, id) in &self.removes {
             if let Some(remover) = remover(world, entity, id) {
                 remover.trigger_before_remove(entity, caller);
             }
         }
+        for retarget in &self.retargets {
+            if let Some((inserter, ..)) = inserter(world, retarget.source, retarget.id) {
+                inserter.trigger_before_insert(
+                    retarget.source,
+                    InsertMode::Replace,
+                    caller,
+                    RelationshipHookMode::Skip,
+                );
+            }
+        }
     }
 
     /// Makes every change, without triggering anything.
     ///
-    /// Returns the targets that gained their relationship target component, for [`Self::trigger_after`].
-    pub(crate) fn write(&self, world: &mut World, caller: MaybeLocation) -> SmallVec<[Created; 1]> {
+    /// Returns what [`Self::trigger_after`] must trigger.
+    pub(crate) fn write(&self, world: &mut World, caller: MaybeLocation) -> Written {
         self.edit_in_place(world);
         for &(entity, id) in &self.removes {
             let Ok(location) = world.entities().get_spawned(entity) else {
@@ -194,58 +366,69 @@ impl TargetChanges {
                 unsafe { remover.write(entity, location, BundleRemover::empty_pre_remove) };
             }
         }
-        let mut created = SmallVec::new();
-        for create in &self.creates {
-            let Ok(location) = world.entities().get_spawned(create.target) else {
+        let mut written = Written::new();
+        for retarget in &self.retargets {
+            let Ok(mut source) = world.get_entity_mut(retarget.source) else {
                 continue;
             };
-            let bundle = world.bundles.init_component_info(
-                &mut world.storages,
-                &world.components,
-                create.id,
-            );
-            // SAFETY: `bundle` was just initialized.
-            let storage_type = unsafe { world.bundles.get_storage_unchecked(bundle) };
-            let change_tick = world.change_tick();
-            // SAFETY: `bundle` was just initialized, and `location` is the target's current location.
-            let mut inserter = unsafe {
-                BundleInserter::new_with_id(world, location.archetype_id, bundle, change_tick)
-            };
-            (create.from_entities)(&[self.source], &mut |ptr| {
-                let bundle = DynamicInsertBundle::new(core::iter::once((storage_type, ptr)));
-                bevy_ptr::move_as_ptr!(bundle);
-                // SAFETY:
-                // - `location` is the target's location, in the inserter's archetype.
-                // - `ptr` owns a value of the bundle's only component, stored as `storage_type`.
+            let location = source.location();
+            // SAFETY: Relationships are immutable so that their `Entity` field only changes as part of keeping both sides
+            // in sync; this does, and triggers the change as replacing the relationship.
+            let relationship = unsafe { source.get_mut_assume_mutable_by_id(retarget.id) };
+            if let Ok(mut relationship) = relationship {
+                relationship.set_changed();
+                relationship.ticks.changed_by.assign(caller);
+                // SAFETY: `offset` points to the relationship's `Entity` field.
                 unsafe {
-                    inserter.write(create.target, location, bundle, InsertMode::Replace, caller)
-                };
-            });
-            created.push(Created {
-                target: create.target,
-                old_archetype: location.archetype_id,
-                bundle,
-            });
+                    *relationship
+                        .value
+                        .as_ptr()
+                        .add(retarget.offset)
+                        .cast::<Entity>() = retarget.target;
+                }
+                let bundle = world.bundles.init_component_info(
+                    &mut world.storages,
+                    &world.components,
+                    retarget.id,
+                );
+                written.push((retarget.source, location.archetype_id, bundle));
+            }
         }
-        created
+        for gain in &self.gains {
+            let Some((mut inserter, location, bundle, storage_type)) =
+                inserter(world, gain.entity, gain.id)
+            else {
+                continue;
+            };
+            let mut write = |value: OwningPtr<'_>| {
+                let values = DynamicInsertBundle::new(core::iter::once((storage_type, value)));
+                bevy_ptr::move_as_ptr!(values);
+                // SAFETY:
+                // - `location` is the entity's location, in the inserter's archetype.
+                // - `value` owns a value of the bundle's only component, stored as `storage_type`.
+                unsafe {
+                    inserter.write(gain.entity, location, values, InsertMode::Replace, caller)
+                };
+            };
+            match gain.make {
+                Make::Target(from_entities, source) => from_entities(&[source], &mut write),
+                Make::Relationship(from, target) => from(target, &mut write),
+            }
+            written.push((gain.entity, location.archetype_id, bundle));
+        }
+        written
     }
 
-    /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert) for the relationship
-    /// target components [`Self::write`] created.
-    pub(crate) fn trigger_after(world: &mut World, created: &[Created], caller: MaybeLocation) {
-        for created in created {
+    /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert) for what [`Self::write`]
+    /// retargeted and added.
+    pub(crate) fn trigger_after(world: &mut World, written: &Written, caller: MaybeLocation) {
+        for &(entity, old_archetype, bundle) in written {
             let change_tick = world.change_tick();
-            // SAFETY: `bundle` and `old_archetype` were used for the insertion, so are valid.
-            let inserter = unsafe {
-                BundleInserter::new_with_id(
-                    world,
-                    created.old_archetype,
-                    created.bundle,
-                    change_tick,
-                )
-            };
+            // SAFETY: `bundle` and `old_archetype` were used for the write, so are valid.
+            let inserter =
+                unsafe { BundleInserter::new_with_id(world, old_archetype, bundle, change_tick) };
             inserter.trigger_after_insert(
-                created.target,
+                entity,
                 InsertMode::Replace,
                 caller,
                 RelationshipHookMode::Skip,
@@ -300,24 +483,27 @@ pub(crate) fn reset_bundle_values(world: &mut World) {
     world.bundle_values.get().reset();
 }
 
-/// Works out how inserting `values`, the explicit components of the bundle `bundle_id`, on `source` changes other entities.
+/// Works out how inserting `values`, the explicit components of the bundle `bundle_id`, on `entity` changes the entities
+/// it is related to.
 ///
-/// Relationships pointing to an entity that does not exist, or to `source` when not allowed, are dropped from `values`
-/// with a warning. Returns the bundle of the remaining values, and the changes. If `keep_existing` is true,
-/// relationships `source` already has are not replaced.
+/// Relationships pointing to an entity that does not exist, or to `entity` when not allowed, are dropped from `values`
+/// with a warning. Relationship targets list each source once, dropping sources that cannot be related with a warning.
+/// Returns the bundle of the remaining values, and the changes.
+///
+/// If `keep_existing` is true, components `entity` already has are not replaced.
 ///
 /// # Safety
 /// - `bundle_id` must be registered.
 /// - Each value must point to a value of its component, which `values` owns.
 pub(crate) unsafe fn relate_inserted(
     world: &mut World,
-    source: Entity,
+    entity: Entity,
     bundle_id: BundleId,
     values: &mut BundleValues,
     keep_existing: bool,
     caller: MaybeLocation,
-) -> (BundleId, TargetChanges) {
-    let mut changes = TargetChanges::new(source);
+) -> (BundleId, RelatedChanges) {
+    let mut changes = RelatedChanges::default();
     let mut invalid = SmallVec::<[usize; 1]>::new();
     // SAFETY: The caller ensures `bundle_id` is registered.
     let bundle_info = unsafe { world.bundles.get_unchecked(bundle_id) };
@@ -328,21 +514,38 @@ pub(crate) unsafe fn relate_inserted(
         let Some(target) = (unsafe { target_of(world, id, Ptr::new(values[index].1)) }) else {
             continue;
         };
-        let previous = world.get_by_id(source, id);
+        let previous = world.get_by_id(entity, id);
         if keep_existing && previous.is_some() {
             continue;
         }
-        if invalid_target(world, source, id, target, caller) {
+        if invalid_target(world, entity, id, target, caller) {
             invalid.push(index);
             continue;
         }
         // SAFETY: `previous` is the component `id`.
         let previous = previous.and_then(|value| unsafe { target_of(world, id, value) });
-        changes.relate(world, id, previous, Some(target));
+        changes.relate(world, entity, id, previous, Some(target));
+    }
+    for &index in &bundle_info.relationship_targets {
+        let id = ids[index];
+        let previous = world.get_by_id(entity, id);
+        if keep_existing && previous.is_some() {
+            continue;
+        }
+        // SAFETY: The caller ensures the value points to a value of the component `id`, which `values` owns.
+        let sources = unsafe { valid_sources(world, entity, id, values[index].1, caller) };
+        let mut listed = SmallVec::<[Entity; 8]>::new();
+        if let Some(previous) = previous {
+            let ops = target_ops(world, id);
+            // SAFETY: `previous` is the component `id`, which `ops` were registered for.
+            unsafe { (ops.for_each)(previous, &mut |source| listed.push(source)) };
+        }
+        changes.set_sources(world, entity, id, &listed, &sources);
     }
     if invalid.is_empty() {
         return (bundle_id, changes);
     }
+    invalid.sort_unstable();
     let remaining: SmallVec<[ComponentId; 8]> = ids
         .iter()
         .enumerate()
@@ -363,6 +566,62 @@ pub(crate) unsafe fn relate_inserted(
     (bundle_id, changes)
 }
 
+/// Returns the sources that `value`, a value of the relationship target `id` about to be inserted on `target`,
+/// lists, each once, after removing those that cannot be related from it with a warning.
+///
+/// # Safety
+/// `value` must point to a value of the component `id`, which the caller owns.
+unsafe fn valid_sources(
+    world: &World,
+    target: Entity,
+    id: ComponentId,
+    value: NonNull<u8>,
+    caller: MaybeLocation,
+) -> SmallVec<[Entity; 8]> {
+    let Some(&RelationshipAccessor::RelationshipTarget {
+        allow_self_referential,
+        ops,
+        ..
+    }) = world
+        .components()
+        .get_info(id)
+        .and_then(|info| info.relationship_accessor())
+    else {
+        return SmallVec::new();
+    };
+    let location = caller
+        .map(|location| format!("{location}: "))
+        .unwrap_or_default();
+    let name = world.components().get_name(id).unwrap();
+    let mut listed = SmallVec::<[Entity; 8]>::new();
+    // SAFETY: The caller ensures `value` points to a value of the component `id`, which `ops` were registered for.
+    unsafe { (ops.for_each)(Ptr::new(value), &mut |source| listed.push(source)) };
+    let mut sources = SmallVec::<[Entity; 8]>::new();
+    for &source in &listed {
+        if sources.contains(&source) {
+            continue;
+        }
+        if source == target && !allow_self_referential {
+            warn!("{location}The {name} on entity {target} lists itself. It has been dropped.");
+        } else if source != target && world.entities().get_spawned(source).is_err() {
+            warn!("{location}The {name} on entity {target} lists entity {source}, which does not exist. It has been dropped.");
+        } else {
+            sources.push(source);
+        }
+    }
+    if sources != listed {
+        // SAFETY: The caller owns `value`, a value of the component `id`, which `ops` were registered for.
+        unsafe {
+            let mut value = PtrMut::new(value);
+            (ops.clear)(value.reborrow());
+            for &source in &sources {
+                (ops.add)(value.reborrow(), source);
+            }
+        }
+    }
+    sources
+}
+
 /// A remover of `entity`'s component `id`, which does not run relationship hooks.
 fn remover(world: &mut World, entity: Entity, id: ComponentId) -> Option<BundleRemover<'_>> {
     let location = world.entities().get_spawned(entity).ok()?;
@@ -376,6 +635,25 @@ fn remover(world: &mut World, entity: Entity, id: ComponentId) -> Option<BundleR
     }?;
     remover.relationship_hook_mode = RelationshipHookMode::Skip;
     Some(remover)
+}
+
+/// An inserter of the component `id` on `entity`, with `entity`'s location, the bundle of `id` and its storage type.
+fn inserter(
+    world: &mut World,
+    entity: Entity,
+    id: ComponentId,
+) -> Option<(BundleInserter<'_>, EntityLocation, BundleId, StorageType)> {
+    let location = world.entities().get_spawned(entity).ok()?;
+    let bundle = world
+        .bundles
+        .init_component_info(&mut world.storages, &world.components, id);
+    // SAFETY: `bundle` was just initialized.
+    let storage_type = unsafe { world.bundles.get_storage_unchecked(bundle) };
+    let change_tick = world.change_tick();
+    // SAFETY: `bundle` was just initialized, and `location` is the entity's current location.
+    let inserter =
+        unsafe { BundleInserter::new_with_id(world, location.archetype_id, bundle, change_tick) };
+    Some((inserter, location, bundle, storage_type))
 }
 
 /// The operations of the relationship target component `id`.
