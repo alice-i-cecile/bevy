@@ -53,7 +53,7 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
-    relationship::InPlaceEdits,
+    relationship::{insert_relationship_batch, InPlaceEdits, RelationshipBatch},
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
@@ -2752,8 +2752,26 @@ impl World {
 
         // SAFETY: `bundle_id` was just registered.
         if unsafe { self.bundles.get_unchecked(bundle_id) }.has_relationships {
-            let (mut changes, invalid) =
-                self.stage_batch_with_relationships(batch_iter, bundle_id, insert_mode, caller);
+            let batch = match insert_relationship_batch(
+                self,
+                batch_iter.collect(),
+                bundle_id,
+                insert_mode,
+                true,
+                caller,
+            ) {
+                RelationshipBatch::Applied { .. } => return,
+                RelationshipBatch::Missing(missing) => {
+                    panic!("error[B0003]: Could not insert a bundle (of type `{}`) for entity {} because it does not exist. See: https://bevyengine.org/learn/errors/b0003", core::any::type_name::<B>(), missing[0]);
+                }
+                RelationshipBatch::Unsupported(batch) => batch,
+            };
+            let (mut changes, invalid) = self.stage_batch_with_relationships(
+                batch.into_iter(),
+                bundle_id,
+                insert_mode,
+                caller,
+            );
             if let Some(entity) = invalid.first() {
                 panic!("error[B0003]: Could not insert a bundle (of type `{}`) for entity {entity} because it does not exist. See: https://bevyengine.org/learn/errors/b0003", core::any::type_name::<B>());
             }
@@ -2911,11 +2929,30 @@ impl World {
 
         // SAFETY: `bundle_id` was just registered.
         if unsafe { self.bundles.get_unchecked(bundle_id) }.has_relationships {
-            let (mut changes, invalid) =
-                self.stage_batch_with_relationships(batch_iter, bundle_id, insert_mode, caller);
-            changes.plan_relationships(self);
-            // Staged entities exist, and other entities are only planned if they exist.
-            changes.apply(self).expect("planned entities exist");
+            let invalid = match insert_relationship_batch(
+                self,
+                batch_iter.collect(),
+                bundle_id,
+                insert_mode,
+                false,
+                caller,
+            ) {
+                RelationshipBatch::Applied { missing } | RelationshipBatch::Missing(missing) => {
+                    missing
+                }
+                RelationshipBatch::Unsupported(batch) => {
+                    let (mut changes, invalid) = self.stage_batch_with_relationships(
+                        batch.into_iter(),
+                        bundle_id,
+                        insert_mode,
+                        caller,
+                    );
+                    changes.plan_relationships(self);
+                    // Staged entities exist, and other entities are only planned if they exist.
+                    changes.apply(self).expect("planned entities exist");
+                    invalid
+                }
+            };
             return if invalid.is_empty() {
                 Ok(())
             } else {
@@ -2925,7 +2962,6 @@ impl World {
                 })
             };
         }
-
         // We need to find the first valid entity so we can initialize the bundle inserter.
         // This differs from `insert_batch_with_caller` because that method can just panic
         // if the first entity is invalid, whereas this method needs to keep going.

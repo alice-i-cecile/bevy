@@ -92,7 +92,7 @@ impl RequiredComponentConstructor {
         );
         let make: Intermediate<Make> =
             Intermediate::new(move |f: &mut dyn FnMut(OwningPtr<'_>)| {
-                OwningPtr::make(make_constructor(), |ptr| f(ptr));
+                OwningPtr::make(make_constructor(), &mut *f);
             });
 
         RequiredComponentConstructor(Arc::from(boxed), Arc::from(make))

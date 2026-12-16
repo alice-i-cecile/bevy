@@ -7,9 +7,13 @@ use log::warn;
 use thiserror::Error;
 
 use crate::{
+    bundle::InsertMode,
     change_detection::MaybeLocation,
     entity::{hash_set::EntityHashSet, index_map::EntityIndexMap, Entity},
-    relationship::{Relationship, RelationshipSourceCollection, RelationshipTarget},
+    relationship::{
+        batch::{batching_allowed, SourceBatch},
+        Relationship, RelationshipAccessor, RelationshipSourceCollection, RelationshipTarget,
+    },
     world::{changeset::Changeset, World},
 };
 
@@ -115,23 +119,24 @@ impl World {
             sources.iter().collect()
         };
 
-        let mut changes = Changeset::new_in(self, caller);
-        changes.reserve(existing.len() + added.len() + 1);
         let relationship = self.register_component::<R>();
         let relationship_target = self.register_component::<R::RelationshipTarget>();
+        // How each source's relationship changes, in order.
+        let mut source_edits: Vec<(Entity, SourceEdit)> =
+            Vec::with_capacity(existing.len() + added.len());
         // Previous targets of sources that move to `target`, and the sources they lose.
         let mut previous_targets: EntityIndexMap<Vec<Entity>> = EntityIndexMap::default();
 
         // Existing sources that are no longer related.
         for &source in &existing {
             if !kept.contains(&source) {
-                changes.remove_by_id(source, relationship);
+                source_edits.push((source, SourceEdit::Remove));
             }
         }
 
         // Added sources: newly related ones gain `R`, evicted ones lose it.
         for &source in &added {
-            let current = self.get::<R>(source).map(|r| r.get());
+            let current = self.get::<R>(source).map(Relationship::get);
             if let Some(previous) = current
                 && previous != target
             {
@@ -139,19 +144,76 @@ impl World {
             }
             if !kept.contains(&source) {
                 if current.is_some() {
-                    changes.remove_by_id(source, relationship);
+                    source_edits.push((source, SourceEdit::Remove));
                 }
                 continue;
             }
             match current {
                 Some(previous) if previous == target => {}
-                Some(_) => changes.edit(source, Some(relationship), move |mut entity| {
-                    // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
-                    if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
-                        r.set_risky(target);
-                    }
-                }),
-                None => changes.insert(self, source, <R as Relationship>::from(target)),
+                Some(_) => source_edits.push((source, SourceEdit::Retarget)),
+                None => source_edits.push((source, SourceEdit::Insert)),
+            }
+        }
+
+        // Sources are written alongside the targets' changeset, unless a target is also a changed source
+        // or inserting `R` brings required components.
+        let bundle_id = self.register_bundle_info::<R>();
+        // SAFETY: `bundle_id` was just registered.
+        let only_relationship = unsafe { self.bundles.get_unchecked(bundle_id) }
+            .contributed_components()
+            == [relationship];
+        let entangled = || {
+            let mut targets: EntityHashSet = previous_targets.keys().copied().collect();
+            targets.insert(target);
+            source_edits
+                .iter()
+                .any(|(source, _)| targets.contains(source))
+        };
+        let mut source_batch =
+            (batching_allowed() && only_relationship && !entangled()).then(|| {
+                let Some(&RelationshipAccessor::Relationship {
+                    entity_field_offset,
+                    ..
+                }) = self
+                    .components()
+                    .get_info(relationship)
+                    .and_then(|info| info.relationship_accessor())
+                else {
+                    unreachable!("`R` is a relationship");
+                };
+                SourceBatch::<R>::new(
+                    relationship,
+                    entity_field_offset,
+                    bundle_id,
+                    InsertMode::Replace,
+                    source_edits.len(),
+                    caller,
+                )
+            });
+
+        let mut changes = Changeset::new_in(self, caller);
+        if source_batch.is_none() {
+            changes.reserve(source_edits.len() + previous_targets.len() + 1);
+        }
+        for (source, edit) in source_edits {
+            match (&mut source_batch, edit) {
+                (Some(batch), SourceEdit::Remove) => batch.remove(self, source),
+                (Some(batch), SourceEdit::Retarget) => batch.retarget(self, source, target),
+                (Some(batch), SourceEdit::Insert) => {
+                    batch.insert(self, source, <R as Relationship>::from(target));
+                }
+                (None, SourceEdit::Remove) => changes.remove_by_id(source, relationship),
+                (None, SourceEdit::Retarget) => {
+                    changes.edit(source, Some(relationship), move |mut entity| {
+                        // SAFETY: Only the entity field changes, and the edit is reported as replacing `R`.
+                        if let Some(mut r) = unsafe { entity.get_mut_assume_mutable::<R>() } {
+                            r.set_risky(target);
+                        }
+                    });
+                }
+                (None, SourceEdit::Insert) => {
+                    changes.insert(self, source, <R as Relationship>::from(target));
+                }
             }
         }
 
@@ -198,12 +260,22 @@ impl World {
             }
         }
 
-        if !changes.is_empty() {
-            // Every entity was validated above, and nothing has run since.
-            changes.apply(self).expect("entities were validated");
+        // Every entity was validated above, and nothing has run since.
+        match source_batch {
+            Some(mut batch) => changes.apply_alongside(self, &mut batch),
+            None if !changes.is_empty() => changes.apply(self),
+            None => Ok(()),
         }
+        .expect("entities were validated");
         Ok(())
     }
+}
+
+/// How [`World::edit_related`] changes a source's relationship.
+enum SourceEdit {
+    Remove,
+    Retarget,
+    Insert,
 }
 
 impl World {
@@ -327,7 +399,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use crate::error::Result;
-    use alloc::{sync::Arc, vec, vec::Vec};
+    use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
     use std::sync::Mutex;
 
     use super::{RelatedEdit, RelationshipError};
@@ -337,7 +409,10 @@ mod tests {
         observer::On,
         prelude::*,
     };
-    use crate::{relationship::RelationshipTarget, world::changeset::Changeset};
+    use crate::{
+        relationship::{Relationship, RelationshipTarget},
+        world::changeset::Changeset,
+    };
 
     type Log = Arc<Mutex<Vec<(Entity, Option<Entity>, bool)>>>;
 
@@ -607,6 +682,214 @@ mod tests {
             *log.lock().unwrap(),
             vec![(a, Some(parent), true), (b, Some(parent), true)]
         );
+    }
+
+    /// Runs `scenario` once with sources batched alongside their targets' changeset, and once with
+    /// everything staged in the changeset, asserting that observers and the final world agree.
+    fn assert_paths_match<R: Relationship>(scenario: impl Fn(&mut World)) {
+        fn related<R: Relationship>(
+            relationships: &Query<(Entity, &R)>,
+            targets: &Query<(Entity, &R::RelationshipTarget)>,
+        ) -> String {
+            let mut relationships: Vec<_> =
+                relationships.iter().map(|(e, r)| (e, r.get())).collect();
+            relationships.sort();
+            let mut targets: Vec<_> = targets
+                .iter()
+                .map(|(e, t)| (e, t.iter().collect::<Vec<_>>()))
+                .collect();
+            targets.sort();
+            format!("{relationships:?} {targets:?}")
+        }
+        fn run<R: Relationship>(general: bool, scenario: &impl Fn(&mut World)) -> Vec<String> {
+            crate::relationship::batch::GENERAL_PATH_ONLY.set(general);
+            let mut world = World::new();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            macro_rules! observe {
+                ($event:ident, $component:ty) => {{
+                    let l = log.clone();
+                    world.add_observer(
+                        move |on: On<$event<$component>>,
+                              relationships: Query<(Entity, &R)>,
+                              targets: Query<(Entity, &R::RelationshipTarget)>| {
+                            l.lock().unwrap().push(format!(
+                                "{} {} {} {}",
+                                stringify!($event),
+                                stringify!($component),
+                                on.entity,
+                                related::<R>(&relationships, &targets),
+                            ));
+                        },
+                    );
+                }};
+            }
+            observe!(Add, R);
+            observe!(Insert, R);
+            observe!(Discard, R);
+            observe!(Remove, R);
+            observe!(Add, R::RelationshipTarget);
+            observe!(Insert, R::RelationshipTarget);
+            observe!(Discard, R::RelationshipTarget);
+            observe!(Remove, R::RelationshipTarget);
+            scenario(&mut world);
+            crate::relationship::batch::GENERAL_PATH_ONLY.set(false);
+            let mut log = core::mem::take(&mut *log.lock().unwrap());
+            let mut relationships = world.query::<(Entity, &R)>();
+            let mut targets = world.query::<(Entity, &R::RelationshipTarget)>();
+            let relationships = relationships.query(&world);
+            let targets = targets.query(&world);
+            log.push(related::<R>(&relationships, &targets));
+            log
+        }
+        assert_eq!(run::<R>(false, &scenario), run::<R>(true, &scenario));
+    }
+
+    #[test]
+    fn batched_sources_match_the_general_path() {
+        fn family(world: &mut World) -> (Entity, Entity, Vec<Entity>, Vec<Entity>) {
+            let p1 = world.spawn_empty().id();
+            let p2 = world.spawn_empty().id();
+            let kids = (0..3).map(|_| world.spawn(ChildOf(p1)).id()).collect();
+            let fresh = (0..2).map(|_| world.spawn_empty().id()).collect();
+            (p1, p2, kids, fresh)
+        }
+        let scenarios: [fn(&mut World); 9] = [
+            |world| {
+                let (_, p2, _, fresh) = family(world);
+                world.entity_mut(p2).add_related::<ChildOf>(&fresh).unwrap();
+            },
+            |world| {
+                let (_, p2, kids, fresh) = family(world);
+                let sources = [kids[1], fresh[0], kids[1], kids[0]];
+                world
+                    .entity_mut(p2)
+                    .add_related::<ChildOf>(&sources)
+                    .unwrap();
+            },
+            |world| {
+                let (_, p2, kids, _) = family(world);
+                world.entity_mut(p2).add_related::<ChildOf>(&kids).unwrap();
+            },
+            |world| {
+                let (p1, _, kids, fresh) = family(world);
+                let sources = [kids[2], fresh[1], kids[0]];
+                world
+                    .entity_mut(p1)
+                    .replace_related::<ChildOf>(&sources)
+                    .unwrap();
+            },
+            |world| {
+                let (p1, p2, kids, fresh) = family(world);
+                world.entity_mut(p2).add_related::<ChildOf>(&fresh).unwrap();
+                world
+                    .entity_mut(p2)
+                    .insert_related::<ChildOf>(1, &kids[1..])
+                    .unwrap();
+                world
+                    .entity_mut(p1)
+                    .remove_related::<ChildOf>(&kids[..1])
+                    .unwrap();
+            },
+            |world| {
+                let (p1, _, _, _) = family(world);
+                world.entity_mut(p1).detach_all_related::<ChildOf>();
+            },
+            |world| {
+                // `kids[0]` is a source and the previous target of a source.
+                let (p1, p2, kids, fresh) = family(world);
+                world
+                    .entity_mut(kids[0])
+                    .add_related::<ChildOf>(&fresh)
+                    .unwrap();
+                world
+                    .entity_mut(p2)
+                    .add_related::<ChildOf>(&[kids[0], fresh[0]])
+                    .unwrap();
+                world.entity_mut(p1).add_related::<ChildOf>(&[p2]).unwrap();
+            },
+            |world| {
+                let (p1, p2, kids, fresh) = family(world);
+                let gone = world.spawn_empty().id();
+                world.despawn(gone);
+                let batch = [
+                    (kids[0], p2),
+                    (kids[1], p2),
+                    (fresh[0], p2),
+                    (kids[2], gone),
+                ];
+                world.insert_batch(batch.map(|(e, p)| (e, ChildOf(p))));
+                world.insert_batch_if_new([(kids[0], ChildOf(p1)), (fresh[1], ChildOf(p1))]);
+            },
+            |world| {
+                let (p1, p2, kids, _) = family(world);
+                world.insert_batch(kids.iter().map(|&kid| (kid, ChildOf(p2))));
+                world.insert_batch([(kids[0], ChildOf(p1)), (p1, ChildOf(p2))]);
+            },
+        ];
+        for scenario in scenarios {
+            assert_paths_match::<ChildOf>(scenario);
+        }
+
+        #[derive(Component)]
+        #[relationship(relationship_target = Owner)]
+        struct OwnedBy(Entity);
+
+        #[derive(Component)]
+        #[relationship_target(relationship = OwnedBy)]
+        struct Owner(Entity);
+
+        assert_paths_match::<OwnedBy>(|world| {
+            let [o1, o2, a, b, c] = core::array::from_fn(|_| world.spawn_empty().id());
+            world
+                .entity_mut(o1)
+                .add_related::<OwnedBy>(&[a, b])
+                .unwrap();
+            world.entity_mut(c).insert(OwnedBy(o2));
+            world.entity_mut(o2).add_related::<OwnedBy>(&[b]).unwrap();
+            world.insert_batch([(a, OwnedBy(o2)), (c, OwnedBy(o1))]);
+        });
+    }
+
+    #[test]
+    fn insert_batch_reparenting_empties_the_old_target() {
+        let mut world = World::new();
+        let p1 = world.spawn_empty().id();
+        let p2 = world.spawn_empty().id();
+        let kids: Vec<Entity> = (0..3).map(|_| world.spawn(ChildOf(p1)).id()).collect();
+        let discarded = consistency_log!(world, Discard<ChildOf>);
+        let inserted = consistency_log!(world, Insert<ChildOf>);
+
+        world.insert_batch(kids.iter().map(|&kid| (kid, ChildOf(p2))));
+
+        assert!(!world.entity(p1).contains::<Children>());
+        assert_eq!(&**world.entity(p2).get::<Children>().unwrap(), &kids[..]);
+        let expected = |parent| {
+            kids.iter()
+                .map(|&kid| (kid, Some(parent), true))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(*discarded.lock().unwrap(), expected(p1));
+        assert_eq!(*inserted.lock().unwrap(), expected(p2));
+    }
+
+    #[test]
+    fn insert_batch_falls_back_for_entangled_batches() {
+        let mut world = World::new();
+        let p1 = world.spawn_empty().id();
+        let p2 = world.spawn_empty().id();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+
+        // `a` twice: the last relationship wins.
+        world.insert_batch([(a, ChildOf(p1)), (a, ChildOf(p2))]);
+        assert_eq!(world.entity(a).get::<ChildOf>().unwrap().parent(), p2);
+        assert!(!world.entity(p1).contains::<Children>());
+
+        // A source that is also a target.
+        world.insert_batch([(b, ChildOf(a)), (a, ChildOf(p1))]);
+        assert_eq!(&**world.entity(a).get::<Children>().unwrap(), &[b]);
+        assert_eq!(&**world.entity(p1).get::<Children>().unwrap(), &[a]);
+        assert!(!world.entity(p2).contains::<Children>());
     }
 
     #[test]
@@ -1278,6 +1561,7 @@ mod tests {
         // An archetype containing the relationship, created before the relationship is complete.
         let early = world.spawn_empty().id();
         let unrelated = world.spawn_empty().id();
+        // SAFETY: `likes` is the component `Likes`.
         crate::ptr::OwningPtr::make(Likes(unrelated), |ptr| unsafe {
             world.entity_mut(early).insert_by_id(likes, ptr);
         });
@@ -1291,6 +1575,7 @@ mod tests {
 
         let target = world.spawn_empty().id();
         let source = world.spawn_empty().id();
+        // SAFETY: `likes` is the component `Likes`.
         crate::ptr::OwningPtr::make(Likes(target), |ptr| unsafe {
             world.entity_mut(source).insert_by_id(likes, ptr);
         });

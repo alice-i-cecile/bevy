@@ -123,7 +123,8 @@ struct EntityPlan {
 }
 
 impl EntityPlan {
-    fn new(&self) -> ArchetypeId {
+    /// The archetype the entity ends up in.
+    fn last(&self) -> ArchetypeId {
         self.suppressed
             .or(self.inserted)
             .or(self.removed)
@@ -643,22 +644,38 @@ impl Changeset {
             Some(&RelationshipAccessor::RelationshipTarget { ops, .. }) => ops,
             _ => unreachable!("relationship accessors are registered in pairs"),
         };
+        /// The index of the last delta looked up, as consecutive entities usually share targets.
+        type DeltaCache = Option<((Entity, ComponentId), usize)>;
         fn delta<'a>(
             deltas: &'a mut IndexMap<(Entity, ComponentId), TargetDelta, FixedHasher>,
+            cache: &mut DeltaCache,
             target_ops: impl FnOnce(ComponentId) -> RelationshipTargetOps,
             target: Entity,
             relationship: ComponentId,
             relationship_target: ComponentId,
         ) -> &'a mut TargetDelta {
-            deltas
-                .entry((target, relationship_target))
-                .or_insert_with(|| TargetDelta {
-                    relationship,
-                    ops: target_ops(relationship_target),
-                    removes: Vec::new(),
-                    adds: Vec::new(),
-                })
+            let key = (target, relationship_target);
+            let index = match *cache {
+                Some((cached, index)) if cached == key => index,
+                _ => {
+                    let entry = deltas.entry(key);
+                    let index = entry.index();
+                    entry.or_insert_with(|| TargetDelta {
+                        relationship,
+                        ops: target_ops(relationship_target),
+                        removes: Vec::new(),
+                        adds: Vec::new(),
+                    });
+                    *cache = Some((key, index));
+                    index
+                }
+            };
+            &mut deltas[index]
         }
+        let mut removes_cache: DeltaCache = None;
+        let mut adds_cache: DeltaCache = None;
+        // The last relationship target confirmed to exist.
+        let mut last_spawned_target: Option<Entity> = None;
 
         let despawned = |entity: Entity| {
             self.index_of(entity)
@@ -680,9 +697,16 @@ impl Changeset {
                         if let Some(previous) = current_target(source, id, entity_field_offset)
                             && !despawned(previous)
                         {
-                            delta(&mut deltas, target_ops, previous, id, relationship_target)
-                                .removes
-                                .push(source);
+                            delta(
+                                &mut deltas,
+                                &mut removes_cache,
+                                target_ops,
+                                previous,
+                                id,
+                                relationship_target,
+                            )
+                            .removes
+                            .push(source);
                         }
                     }
                     Some(&RelationshipAccessor::RelationshipTarget {
@@ -810,9 +834,16 @@ impl Changeset {
                         if let Some(previous) = previous
                             && previous != source
                         {
-                            delta(&mut deltas, target_ops, previous, relationship, id)
-                                .removes
-                                .push(listed_source);
+                            delta(
+                                &mut deltas,
+                                &mut removes_cache,
+                                target_ops,
+                                previous,
+                                relationship,
+                                id,
+                            )
+                            .removes
+                            .push(listed_source);
                         }
                         attach.push(listed_source);
                     }
@@ -848,7 +879,9 @@ impl Changeset {
                 if previous == Some(target) {
                     continue;
                 }
-                if world.entities().get_spawned(target).is_err() {
+                if last_spawned_target != Some(target)
+                    && world.entities().get_spawned(target).is_err()
+                {
                     warn!(
                         "{}The {}({target}) relationship on entity {source} relates to an entity that does not exist. It has not been inserted.",
                         self.caller.map(|location| format!("{location}: ")).unwrap_or_default(),
@@ -857,6 +890,7 @@ impl Changeset {
                     invalid.push((source, id));
                     continue;
                 }
+                last_spawned_target = Some(target);
                 if !allow_self_referential && target == source {
                     warn!(
                         "{}The {}({target}) relationship on entity {source} points to itself. It has not been inserted.\nIf this is intended behavior self-referential relations can be enabled with the allow_self_referential attribute: #[relationship(allow_self_referential)]",
@@ -867,13 +901,27 @@ impl Changeset {
                     continue;
                 }
                 if let Some(previous) = previous {
-                    delta(&mut deltas, target_ops, previous, id, relationship_target)
-                        .removes
-                        .push(source);
-                }
-                delta(&mut deltas, target_ops, target, id, relationship_target)
-                    .adds
+                    delta(
+                        &mut deltas,
+                        &mut removes_cache,
+                        target_ops,
+                        previous,
+                        id,
+                        relationship_target,
+                    )
+                    .removes
                     .push(source);
+                }
+                delta(
+                    &mut deltas,
+                    &mut adds_cache,
+                    target_ops,
+                    target,
+                    id,
+                    relationship_target,
+                )
+                .adds
+                .push(source);
             }
 
             for &id in &changes.removes {
@@ -887,9 +935,16 @@ impl Changeset {
                         ..
                     }) => {
                         if let Some(previous) = current_target(source, id, entity_field_offset) {
-                            delta(&mut deltas, target_ops, previous, id, relationship_target)
-                                .removes
-                                .push(source);
+                            delta(
+                                &mut deltas,
+                                &mut removes_cache,
+                                target_ops,
+                                previous,
+                                id,
+                                relationship_target,
+                            )
+                            .removes
+                            .push(source);
                         }
                     }
                     Some(&RelationshipAccessor::RelationshipTarget {
@@ -1045,7 +1100,18 @@ impl Changeset {
     ///
     /// If any changed entity does not exist, nothing is applied and every pending value is dropped.
     pub(crate) fn apply(self, world: &mut World) -> Result<(), EntityNotSpawnedError> {
-        let despawned = self.apply_without_cleanup(world)?;
+        self.apply_alongside(world, &mut ())
+    }
+
+    /// Applies every recorded change as one operation, together with the `alongside` changes.
+    ///
+    /// In each phase, the triggers of `alongside` come before the changeset's.
+    pub(crate) fn apply_alongside(
+        self,
+        world: &mut World,
+        alongside: &mut dyn Alongside,
+    ) -> Result<(), EntityNotSpawnedError> {
+        let despawned = self.apply_without_cleanup_alongside(world, alongside)?;
         world.flush();
         for entity in despawned {
             // A command may have respawned the entity; only free it if it is still empty.
@@ -1060,8 +1126,16 @@ impl Changeset {
     ///
     /// Returns the despawned entities, which must be freed once commands have been applied.
     pub(crate) fn apply_without_cleanup(
+        self,
+        world: &mut World,
+    ) -> Result<Vec<Entity>, EntityNotSpawnedError> {
+        self.apply_without_cleanup_alongside(world, &mut ())
+    }
+
+    fn apply_without_cleanup_alongside(
         mut self,
         world: &mut World,
+        alongside: &mut dyn Alongside,
     ) -> Result<Vec<Entity>, EntityNotSpawnedError> {
         for changes in &self.entries {
             world.entities().get_spawned(changes.entity)?;
@@ -1073,10 +1147,18 @@ impl Changeset {
             .unresolved_relationship_sources
             .extend(self.unresolved_sources.drain(..));
         let plans = self.plan(world);
-        self.trigger_before(world, &plans);
+        self.trigger_despawned(world, &plans);
+        alongside.trigger_discard(world);
+        self.trigger_discarded(world, &plans);
+        alongside.trigger_remove(world);
+        self.trigger_removed(world, &plans);
+        alongside.write(world);
         let despawned = self.write(world, &plans);
         self.recycle(world);
-        self.trigger_after(world, &plans);
+        alongside.trigger_add(world);
+        self.trigger_added(world, &plans);
+        alongside.trigger_insert(world);
+        self.trigger_inserted(world, &plans);
         Ok(despawned)
     }
 
@@ -1086,6 +1168,8 @@ impl Changeset {
         let mut created = Vec::new();
         let mut plans = Vec::with_capacity(self.entries.len());
         let mut last_insert: Option<(SmallVec<[ComponentId; 4]>, BundleId)> = None;
+        // The last insertion's bundle, and the archetypes it moved between.
+        let mut last_edge: Option<(BundleId, ArchetypeId, ArchetypeId)> = None;
 
         for changes in &self.entries {
             // Checked in `apply`.
@@ -1144,12 +1228,14 @@ impl Changeset {
             }
 
             if !changes.inserts.is_empty() {
-                let ids: SmallVec<[ComponentId; 4]> =
-                    changes.inserts.iter().map(|value| value.id).collect();
+                let ids = changes.inserts.iter().map(|value| value.id);
                 // Entities changed together usually insert the same components: reuse the previous lookup.
                 let bundle_id = match &last_insert {
-                    Some((last_ids, bundle_id)) if *last_ids == ids => *bundle_id,
+                    Some((last_ids, bundle_id)) if last_ids.iter().copied().eq(ids.clone()) => {
+                        *bundle_id
+                    }
                     _ => {
+                        let ids: SmallVec<[ComponentId; 4]> = ids.collect();
                         let bundle_id = world.bundles.init_dynamic_info(
                             &mut world.storages,
                             &world.components,
@@ -1159,24 +1245,35 @@ impl Changeset {
                         bundle_id
                     }
                 };
-                let from = plan.new();
-                // SAFETY: `bundle_id` was just initialized, and `from` is a valid archetype.
-                let (archetype, is_new) = unsafe {
-                    world
-                        .bundles
-                        .get_unchecked(bundle_id)
-                        .insert_bundle_into_archetype(
-                            &mut world.archetypes,
-                            &mut world.storages,
-                            &world.components,
-                            &world.observers,
-                            from,
-                            change_tick,
-                        )
+                let from = plan.last();
+                let archetype = match last_edge {
+                    Some((last_bundle, last_from, to))
+                        if last_bundle == bundle_id && last_from == from =>
+                    {
+                        to
+                    }
+                    _ => {
+                        // SAFETY: `bundle_id` was just initialized, and `from` is a valid archetype.
+                        let (archetype, is_new) = unsafe {
+                            world
+                                .bundles
+                                .get_unchecked(bundle_id)
+                                .insert_bundle_into_archetype(
+                                    &mut world.archetypes,
+                                    &mut world.storages,
+                                    &world.components,
+                                    &world.observers,
+                                    from,
+                                    change_tick,
+                                )
+                        };
+                        if is_new {
+                            created.push(archetype);
+                        }
+                        last_edge = Some((bundle_id, from, archetype));
+                        archetype
+                    }
                 };
-                if is_new {
-                    created.push(archetype);
-                }
                 plan.inserted = Some((bundle_id, archetype));
 
                 // Required components must not bring back components that were suppressed.
@@ -1236,14 +1333,13 @@ impl Changeset {
         plans
     }
 
-    fn trigger_before(&self, world: &mut World, plans: &[EntityPlan]) {
+    /// Triggers [`Despawn`](crate::lifecycle::Despawn) for each despawned entity.
+    fn trigger_despawned(&self, world: &mut World, plans: &[EntityPlan]) {
         let world = world.as_unsafe_world_cell();
         // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
         let archetypes = world.archetypes();
         // SAFETY: We hold no other references into the world.
         let mut deferred = unsafe { world.into_deferred() };
-        let mut ids: Vec<ComponentId> = Vec::new();
-
         for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.despawn {
                 // SAFETY: All components in the archetype exist in world
@@ -1252,13 +1348,25 @@ impl Changeset {
                 }
             }
         }
-        // Discarded: components removed, and components whose value is replaced.
+    }
+
+    /// Triggers [`Discard`](crate::lifecycle::Discard) for the components each entity loses, and those whose value is replaced.
+    fn trigger_discarded(&self, world: &mut World, plans: &[EntityPlan]) {
+        let world = world.as_unsafe_world_cell();
+        // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
+        let archetypes = world.archetypes();
+        // SAFETY: We hold no other references into the world.
+        let mut deferred = unsafe { world.into_deferred() };
+        let mut ids: Vec<ComponentId> = Vec::new();
         for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.spawned {
                 continue;
             }
             let old = &archetypes[plan.old];
-            let new = (!changes.despawn).then(|| &archetypes[plan.new()]);
+            if !(old.has_discard_hook() || old.has_discard_observer()) {
+                continue;
+            }
+            let new = (!changes.despawn).then(|| &archetypes[plan.last()]);
             ids.clear();
             match new {
                 None => ids.extend_from_slice(old.components()),
@@ -1285,13 +1393,25 @@ impl Changeset {
                 );
             }
         }
-        // Removed: components the entity no longer has.
+    }
+
+    /// Triggers [`Remove`](crate::lifecycle::Remove) for the components each entity no longer has.
+    fn trigger_removed(&self, world: &mut World, plans: &[EntityPlan]) {
+        let world = world.as_unsafe_world_cell();
+        // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
+        let archetypes = world.archetypes();
+        // SAFETY: We hold no other references into the world.
+        let mut deferred = unsafe { world.into_deferred() };
+        let mut ids: Vec<ComponentId> = Vec::new();
         for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.spawned {
                 continue;
             }
             let old = &archetypes[plan.old];
-            let new = (!changes.despawn).then(|| &archetypes[plan.new()]);
+            if !(old.has_remove_hook() || old.has_remove_observer()) {
+                continue;
+            }
+            let new = (!changes.despawn).then(|| &archetypes[plan.last()]);
             ids.clear();
             match new {
                 None => ids.extend_from_slice(old.components()),
@@ -1509,7 +1629,8 @@ impl Changeset {
         *unsafe { world.bundles.get_storages_unchecked(bundle_id) } = storage_types;
     }
 
-    fn trigger_after(&self, world: &mut World, plans: &[EntityPlan]) {
+    /// Triggers [`Add`](crate::lifecycle::Add) for the components each entity did not have before.
+    fn trigger_added(&self, world: &mut World, plans: &[EntityPlan]) {
         let world = world.as_unsafe_world_cell();
         // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
         let archetypes = world.archetypes();
@@ -1517,13 +1638,15 @@ impl Changeset {
         let mut deferred = unsafe { world.into_deferred() };
         let mut ids: Vec<ComponentId> = Vec::new();
 
-        // Added: components the entity did not have before.
         for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.despawn {
                 continue;
             }
+            let new = &archetypes[plan.last()];
+            if !(new.has_add_hook() || new.has_add_observer()) {
+                continue;
+            }
             let old = (!changes.spawned).then(|| &archetypes[plan.old]);
-            let new = &archetypes[plan.new()];
             ids.clear();
             match old {
                 None => ids.extend_from_slice(new.components()),
@@ -1537,13 +1660,26 @@ impl Changeset {
                 deferred.trigger_on_add(old, new, changes.entity, &ids, self.caller);
             }
         }
-        // Inserted: components added, and components whose value was replaced.
+    }
+
+    /// Triggers [`Insert`](crate::lifecycle::Insert) for the components each entity gained, and those whose value was replaced.
+    fn trigger_inserted(&self, world: &mut World, plans: &[EntityPlan]) {
+        let world = world.as_unsafe_world_cell();
+        // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
+        let archetypes = world.archetypes();
+        // SAFETY: We hold no other references into the world.
+        let mut deferred = unsafe { world.into_deferred() };
+        let mut ids: Vec<ComponentId> = Vec::new();
+
         for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.despawn {
                 continue;
             }
+            let new = &archetypes[plan.last()];
+            if !(new.has_insert_hook() || new.has_insert_observer()) {
+                continue;
+            }
             let old = (!changes.spawned).then(|| &archetypes[plan.old]);
-            let new = &archetypes[plan.new()];
             ids.clear();
             match old {
                 None => ids.extend_from_slice(new.components()),
@@ -1567,6 +1703,30 @@ impl Changeset {
     }
 }
 
+/// Changes applied together with a [`Changeset`], outside of it.
+///
+/// They must not despawn entities, and must not touch any entity the changeset changes.
+pub(crate) trait Alongside {
+    /// Triggers [`Discard`](crate::lifecycle::Discard), before the changeset's.
+    fn trigger_discard(&mut self, world: &mut World);
+    /// Triggers [`Remove`](crate::lifecycle::Remove), before the changeset's.
+    fn trigger_remove(&mut self, world: &mut World);
+    /// Writes the changes, without triggering any lifecycle event, before the changeset's.
+    fn write(&mut self, world: &mut World);
+    /// Triggers [`Add`](crate::lifecycle::Add), before the changeset's.
+    fn trigger_add(&mut self, world: &mut World);
+    /// Triggers [`Insert`](crate::lifecycle::Insert), before the changeset's.
+    fn trigger_insert(&mut self, world: &mut World);
+}
+
+impl Alongside for () {
+    fn trigger_discard(&mut self, _: &mut World) {}
+    fn trigger_remove(&mut self, _: &mut World) {}
+    fn write(&mut self, _: &mut World) {}
+    fn trigger_add(&mut self, _: &mut World) {}
+    fn trigger_insert(&mut self, _: &mut World) {}
+}
+
 impl Drop for Changeset {
     fn drop(&mut self) {
         for changes in &mut self.entries {
@@ -1584,6 +1744,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::Changeset;
+    use crate::archetype::Archetype;
     use crate::{
         change_detection::MaybeLocation,
         component::{Component, ComponentIdFor},
@@ -1719,8 +1880,8 @@ mod tests {
             move |on: On<Insert<NeedsRequired>>, entities: &crate::entity::Entities| {
                 let trigger = on.trigger();
                 s.lock().unwrap().push((
-                    trigger.old_archetype.map(|a| a.id()),
-                    trigger.new_archetype.map(|a| a.id()),
+                    trigger.old_archetype.map(Archetype::id),
+                    trigger.new_archetype.map(Archetype::id),
                     entities.get_spawned(on.entity).unwrap().archetype_id,
                 ));
             },

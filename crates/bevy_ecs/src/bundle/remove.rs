@@ -7,7 +7,7 @@ use crate::{
     bundle::{BundleId, BundleInfo},
     change_detection::{MaybeLocation, Tick},
     component::{ComponentId, Components, StorageType},
-    entity::{Entity, EntityLocation},
+    entity::{Entities, Entity, EntityLocation},
     event::GlobalTrigger,
     observer::Observers,
     storage::{SparseSets, Storages, Table, TableId},
@@ -169,6 +169,12 @@ impl<'w> BundleRemover<'w> {
                 caller,
             );
         }
+    }
+
+    #[inline]
+    pub(crate) fn entities(&mut self) -> &mut Entities {
+        // SAFETY: No outstanding references to self.world, changes to entities cannot invalidate our internal pointers
+        unsafe { &mut self.world.world_mut().entities }
     }
 
     /// Moves `entity` to the target archetype, dropping or handing off the removed components,

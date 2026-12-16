@@ -1,5 +1,6 @@
 //! This module provides functionality to link entities to each other using specialized components called "relationships". See the [`Relationship`] trait for more info.
 
+mod batch;
 mod operations;
 mod related_methods;
 mod relationship_query;
@@ -10,6 +11,7 @@ use bevy_platform::sync::Arc;
 use bevy_ptr::Ptr;
 use core::{any::TypeId, marker::PhantomData};
 
+pub(crate) use batch::{insert_relationship_batch, RelationshipBatch};
 pub(crate) use operations::RelatedEdit;
 pub use operations::RelationshipError;
 pub use related_methods::*;

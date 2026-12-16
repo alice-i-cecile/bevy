@@ -1038,7 +1038,7 @@ impl<'w> EntityWorldMut<'w> {
         }
         // SAFETY: `T` is the component `id`, whose `Entity` field is at `entity_field_offset`.
         let target = unsafe {
-            *(&**bundle as *const T)
+            *core::ptr::from_ref::<T>(&**bundle)
                 .cast::<u8>()
                 .add(entity_field_offset)
                 .cast::<Entity>()
