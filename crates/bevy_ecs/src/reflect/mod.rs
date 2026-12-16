@@ -22,7 +22,7 @@ mod resource;
 
 use bevy_utils::prelude::DebugName;
 pub use bundle::{ReflectBundle, ReflectBundleFns};
-pub use component::{ReflectComponent, ReflectComponentFns};
+pub use component::{ReflectComponent, ReflectComponentFns, ReflectModify, ReflectModifyError};
 pub use entity_commands::ReflectCommandExt;
 pub use event::{ReflectEvent, ReflectEventFns};
 pub use from_world::{ReflectFromWorld, ReflectFromWorldFns};

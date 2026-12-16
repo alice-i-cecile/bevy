@@ -108,8 +108,10 @@ pub struct ReflectComponentFns {
     /// Function pointer implementing [`ReflectComponent::apply()`].
     pub apply: fn(EntityMut, &dyn PartialReflect),
     /// Function pointer implementing [`ReflectComponent::modify()`].
-    pub modify:
-        fn(&mut EntityWorldMut, &TypeRegistry, &mut dyn FnMut(&mut dyn Reflect) -> bool) -> bool,
+    pub modify: fn(
+        &mut EntityWorldMut,
+        &mut dyn FnMut(&mut dyn Reflect) -> bool,
+    ) -> Result<ReflectModify, ReflectModifyError>,
     /// Function pointer implementing [`ReflectComponent::apply_or_insert_mapped()`].
     pub apply_or_insert_mapped:
         fn(&mut EntityWorldMut, &dyn PartialReflect, &TypeRegistry, &mut dyn EntityMapper),
@@ -174,19 +176,26 @@ impl ReflectComponent {
 
     /// Modifies the value of this [`Component`] type on the entity through reflection.
     ///
-    /// `f` edits the value and returns whether it changed it. Returns `false` if the entity does not have this component.
+    /// `f` edits the value and returns whether it changed it.
     ///
-    /// Mutable components are edited in place. Immutable components, including
-    /// [`Relationship`](crate::relationship::Relationship) and [`RelationshipTarget`](crate::relationship::RelationshipTarget)
-    /// components, are copied, edited, then inserted if changed, so their hooks run and relationships stay in sync.
+    /// Mutable components are edited in place, and only marked as changed if `f` returns `true`:
+    /// edits made before returning `false` are kept without being detected as changes.
+    /// Immutable components and components that are part of a relationship
+    /// (such as [`ChildOf`](crate::hierarchy::ChildOf) and [`Children`](crate::hierarchy::Children))
+    /// are cloned, edited, then inserted if `f` returns `true`, so their hooks run and relationships stay in sync.
+    /// Cloning uses [`Reflect::reflect_clone`], so their reflected clone must be exact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReflectModifyError`] without calling `f` if the entity does not have this component,
+    /// or if the component must be cloned but cannot be.
     pub fn modify(
         &self,
         entity: &mut EntityWorldMut,
-        registry: &TypeRegistry,
         f: impl FnOnce(&mut dyn Reflect) -> bool,
-    ) -> bool {
+    ) -> Result<ReflectModify, ReflectModifyError> {
         let mut f = Some(f);
-        (self.0.modify)(entity, registry, &mut |value| {
+        (self.0.modify)(entity, &mut |value| {
             // Called at most once.
             (f.take().unwrap())(value)
         })
@@ -333,6 +342,29 @@ impl ReflectComponent {
     }
 }
 
+/// The outcome of [`ReflectComponent::modify`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflectModify {
+    /// The edit made no change.
+    Unchanged,
+    /// The edit was applied.
+    Changed,
+    /// The edit was applied, then adjusted or rejected to keep relationships consistent:
+    /// the component's value differs from the edited one.
+    Adjusted,
+}
+
+/// An error returned by [`ReflectComponent::modify`].
+#[derive(Debug, thiserror::Error)]
+pub enum ReflectModifyError {
+    /// The entity does not have the component.
+    #[error("the entity does not have the component")]
+    Missing,
+    /// The component must be cloned to be modified, but cannot be.
+    #[error("the component cannot be cloned to be modified: {0}")]
+    NotCloneable(bevy_reflect::ReflectCloneError),
+}
+
 /// Returns true, logging a warning, if `C` is part of a relationship.
 ///
 /// Relationships are kept in sync when they are inserted, so reflection never mutates them in place.
@@ -372,39 +404,44 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
                 let mut component = unsafe { entity.get_mut_assume_mutable::<C>() }.unwrap();
                 component.apply(reflected_component);
             },
-            modify: |entity, registry, f| {
+            modify: |entity, f| {
                 let edits_in_place = C::Mutability::MUTABLE && C::relationship_accessor().is_none();
                 if edits_in_place {
                     // SAFETY: guard ensures `C` is a mutable component
                     let Some(mut component) = (unsafe { entity.get_mut_assume_mutable::<C>() })
                     else {
-                        return false;
+                        return Err(ReflectModifyError::Missing);
                     };
-                    if f(component.bypass_change_detection()) {
-                        component.set_changed();
+                    if !f(component.bypass_change_detection()) {
+                        return Ok(ReflectModify::Unchanged);
                     }
-                    return true;
+                    component.set_changed();
+                    return Ok(ReflectModify::Changed);
                 }
-                let Some(current) = entity.get::<C>().map(PartialReflect::to_dynamic) else {
-                    return false;
+
+                let Some(current) = entity.get::<C>() else {
+                    return Err(ReflectModifyError::Missing);
                 };
-                let current = match current {
-                    Ok(current) => current,
-                    Err(error) => {
-                        warn!(
-                            "Cannot modify component {} through reflection: {error}",
-                            DebugName::type_name::<C>().shortname(),
-                        );
-                        return true;
-                    }
-                };
-                let mut component = entity.world_scope(|world| {
-                    from_reflect_with_fallback::<C>(&*current, world, registry)
-                });
-                if f(&mut component) {
-                    entity.insert(component);
+                let mut component = current
+                    .reflect_clone_and_take::<C>()
+                    .map_err(ReflectModifyError::NotCloneable)?;
+                if !f(&mut component) {
+                    return Ok(ReflectModify::Unchanged);
                 }
-                true
+                let expected = component.reflect_clone().ok();
+                entity.insert(component);
+                // Inserting keeps relationships consistent, which may adjust or reject the value.
+                let applied = match (expected, entity.get::<C>()) {
+                    (Some(expected), Some(current)) => current
+                        .reflect_partial_eq(expected.as_partial_reflect())
+                        .unwrap_or(true),
+                    (_, current) => current.is_some(),
+                };
+                Ok(if applied {
+                    ReflectModify::Changed
+                } else {
+                    ReflectModify::Adjusted
+                })
             },
             apply_or_insert_mapped: |entity, reflected_component, registry, mut mapper| {
                 // Relationships are kept in sync on insertion, so they are never modified in place.
@@ -499,7 +536,7 @@ impl<C: Component + Reflect + TypePath> CreateTypeData<C> for ReflectComponent {
 mod tests {
     use bevy_reflect::{CreateTypeData, PartialReflect};
 
-    use super::ReflectComponent;
+    use super::{ReflectComponent, ReflectModify, ReflectModifyError};
     use crate::{prelude::*, reflect::AppTypeRegistry, relationship::RelationshipTarget};
 
     #[test]
@@ -543,18 +580,16 @@ mod tests {
         let parent = world.spawn_empty().id();
         let other = world.spawn_empty().id();
         let child = world.spawn(ChildOf(parent)).id();
-        let registry = AppTypeRegistry::default();
-        registry.write().register::<ChildOf>();
-        registry.write().register::<Children>();
         let reflect_child_of = <ReflectComponent as CreateTypeData<ChildOf>>::create_type_data(());
-
-        let present =
-            reflect_child_of.modify(&mut world.entity_mut(child), &registry.read(), |child_of| {
-                *child_of.path_mut::<Entity>(".0").unwrap() = other;
+        let reparent = |to: Entity| {
+            move |child_of: &mut dyn bevy_reflect::Reflect| {
+                *child_of.path_mut::<Entity>(".0").unwrap() = to;
                 true
-            });
+            }
+        };
 
-        assert!(present);
+        let modified = reflect_child_of.modify(&mut world.entity_mut(child), reparent(other));
+        assert_eq!(modified.unwrap(), ReflectModify::Changed);
         assert_eq!(
             world.entity(child).get::<ChildOf>().unwrap().parent(),
             other
@@ -562,11 +597,23 @@ mod tests {
         assert!(!world.entity(parent).contains::<Children>());
         assert_eq!(&**world.entity(other).get::<Children>().unwrap(), &[child]);
 
+        // A child cannot be its own parent: the edit is rejected, and reported as such.
+        let modified = reflect_child_of.modify(&mut world.entity_mut(child), reparent(child));
+        assert_eq!(modified.unwrap(), ReflectModify::Adjusted);
+        assert_eq!(
+            world.entity(child).get::<ChildOf>().unwrap().parent(),
+            other
+        );
+
         // Missing components are reported, and declining a change writes nothing.
-        assert!(!reflect_child_of.modify(&mut world.entity_mut(parent), &registry.read(), |_| true));
+        assert!(matches!(
+            reflect_child_of.modify(&mut world.entity_mut(parent), |_| true),
+            Err(ReflectModifyError::Missing)
+        ));
         let tick = world.change_tick();
         world.increment_change_tick();
-        reflect_child_of.modify(&mut world.entity_mut(child), &registry.read(), |_| false);
+        let modified = reflect_child_of.modify(&mut world.entity_mut(child), |_| false);
+        assert_eq!(modified.unwrap(), ReflectModify::Unchanged);
         assert!(!world
             .entity(child)
             .get_ref::<ChildOf>()
@@ -582,17 +629,34 @@ mod tests {
         #[derive(Component, Reflect)]
         struct Mutable(u8);
 
-        #[derive(Component, Reflect)]
+        #[derive(Component, Reflect, Clone)]
+        #[reflect(Clone)]
         #[component(immutable)]
         struct Immutable(u8);
 
+        #[derive(Component, Reflect)]
+        #[component(immutable)]
+        struct Opaque {
+            value: u8,
+            #[reflect(ignore)]
+            secret: u8,
+        }
+
         let mut world = World::new();
-        let e = world.spawn((Mutable(1), Immutable(1))).id();
-        let registry = AppTypeRegistry::default();
-        registry.write().register::<Immutable>();
+        let e = world
+            .spawn((
+                Mutable(1),
+                Immutable(1),
+                Opaque {
+                    value: 1,
+                    secret: 42,
+                },
+            ))
+            .id();
         let reflect_mutable = <ReflectComponent as CreateTypeData<Mutable>>::create_type_data(());
         let reflect_immutable =
             <ReflectComponent as CreateTypeData<Immutable>>::create_type_data(());
+        let reflect_opaque = <ReflectComponent as CreateTypeData<Opaque>>::create_type_data(());
         let inserted = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
         let i = inserted.clone();
         world.add_observer(move |_: On<Insert<Immutable>>| {
@@ -600,14 +664,19 @@ mod tests {
         });
 
         for reflect in [&reflect_mutable, &reflect_immutable] {
-            reflect.modify(&mut world.entity_mut(e), &registry.read(), |value| {
+            let modified = reflect.modify(&mut world.entity_mut(e), |value| {
                 *value.path_mut::<u8>(".0").unwrap() = 2;
                 true
             });
+            assert_eq!(modified.unwrap(), ReflectModify::Changed);
         }
-
         assert_eq!(world.entity(e).get::<Mutable>().unwrap().0, 2);
         assert_eq!(world.entity(e).get::<Immutable>().unwrap().0, 2);
         assert_eq!(inserted.load(core::sync::atomic::Ordering::Relaxed), 1);
+
+        // Components that cannot be cloned exactly are not rebuilt, which would lose ignored fields.
+        let modified = reflect_opaque.modify(&mut world.entity_mut(e), |_| true);
+        assert!(matches!(modified, Err(ReflectModifyError::NotCloneable(_))));
+        assert_eq!(world.entity(e).get::<Opaque>().unwrap().secret, 42);
     }
 }

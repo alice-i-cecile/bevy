@@ -15,7 +15,10 @@ use bevy_ecs::{
     message::MessageCursor,
     name::Name,
     query::QueryBuilder,
-    reflect::{AppTypeRegistry, ReflectComponent, ReflectEvent, ReflectMessage, ReflectResource},
+    reflect::{
+        AppTypeRegistry, ReflectComponent, ReflectEvent, ReflectMessage, ReflectModify,
+        ReflectResource,
+    },
     resource::Resource,
     schedule::Schedules,
     system::{In, Local},
@@ -1384,51 +1387,54 @@ pub fn process_remote_mutate_components_request(
         BrpError::component_error(anyhow!("Component `{}` isn't registered", component))
     })?;
 
-    // Immutable and relationship components are copied, edited and reinserted, keeping relationships in sync.
+    // Immutable and relationship components are cloned, edited and reinserted, keeping relationships in sync.
     let mut result = Ok(());
-    let present = reflect_component.modify(
-        &mut get_entity_mut(world, entity)?,
-        &type_registry,
-        |reflected| {
-            result = (|| {
-                // Get the type of the field in the component that is to be mutated.
-                let value_type: &TypeRegistration = type_registry
-                    .get_with_type_path(
-                        reflected
-                            .reflect_path(path.as_str())
-                            .map_err(BrpError::component_error)?
-                            .reflect_type_path(),
-                    )
-                    .ok_or_else(|| {
-                        BrpError::component_error(anyhow!(
-                            "Unknown component field type: `{}`",
-                            component
-                        ))
-                    })?;
+    let modified = reflect_component.modify(&mut get_entity_mut(world, entity)?, |reflected| {
+        // Whether `reflected` may have been mutated, even if applying the value failed part-way.
+        let mut attempted = false;
+        result = (|| {
+            // Get the type of the field in the component that is to be mutated.
+            let value_type: &TypeRegistration = type_registry
+                .get_with_type_path(
+                    reflected
+                        .reflect_path(path.as_str())
+                        .map_err(BrpError::component_error)?
+                        .reflect_type_path(),
+                )
+                .ok_or_else(|| {
+                    BrpError::component_error(anyhow!(
+                        "Unknown component field type: `{}`",
+                        component
+                    ))
+                })?;
 
-                // Get the reflected representation of the value to be inserted into the component.
-                let value: Box<dyn PartialReflect> =
-                    TypedReflectDeserializer::new(value_type, &type_registry)
-                        .deserialize(&value)
-                        .map_err(BrpError::component_error)?;
+            // Get the reflected representation of the value to be inserted into the component.
+            let value: Box<dyn PartialReflect> =
+                TypedReflectDeserializer::new(value_type, &type_registry)
+                    .deserialize(&value)
+                    .map_err(BrpError::component_error)?;
 
-                // Apply the mutation.
-                reflected
-                    .reflect_path_mut(path.as_str())
-                    .map_err(BrpError::component_error)?
-                    .try_apply(value.as_ref())
-                    .map_err(BrpError::component_error)
-            })();
-            result.is_ok()
-        },
-    );
-    if !present {
+            // Apply the mutation.
+            let field = reflected
+                .reflect_path_mut(path.as_str())
+                .map_err(BrpError::component_error)?;
+            attempted = true;
+            field
+                .try_apply(value.as_ref())
+                .map_err(BrpError::component_error)
+        })();
+        attempted
+    });
+    let modified = modified.map_err(|error| {
+        BrpError::component_error(anyhow!("Cannot modify component `{}`: {error}", component))
+    })?;
+    result?;
+    if modified == ReflectModify::Adjusted {
         return Err(BrpError::component_error(anyhow!(
-            "Cannot reflect component `{}`",
+            "The mutation of `{}` was adjusted or rejected to keep relationships consistent",
             component
         )));
     }
-    result?;
 
     Ok(Value::Null)
 }

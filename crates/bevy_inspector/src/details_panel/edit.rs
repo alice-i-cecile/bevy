@@ -16,6 +16,7 @@ use bevy_ecs::{
     event::EntityEvent,
     observer::On,
     reflect::{AppTypeRegistry, ReflectComponent},
+    reflect::{ReflectModify, ReflectModifyError},
     system::{Commands, Query, ResMut},
     world::World,
 };
@@ -348,52 +349,61 @@ fn write_field_edit(world: &mut World, edit: &FieldEdit) {
         return;
     }
 
-    // Relationship components are copied, edited and reinserted, keeping relationships in sync.
+    // Relationships (immutable or not) are cloned, edited and reinserted, keeping both sides in sync.
     let mut read_only = false;
     let mut outcome = None;
-    let present =
-        reflect_component.modify(&mut world.entity_mut(edit.entity), &registry, |component| {
-            let annotations =
-                walk_entries(component.as_partial_reflect(), &registry, Some(&edit.path))
-                    .into_iter()
-                    .find(|entry| entry.path == edit.path)
-                    .map(|entry| entry.annotations)
-                    .unwrap_or_default();
-            if annotations.read_only {
-                read_only = true;
-                return false;
+    let modified = reflect_component.modify(&mut world.entity_mut(edit.entity), |component| {
+        let annotations = walk_entries(component.as_partial_reflect(), &registry, Some(&edit.path))
+            .into_iter()
+            .find(|entry| entry.path == edit.path)
+            .map(|entry| entry.annotations)
+            .unwrap_or_default();
+        if annotations.read_only {
+            read_only = true;
+            return false;
+        }
+        let value = clamp_to_range(&edit.value, annotations.range.as_ref());
+        let field = if edit.path.is_empty() {
+            Ok(component.as_partial_reflect_mut())
+        } else {
+            component.reflect_path_mut(edit.path.as_str())
+        };
+        let result = match field {
+            Ok(field) => {
+                let write = write_field_value(field, &value, &registry);
+                let held = write != FieldWrite::Rejected && holds_value(field, &edit.value);
+                let typing_a_char = matches!(edit.value, FieldValue::Text(_))
+                    && field.try_downcast_ref::<char>().is_some();
+                (write, held, typing_a_char)
             }
-            let value = clamp_to_range(&edit.value, annotations.range.as_ref());
-            let field = if edit.path.is_empty() {
-                Ok(component.as_partial_reflect_mut())
-            } else {
-                component.reflect_path_mut(edit.path.as_str())
-            };
-            let result = match field {
-                Ok(field) => {
-                    let write = write_field_value(field, &value, &registry);
-                    let held = write != FieldWrite::Rejected && holds_value(field, &edit.value);
-                    let typing_a_char = matches!(edit.value, FieldValue::Text(_))
-                        && field.try_downcast_ref::<char>().is_some();
-                    (write, held, typing_a_char)
-                }
-                Err(_) => (FieldWrite::Rejected, false, false),
-            };
-            outcome = Some(result);
-            result.0 == FieldWrite::Written
-        });
-    if !present {
-        warn!("`{}` is no longer on the entity", edit.component);
-        refresh_details_panel(world);
-        return;
-    }
+            Err(_) => (FieldWrite::Rejected, false, false),
+        };
+        outcome = Some(result);
+        result.0 == FieldWrite::Written
+    });
+    let modified = match modified {
+        Ok(modified) => modified,
+        Err(ReflectModifyError::Missing) => {
+            warn!("`{}` is no longer on the entity", edit.component);
+            refresh_details_panel(world);
+            return;
+        }
+        Err(error) => {
+            warn!("the inspector cannot edit `{}`: {error}", edit.component);
+            return;
+        }
+    };
     if read_only {
         warn!("`{}` at `{}` is read-only", edit.component, edit.path);
         return;
     }
-    let Some((write, held, typing_a_char)) = outcome else {
+    let Some((write, mut held, typing_a_char)) = outcome else {
         return;
     };
+    // Keeping relationships consistent changed the value, so the panel must show the actual one.
+    if modified == ReflectModify::Adjusted {
+        held = false;
+    }
     if write == FieldWrite::Written {
         if let Some(id) = id {
             record_inspector_write(
