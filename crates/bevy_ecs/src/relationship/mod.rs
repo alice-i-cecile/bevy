@@ -339,7 +339,7 @@ impl World {
             if indexed {
                 let sources = self.relationship_index.sources(id, entity);
                 f(sources.len(), &mut |visit| {
-                    sources.iter().copied().for_each(&mut *visit)
+                    sources.iter().copied().for_each(&mut *visit);
                 });
                 continue;
             }
