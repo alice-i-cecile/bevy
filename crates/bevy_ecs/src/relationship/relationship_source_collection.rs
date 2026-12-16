@@ -72,6 +72,9 @@ pub trait RelationshipSourceCollection {
 
     /// For one-to-one relationships, returns the entity that should be removed before adding a new one.
     /// Returns `None` for one-to-many relationships or when no entity needs to be removed.
+    ///
+    /// A collection either holds at most one entity, and returns its entity here whenever it holds one,
+    /// or holds any number of entities, and always returns `None`. Other capacities are not supported.
     fn source_to_remove_before_add(&self) -> Option<Entity> {
         None
     }

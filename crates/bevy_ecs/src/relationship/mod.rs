@@ -733,7 +733,7 @@ pub struct RelationshipTargetOps {
     pub from_sources: fn(&[Entity], &mut dyn FnMut(OwningPtr<'_>)),
     /// Whether the component lists at most one source: listing another one replaces it.
     ///
-    /// Otherwise, the component may list any number of sources.
+    /// Otherwise, the component may list any number of sources: no other capacity is supported.
     pub single: bool,
 }
 
