@@ -17,7 +17,7 @@ pub use relationship_query::*;
 pub use relationship_source_collection::*;
 
 use crate::{
-    change_detection::{DetectChangesMut, MaybeLocation},
+    change_detection::MaybeLocation,
     component::{
         Component, ComponentCloneBehavior, ComponentId, Components, ComponentsRegistrator, Mutable,
     },
@@ -759,8 +759,8 @@ pub enum RelationshipTargetsAccess {
         /// Offset of the [`Entity`] field, obtained with [`core::mem::offset_of`].
         offset: usize,
     },
-    /// Any number of targets, accessed through typed operations.
-    Many(RelationshipOps),
+    /// Any number of targets, accessed through type-erased operations.
+    Many(RelationshipCollectionOps),
 }
 
 impl RelationshipTargetsAccess {
@@ -779,7 +779,7 @@ impl RelationshipTargetsAccess {
                 }
             }
             // SAFETY: Forwarded from the caller.
-            Self::Many(ops) => unsafe { (ops.for_each_target)(ptr, f) },
+            Self::Many(ops) => unsafe { (ops.for_each)(ptr, f) },
         }
     }
 
@@ -803,97 +803,6 @@ impl RelationshipTargetsAccess {
             Self::Many(ops) => ops.single,
         }
     }
-}
-
-/// Edits the targets of the relationship component `id` in place: removes, then adds, entities.
-/// Reports the change as made at the given location.
-pub(crate) type EditTargetsFn = fn(EntityMut<'_>, ComponentId, &[Entity], &[Entity], MaybeLocation);
-
-/// Type-erased operations on a [`Relationship`] that may point to many entities.
-#[derive(Clone, Copy)]
-pub struct RelationshipOps {
-    /// Calls the function with each entity the relationship points to.
-    pub(crate) for_each_target: unsafe fn(Ptr<'_>, &mut dyn FnMut(Entity)),
-    /// Edits the targets of the relationship in place.
-    pub(crate) edit_in_place: EditTargetsFn,
-    /// Removes repeated targets in place, keeping the first of each.
-    pub(crate) dedup_in_place: fn(EntityMut<'_>, ComponentId, MaybeLocation),
-    /// Whether the collection holds at most one target: adding one replaces it.
-    pub(crate) single: bool,
-}
-
-impl RelationshipOps {
-    /// Creates the operations for the [`Relationship`] `R`.
-    pub fn new<R: Relationship>() -> Self {
-        Self {
-            // SAFETY: callers pass an `R`.
-            for_each_target: |ptr, f| unsafe { ptr.deref::<R>() }.targets().iter().for_each(f),
-            edit_in_place: edit_targets_in_place::<R>,
-            dedup_in_place: dedup_targets_in_place::<R>,
-            single: points_to_one::<R>(),
-        }
-    }
-}
-
-impl core::fmt::Debug for RelationshipOps {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("RelationshipOps").finish_non_exhaustive()
-    }
-}
-
-/// Removes repeated targets of `source`'s `R` (the component `id`) in place, keeping the first of each.
-fn dedup_targets_in_place<R: Relationship>(
-    mut source: EntityMut<'_>,
-    id: ComponentId,
-    caller: MaybeLocation,
-) {
-    // SAFETY: Relationships are immutable so that their targets only change through relationship operations;
-    // this is one, and it is reported as replacing the relationship.
-    let Ok(relationship) = (unsafe { source.get_mut_assume_mutable_by_id(id) }) else {
-        return;
-    };
-    // SAFETY: `id` is the component `R`.
-    let mut relationship = unsafe { relationship.with_type::<R>() };
-    let targets = relationship.bypass_change_detection().targets_mut_risky();
-    let mut unique: SmallVec<[Entity; 8]> = SmallVec::new();
-    for target in targets.iter() {
-        if !unique.contains(&target) {
-            unique.push(target);
-        }
-    }
-    targets.clear();
-    targets.extend_from_iter(unique);
-    relationship.set_changed();
-    relationship.ticks.changed_by.assign(caller);
-}
-
-/// Removes, then adds, targets of `source`'s `R` (the component `id`) in place.
-fn edit_targets_in_place<R: Relationship>(
-    mut source: EntityMut<'_>,
-    id: ComponentId,
-    removes: &[Entity],
-    adds: &[Entity],
-    caller: MaybeLocation,
-) {
-    // SAFETY: Relationships are immutable so that their targets only change through relationship operations;
-    // this is one, and it is reported as replacing the relationship.
-    let Ok(relationship) = (unsafe { source.get_mut_assume_mutable_by_id(id) }) else {
-        return;
-    };
-    // SAFETY: `id` is the component `R`.
-    let mut relationship = unsafe { relationship.with_type::<R>() };
-    let targets = relationship.bypass_change_detection().targets_mut_risky();
-    for &target in removes {
-        targets.remove(target);
-    }
-    for &target in adds {
-        // Collections that allow duplicates must not list a target twice.
-        if !targets.iter().any(|existing| existing == target) {
-            targets.add(target);
-        }
-    }
-    relationship.set_changed();
-    relationship.ticks.changed_by.assign(caller);
 }
 
 /// Type-erased operations on the entities listed by a relationship component, used to keep both sides in sync.
@@ -934,6 +843,39 @@ pub struct RelationshipCollectionOps {
 }
 
 impl RelationshipCollectionOps {
+    /// Creates the operations for the targets of the [`Relationship`] `R`.
+    pub fn for_relationship<R: Relationship>() -> Self {
+        Self {
+            // SAFETY: callers pass a pointer to the component these operations are registered for, an `R`.
+            for_each: |ptr, f| unsafe { ptr.deref::<R>() }.targets().iter().for_each(f),
+            // SAFETY: as above.
+            len: |ptr| unsafe { ptr.deref::<R>() }.targets().len(),
+            add: |ptr, target| {
+                // SAFETY: as above.
+                let relationship = unsafe { ptr.deref_mut::<R>() };
+                relationship.targets_mut_risky().add(target);
+            },
+            remove: |ptr, target| {
+                // SAFETY: as above.
+                let relationship = unsafe { ptr.deref_mut::<R>() };
+                relationship.targets_mut_risky().remove(target);
+            },
+            clear: |ptr| {
+                // SAFETY: as above.
+                let relationship = unsafe { ptr.deref_mut::<R>() };
+                relationship.targets_mut_risky().clear();
+            },
+            from_entities: |targets, f| {
+                let mut collection = R::Targets::with_capacity(targets.len());
+                for &target in targets {
+                    collection.add(target);
+                }
+                OwningPtr::make(R::from_targets(collection), f);
+            },
+            single: points_to_one::<R>(),
+        }
+    }
+
     /// Creates the operations for the sources listed by the [`RelationshipTarget`] `T`.
     pub fn for_target<T: RelationshipTarget>() -> Self {
         Self {
@@ -1226,7 +1168,9 @@ impl<C> ComponentRelationshipAccessor<C> {
     where
         C: Relationship,
     {
-        Self::relationship_with(RelationshipTargetsAccess::Many(RelationshipOps::new::<C>()))
+        Self::relationship_with(RelationshipTargetsAccess::Many(
+            RelationshipCollectionOps::for_relationship::<C>(),
+        ))
     }
 
     fn relationship_with(targets: RelationshipTargetsAccess) -> Self

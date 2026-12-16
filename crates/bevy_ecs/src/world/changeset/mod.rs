@@ -362,8 +362,27 @@ impl Changeset {
             return;
         };
         let caller = self.caller;
-        self.edit(entity, Some(id), move |entity| {
-            (ops.dedup_in_place)(entity, id, caller);
+        self.edit(entity, Some(id), move |mut entity| {
+            // SAFETY: Relationships are immutable so that their targets only change through relationship
+            // operations; this is one, and it is reported as replacing the relationship.
+            let Ok(mut relationship) = (unsafe { entity.get_mut_assume_mutable_by_id(id) }) else {
+                return;
+            };
+            // SAFETY: `relationship` is the component `id`, which `ops` were registered for.
+            unsafe {
+                let mut unique: SmallVec<[Entity; 8]> = SmallVec::new();
+                (ops.for_each)(relationship.value.as_ref(), &mut |target| {
+                    if !unique.contains(&target) {
+                        unique.push(target);
+                    }
+                });
+                (ops.clear)(relationship.value.reborrow());
+                for target in unique {
+                    (ops.add)(relationship.value.reborrow(), target);
+                }
+            }
+            relationship.set_changed();
+            relationship.ticks.changed_by.assign(caller);
         });
     }
 
@@ -1355,7 +1374,29 @@ pub(super) fn write_edges(
             unsafe { *field = target };
         }
         RelationshipTargetsAccess::Many(ops) => {
-            (ops.edit_in_place)(entity, id, removes, adds, caller);
+            // SAFETY: As above.
+            let Ok(mut relationship) = (unsafe { entity.get_mut_assume_mutable_by_id(id) }) else {
+                return;
+            };
+            // SAFETY: `relationship` is the component `id`, which `ops` were registered for.
+            unsafe {
+                for &target in removes {
+                    (ops.remove)(relationship.value.reborrow(), target);
+                }
+                // Collections that allow duplicates must not list a target twice.
+                let mut present: SmallVec<[Entity; 8]> = SmallVec::new();
+                (ops.for_each)(relationship.value.as_ref(), &mut |target| {
+                    present.push(target);
+                });
+                for &target in adds {
+                    if !present.contains(&target) {
+                        present.push(target);
+                        (ops.add)(relationship.value.reborrow(), target);
+                    }
+                }
+            }
+            relationship.set_changed();
+            relationship.ticks.changed_by.assign(caller);
         }
     }
 }

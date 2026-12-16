@@ -1818,7 +1818,10 @@ mod tests {
     fn untyped_relationships_are_kept_in_sync() {
         use crate::{
             component::{ComponentDescriptor, ComponentId, StorageType},
-            relationship::{RelationshipAccessorInitializer, RelationshipCollectionOps},
+            relationship::{
+                RelationshipAccessorInitializer, RelationshipCollectionOps,
+                RelationshipTargetsAccess,
+            },
         };
         use bevy_platform::sync::Arc;
         use bevy_ptr::{OwningPtr, Ptr};
@@ -1879,12 +1882,34 @@ mod tests {
         };
 
         /// Registers an untyped relationship and its target, each finding the other by id.
+        /// The relationship stores one `Entity`, or with `many`, a `Vec<Entity>` described by `many`'s operations.
         fn register(
             world: &mut World,
             ops: RelationshipCollectionOps,
             layout: Layout,
             drop: unsafe fn(OwningPtr<'_>),
+            many: Option<RelationshipCollectionOps>,
         ) -> (ComponentId, ComponentId) {
+            let (targets, relationship_layout, relationship_drop, from): (
+                _,
+                _,
+                Option<unsafe fn(OwningPtr<'_>)>,
+                fn(Entity, &mut dyn FnMut(OwningPtr<'_>)),
+            ) = match many {
+                None => (
+                    RelationshipTargetsAccess::Single { offset: 0 },
+                    Layout::new::<Entity>(),
+                    None,
+                    |target, f| OwningPtr::make(target, f),
+                ),
+                Some(ops) => (
+                    RelationshipTargetsAccess::Many(ops),
+                    Layout::new::<Vec<Entity>>(),
+                    // SAFETY: the relationship is a `Vec<Entity>`.
+                    Some(|ptr| unsafe { ptr.drop_as::<Vec<Entity>>() }),
+                    |target, f| OwningPtr::make(vec![target], f),
+                ),
+            };
             let relationship_id = Arc::new(AtomicUsize::new(usize::MAX));
             let target_id = Arc::new(AtomicUsize::new(usize::MAX));
             let lookup = |id: &Arc<AtomicUsize>| {
@@ -1899,20 +1924,18 @@ mod tests {
                 ComponentDescriptor::new_with_layout(
                     "Relates",
                     StorageType::Table,
-                    Layout::new::<Entity>(),
-                    None,
+                    relationship_layout,
+                    relationship_drop,
                     true,
                     false,
                     crate::component::ComponentCloneBehavior::Ignore,
                     Some(RelationshipAccessorInitializer::Relationship {
-                        targets: crate::relationship::RelationshipTargetsAccess::Single {
-                            offset: 0,
-                        },
+                        targets,
                         linked_spawn: false,
                         allow_self_referential: false,
                         relationship_target_getter: lookup(&target_id),
                         register_counterpart: None,
-                        from: |target, f| OwningPtr::make(target, f),
+                        from,
                     }),
                 )
             });
@@ -1972,6 +1995,7 @@ mod tests {
             Layout::new::<Vec<Entity>>(),
             // SAFETY: the component is a `Vec<Entity>`.
             |ptr| unsafe { ptr.drop_as::<Vec<Entity>>() },
+            None,
         );
         let [t, u, s1, s2, s3] = core::array::from_fn(|_| world.spawn_empty().id());
 
@@ -2002,11 +2026,40 @@ mod tests {
             Layout::new::<Entity>(),
             // SAFETY: the component is an `Entity`.
             |ptr| unsafe { ptr.drop_as::<Entity>() },
+            None,
         );
         relate(&mut world, s1, holds, t);
         relate(&mut world, s2, holds, t);
         assert_eq!(sources(&world, t, held_by, &one), [s2]);
         assert_eq!(target_of(&world, s1, holds), None);
+
+        // A relationship to many entities, using the same operations on both sides.
+        let (likes, liked_by) = register(
+            &mut world,
+            list,
+            Layout::new::<Vec<Entity>>(),
+            // SAFETY: the component is a `Vec<Entity>`.
+            |ptr| unsafe { ptr.drop_as::<Vec<Entity>>() },
+            Some(list),
+        );
+        let targets_of = |world: &World, source: Entity| sources(world, source, likes, &list);
+        let [a, b, c, s] = core::array::from_fn(|_| world.spawn_empty().id());
+        // SAFETY: `likes` stores a `Vec<Entity>`.
+        OwningPtr::make(vec![a, b, a], |ptr| unsafe {
+            world.entity_mut(s).insert_by_id(likes, ptr);
+        });
+        assert_eq!(targets_of(&world, s), [a, b]);
+        assert_eq!(sources(&world, a, liked_by, &list), [s]);
+        // Listed by a new target, `s` gains an edge in place and keeps the others.
+        // SAFETY: `liked_by` stores a `Vec<Entity>`.
+        OwningPtr::make(vec![s], |ptr| unsafe {
+            world.entity_mut(c).insert_by_id(liked_by, ptr);
+        });
+        assert_eq!(targets_of(&world, s), [a, b, c]);
+        world.despawn(a);
+        assert_eq!(targets_of(&world, s), [b, c]);
+        world.despawn(s);
+        assert!(!world.entity(b).contains_id(liked_by));
     }
 
     mod many_to_many {
