@@ -251,6 +251,31 @@ impl World {
     ///
     /// Entities that do not exist are skipped.
     pub(crate) fn linked_subtree(&self, roots: &[Entity]) -> Vec<Entity> {
+        let has_linked_target = |entity: Entity| {
+            self.entities().get_spawned(entity).is_ok_and(|location| {
+                self.archetypes()[location.archetype_id]
+                    .components()
+                    .iter()
+                    .any(|&id| {
+                        self.components()
+                            .get_info(id)
+                            .and_then(|info| info.relationship_accessor())
+                            .is_some_and(|accessor| {
+                                matches!(accessor, RelationshipAccessor::RelationshipTarget { .. })
+                                    && accessor.linked_spawn()
+                            })
+                    })
+            })
+        };
+        // Common case: nothing is linked to the roots.
+        if roots.len() == 1 && !has_linked_target(roots[0]) {
+            return if self.entities().get_spawned(roots[0]).is_ok() {
+                Vec::from([roots[0]])
+            } else {
+                Vec::new()
+            };
+        }
+
         let mut visited = crate::entity::EntityHashSet::default();
         let mut subtree: Vec<Entity> = Vec::new();
         let spawned = |entity: Entity| self.entities().get_spawned(entity).is_ok();
@@ -295,8 +320,8 @@ fn plan_sources<T: RelationshipTarget>(
     world: &World,
     changes: &mut Changeset,
     target: Entity,
-    removes: &[Entity],
-    adds: &[Entity],
+    removes: Vec<Entity>,
+    adds: Vec<Entity>,
 ) -> Vec<Entity> {
     use crate::entity::EntityHashSet;
 
@@ -317,13 +342,12 @@ fn plan_sources<T: RelationshipTarget>(
         } else {
             // A target inserted directly may already list sources that only relate to it later.
             let mut unresolved = Vec::new();
-            for &source in adds {
+            for &source in &adds {
                 if world.unresolved_relationship_sources.contains(&source) {
                     unresolved.push(source);
                     changes.resolve_source(source);
                 }
             }
-            let (removes, adds) = (removes.to_vec(), adds.to_vec());
             changes.edit(target, None, move |mut entity| {
                 if let Some(mut relationship_target) = entity.get_mut::<T>() {
                     let collection = relationship_target.collection_mut_risky();
@@ -347,7 +371,7 @@ fn plan_sources<T: RelationshipTarget>(
     // Otherwise, simulate the edit so that collections with limited capacity
     // (like one-to-one relationships) evict exactly as they would if edited directly.
     let existing: Vec<Entity> = current.map(|t| t.iter().collect()).unwrap_or_default();
-    let removed: EntityHashSet = removes.iter().copied().collect();
+    let removed: EntityHashSet = removes.as_slice().iter().copied().collect();
 
     let mut sources = T::Collection::with_capacity(existing.len() + adds.len());
     sources.extend_from_iter(
@@ -358,7 +382,7 @@ fn plan_sources<T: RelationshipTarget>(
             .filter(|e| !removed.contains(e)),
     );
     let mut present: EntityHashSet = sources.iter().collect();
-    for &source in adds {
+    for &source in &adds {
         if present.insert(source) {
             sources.add(source);
         }
@@ -366,7 +390,7 @@ fn plan_sources<T: RelationshipTarget>(
 
     let kept: EntityHashSet = sources.iter().collect();
     let mut evicted: Vec<Entity> = Vec::new();
-    for &source in existing.as_slice().iter().chain(adds) {
+    for &source in existing.as_slice().iter().chain(&adds) {
         if !kept.contains(&source) && !removed.contains(&source) && !evicted.contains(&source) {
             evicted.push(source);
         }
@@ -628,7 +652,7 @@ pub struct RelationshipTargetOps {
     ///
     /// Returns the sources that must lose their relationship, such as sources evicted from a one-to-one relationship.
     pub(crate) plan_sources:
-        fn(&World, &mut Changeset, Entity, &[Entity], &[Entity]) -> Vec<Entity>,
+        fn(&World, &mut Changeset, Entity, Vec<Entity>, Vec<Entity>) -> Vec<Entity>,
     /// Relates each source to the target, inserting a new relationship component on it.
     pub(crate) attach_sources: fn(&World, &mut Changeset, Entity, &[Entity]),
     /// Edits a target whose new value is being inserted: removes and then adds sources.

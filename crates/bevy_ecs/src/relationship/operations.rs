@@ -110,7 +110,7 @@ impl World {
         }
         let kept: EntityHashSet = sources.iter().collect();
 
-        let mut changes = Changeset::new(caller);
+        let mut changes = Changeset::new_in(self, caller);
         let relationship = self.register_component::<R>();
         let relationship_target = self.register_component::<R::RelationshipTarget>();
         // Previous targets of sources that move to `target`, and the sources they lose.
@@ -271,7 +271,7 @@ impl World {
         let relationship = self.register_component::<R>();
         let relationship_target = self.register_component::<R::RelationshipTarget>();
         // Both sides are written here, so no further planning is needed.
-        let mut changes = Changeset::new(caller);
+        let mut changes = Changeset::new_in(self, caller);
         for &source in &moving {
             if kept.contains(&source) {
                 changes.edit(source, Some(relationship), move |mut entity| {

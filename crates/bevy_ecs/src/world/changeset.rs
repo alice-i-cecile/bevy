@@ -145,19 +145,47 @@ impl Changeset {
         self.entries.is_empty()
     }
 
+    /// Changesets touching more entities than this index them by entity.
+    const INDEXED_LEN: usize = 8;
+
+    /// Returns the index of `entity`'s changes, if any were recorded.
+    fn index_of(&self, entity: Entity) -> Option<usize> {
+        if self.entries.len() <= Self::INDEXED_LEN {
+            self.entries
+                .iter()
+                .position(|changes| changes.entity == entity)
+        } else {
+            self.indices.get(&entity).copied()
+        }
+    }
+
     fn entry(&mut self, entity: Entity) -> &mut EntityChanges {
-        let index = *self.indices.entry(entity).or_insert_with(|| {
-            self.entries.push(EntityChanges {
-                entity,
-                inserts: Vec::new(),
-                removes: Vec::new(),
-                edits: Vec::new(),
-                despawn: false,
-                spawned: false,
-                take: None,
-            });
-            self.entries.len() - 1
-        });
+        let index = match self.index_of(entity) {
+            Some(index) => index,
+            None => {
+                self.entries.push(EntityChanges {
+                    entity,
+                    inserts: Vec::new(),
+                    removes: Vec::new(),
+                    edits: Vec::new(),
+                    despawn: false,
+                    spawned: false,
+                    take: None,
+                });
+                let index = self.entries.len() - 1;
+                if self.entries.len() == Self::INDEXED_LEN + 1 {
+                    self.indices = self
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .map(|(index, changes)| (changes.entity, index))
+                        .collect();
+                } else if self.entries.len() > Self::INDEXED_LEN + 1 {
+                    self.indices.insert(entity, index);
+                }
+                index
+            }
+        };
         &mut self.entries[index]
     }
 
@@ -493,7 +521,7 @@ impl Changeset {
                             reject.push(listed_source);
                             continue;
                         }
-                        let staged = self.indices.get(&listed_source).and_then(|&index| {
+                        let staged = self.index_of(listed_source).and_then(|index| {
                             self.entries[index]
                                 .inserts
                                 .iter()
@@ -622,7 +650,7 @@ impl Changeset {
             }
         }
         for (source, relationship, target) in detached {
-            let replaced = self.indices.get(&source).is_some_and(|&index| {
+            let replaced = self.index_of(source).is_some_and(|index| {
                 let changes = &self.entries[index];
                 changes.inserts.iter().any(|value| value.id == relationship)
                     || changes
@@ -647,7 +675,7 @@ impl Changeset {
         }
         self.unresolved_sources.append(&mut unresolved);
         for ((target, relationship_target), mut delta) in deltas {
-            let target_removed = self.indices.get(&target).is_some_and(|&index| {
+            let target_removed = self.index_of(target).is_some_and(|index| {
                 let changes = &self.entries[index];
                 changes.despawn || changes.removes.contains(&relationship_target)
             });
@@ -675,8 +703,7 @@ impl Changeset {
                 }
                 continue;
             }
-            let evicted =
-                (delta.ops.plan_sources)(world, self, target, &delta.removes, &delta.adds);
+            let evicted = (delta.ops.plan_sources)(world, self, target, delta.removes, delta.adds);
             for source in evicted {
                 self.remove_by_id(source, delta.relationship);
             }
@@ -696,6 +723,26 @@ impl Changeset {
                 (inserted.ops.edit_inserted)(self, target, removes, Vec::new());
             }
         }
+    }
+
+    /// Creates an empty changeset, reusing the world's scratch space for pending values.
+    pub(crate) fn new_in(world: &mut World, caller: MaybeLocation) -> Self {
+        let mut changes = Self::new(caller);
+        changes.alloc = core::mem::take(world.changeset_scratch.get());
+        changes
+    }
+
+    /// Returns this changeset's scratch space to `world` for reuse.
+    ///
+    /// Every pending value must have been moved out or dropped.
+    fn recycle(&mut self, world: &mut World) {
+        debug_assert!(self
+            .entries
+            .iter()
+            .all(|changes| changes.inserts.is_empty()));
+        let mut alloc = core::mem::take(&mut self.alloc);
+        alloc.reset();
+        *world.changeset_scratch.get() = alloc;
     }
 
     /// Applies every recorded change as one operation.
@@ -732,6 +779,7 @@ impl Changeset {
         let plans = self.plan(world);
         self.trigger_before(world, &plans);
         let despawned = self.write(world, &plans);
+        self.recycle(world);
         self.trigger_after(world, &plans);
         Ok(despawned)
     }
@@ -840,43 +888,12 @@ impl Changeset {
     }
 
     fn trigger_before(&self, world: &mut World, plans: &[EntityPlan]) {
-        let mut discarded: Vec<Vec<ComponentId>> = Vec::with_capacity(plans.len());
-        let mut removed: Vec<Vec<ComponentId>> = Vec::with_capacity(plans.len());
-        for (changes, plan) in self.entries.iter().zip(plans) {
-            let old = &world.archetypes[plan.old];
-            if changes.spawned {
-                discarded.push(Vec::new());
-                removed.push(Vec::new());
-                continue;
-            }
-            if changes.despawn {
-                discarded.push(old.components().to_vec());
-                removed.push(old.components().to_vec());
-                continue;
-            }
-            let new = &world.archetypes[plan.new()];
-            let gone: Vec<ComponentId> = old
-                .components()
-                .iter()
-                .copied()
-                .filter(|&id| !new.contains(id))
-                .collect();
-            let mut replaced = gone.clone();
-            replaced.extend(
-                plan.touched
-                    .iter()
-                    .copied()
-                    .filter(|&id| old.contains(id) && new.contains(id)),
-            );
-            discarded.push(replaced);
-            removed.push(gone);
-        }
-
         let world = world.as_unsafe_world_cell();
         // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
         let archetypes = world.archetypes();
         // SAFETY: We hold no other references into the world.
         let mut deferred = unsafe { world.into_deferred() };
+        let mut ids: Vec<ComponentId> = Vec::new();
 
         for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.despawn {
@@ -886,15 +903,32 @@ impl Changeset {
                 }
             }
         }
-        for ((changes, plan), ids) in self.entries.iter().zip(plans).zip(&discarded) {
+        // Discarded: components removed, and components whose value is replaced.
+        for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.spawned {
                 continue;
             }
+            let old = &archetypes[plan.old];
             let new = (!changes.despawn).then(|| &archetypes[plan.new()]);
+            ids.clear();
+            match new {
+                None => ids.extend_from_slice(old.components()),
+                Some(new) => {
+                    ids.extend(old.components().iter().filter(|&&id| !new.contains(id)));
+                    ids.extend(
+                        plan.touched
+                            .iter()
+                            .filter(|&&id| old.contains(id) && new.contains(id)),
+                    );
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
             // SAFETY: All components come from archetypes in world.
             unsafe {
                 deferred.trigger_on_discard(
-                    &archetypes[plan.old],
+                    old,
                     new,
                     changes.entity,
                     &mut ids.as_slice(),
@@ -902,15 +936,27 @@ impl Changeset {
                 );
             }
         }
-        for ((changes, plan), ids) in self.entries.iter().zip(plans).zip(&removed) {
+        // Removed: components the entity no longer has.
+        for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.spawned {
                 continue;
             }
+            let old = &archetypes[plan.old];
             let new = (!changes.despawn).then(|| &archetypes[plan.new()]);
+            ids.clear();
+            match new {
+                None => ids.extend_from_slice(old.components()),
+                Some(new) => {
+                    ids.extend(old.components().iter().filter(|&&id| !new.contains(id)));
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
             // SAFETY: All components come from archetypes in world.
             unsafe {
                 deferred.trigger_on_remove(
-                    &archetypes[plan.old],
+                    old,
                     new,
                     changes.entity,
                     &mut ids.as_slice(),
@@ -999,74 +1045,58 @@ impl Changeset {
     }
 
     fn trigger_after(&self, world: &mut World, plans: &[EntityPlan]) {
-        let mut added: Vec<Vec<ComponentId>> = Vec::with_capacity(plans.len());
-        let mut inserted: Vec<Vec<ComponentId>> = Vec::with_capacity(plans.len());
-        for (changes, plan) in self.entries.iter().zip(plans) {
-            if changes.despawn {
-                added.push(Vec::new());
-                inserted.push(Vec::new());
-                continue;
-            }
-            let new = &world.archetypes[plan.new()];
-            if changes.spawned {
-                added.push(new.components().to_vec());
-                inserted.push(new.components().to_vec());
-                continue;
-            }
-            let old = &world.archetypes[plan.old];
-            let new_ids: Vec<ComponentId> = new
-                .components()
-                .iter()
-                .copied()
-                .filter(|&id| !old.contains(id))
-                .collect();
-            let mut written = new_ids.clone();
-            written.extend(
-                plan.touched
-                    .iter()
-                    .copied()
-                    .filter(|&id| old.contains(id) && new.contains(id)),
-            );
-            added.push(new_ids);
-            inserted.push(written);
-        }
-
         let world = world.as_unsafe_world_cell();
         // Hooks and observers can only access archetypes immutably through `DeferredWorld`.
         let archetypes = world.archetypes();
         // SAFETY: We hold no other references into the world.
         let mut deferred = unsafe { world.into_deferred() };
+        let mut ids: Vec<ComponentId> = Vec::new();
 
-        for ((changes, plan), ids) in self.entries.iter().zip(plans).zip(&added) {
+        // Added: components the entity did not have before.
+        for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.despawn {
                 continue;
             }
-            // SAFETY: All components come from archetypes in world.
             let old = (!changes.spawned).then(|| &archetypes[plan.old]);
+            let new = &archetypes[plan.new()];
+            ids.clear();
+            match old {
+                None => ids.extend_from_slice(new.components()),
+                Some(old) => ids.extend(new.components().iter().filter(|&&id| !old.contains(id))),
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            // SAFETY: All components come from archetypes in world.
             unsafe {
-                deferred.trigger_on_add(
-                    old,
-                    &archetypes[plan.new()],
-                    changes.entity,
-                    ids,
-                    self.caller,
-                );
+                deferred.trigger_on_add(old, new, changes.entity, &ids, self.caller);
             }
         }
-        for ((changes, plan), ids) in self.entries.iter().zip(plans).zip(&inserted) {
+        // Inserted: components added, and components whose value was replaced.
+        for (changes, plan) in self.entries.iter().zip(plans) {
             if changes.despawn {
                 continue;
             }
-            // SAFETY: All components come from archetypes in world.
             let old = (!changes.spawned).then(|| &archetypes[plan.old]);
+            let new = &archetypes[plan.new()];
+            ids.clear();
+            match old {
+                None => ids.extend_from_slice(new.components()),
+                Some(old) => {
+                    ids.extend(new.components().iter().filter(|&&id| !old.contains(id)));
+                    ids.extend(
+                        plan.touched
+                            .iter()
+                            .filter(|&&id| old.contains(id) && new.contains(id)),
+                    );
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            // SAFETY: All components come from archetypes in world.
             unsafe {
-                deferred.trigger_on_insert(
-                    old,
-                    &archetypes[plan.new()],
-                    changes.entity,
-                    ids,
-                    self.caller,
-                );
+                deferred.trigger_on_insert(old, new, changes.entity, &ids, self.caller);
             }
         }
     }

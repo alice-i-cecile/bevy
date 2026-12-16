@@ -1045,8 +1045,8 @@ impl<'w> EntityWorldMut<'w> {
         if bundle_info.has_relationships {
             let ids: Vec<ComponentId> = bundle_info.explicit_components().to_vec();
             let entity = self.entity;
+            let mut changes = Changeset::new_in(self.world, caller);
             let world: &World = self.world;
-            let mut changes = Changeset::new(caller);
             let (bundle, ()) = bundle.partial_move(|bundle| {
                 let mut ids = ids.iter();
                 // SAFETY:
@@ -1216,7 +1216,7 @@ impl<'w> EntityWorldMut<'w> {
         components: impl Iterator<Item = OwningPtr<'a>>,
         caller: MaybeLocation,
     ) {
-        let mut changes = Changeset::new(caller);
+        let mut changes = Changeset::new_in(self.world, caller);
         for (&id, component) in component_ids.iter().zip(components) {
             // SAFETY: forwarded from the caller.
             unsafe { changes.insert_by_id(self.world, self.entity, id, component) };
@@ -1335,7 +1335,7 @@ impl<'w> EntityWorldMut<'w> {
             }
             let taken = Rc::new(RefCell::new(None));
             let output = taken.clone();
-            let mut changes = Changeset::new(MaybeLocation::caller());
+            let mut changes = Changeset::new_in(self.world, MaybeLocation::caller());
             for &id in &ids {
                 changes.remove_by_id(entity, id);
             }
@@ -1393,7 +1393,7 @@ impl<'w> EntityWorldMut<'w> {
 
         let mut remover =
             // SAFETY: The archetype id must be valid since this entity is in it.
-            unsafe { BundleRemover::new::<T>(self.world, location.archetype_id, change_tick, true) }?;
+            unsafe { BundleRemover::new_with_id(self.world, location.archetype_id, bundle_id, change_tick, true) }?;
         // SAFETY:
         // - The passed location has the same archetype as the remover, since they came from the same location.
         // - `location` was obtained from a valid `Self`.
@@ -1494,7 +1494,7 @@ impl<'w> EntityWorldMut<'w> {
 
         let Some(mut remover) =
             // SAFETY: The archetype id must be valid since this entity is in it.
-            (unsafe { BundleRemover::new::<T>(self.world, location.archetype_id, change_tick, false) })
+            (unsafe { BundleRemover::new_with_id(self.world, location.archetype_id, bundle_id, change_tick, false) })
         else {
             return self;
         };
@@ -1875,7 +1875,7 @@ impl<'w> EntityWorldMut<'w> {
             .iter()
             .any(|&id| self.is_relationship(id));
         if has_relationships {
-            let mut changes = Changeset::new(caller);
+            let mut changes = Changeset::new_in(self.world, caller);
             for entity in self.world.linked_subtree(&[self.entity]) {
                 changes.despawn(entity);
             }

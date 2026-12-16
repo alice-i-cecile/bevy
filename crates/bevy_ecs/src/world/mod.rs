@@ -14,8 +14,8 @@ pub mod reflect;
 pub mod unsafe_world_cell;
 
 pub use crate::{
-    entity::EntityHashSet,
     change_detection::{Mut, Ref, CHECK_TICK_THRESHOLD},
+    entity::EntityHashSet,
     world::command_queue::CommandQueue,
 };
 pub use bevy_ecs_macros::FromWorld;
@@ -66,6 +66,7 @@ use crate::{
     },
 };
 use alloc::{collections::VecDeque, vec::Vec};
+use bevy_platform::cell::SyncCell;
 use bevy_platform::{
     cell::SyncUnsafeCell,
     sync::atomic::{AtomicU32, Ordering},
@@ -110,6 +111,8 @@ pub struct World {
     /// Entities listed by an inserted [`RelationshipTarget`](crate::relationship::RelationshipTarget)
     /// before they existed, which may already be listed when they relate themselves.
     pub(crate) unresolved_relationship_sources: EntityHashSet,
+    /// Scratch space reused by [`Changeset`]s for pending component values.
+    pub(crate) changeset_scratch: SyncCell<bumpalo::Bump>,
     pub(crate) change_tick: AtomicU32,
     pub(crate) last_change_tick: Tick,
     pub(crate) last_check_tick: Tick,
@@ -143,6 +146,7 @@ impl Default for World {
             observers: Observers::default(),
             removed_components: Default::default(),
             unresolved_relationship_sources: Default::default(),
+            changeset_scratch: SyncCell::new(bumpalo::Bump::new()),
             // Default value is `1`, and `last_change_tick`s default to `0`, such that changes
             // are detected on first system runs and for direct world queries.
             change_tick: AtomicU32::new(1),
@@ -1157,7 +1161,7 @@ impl World {
         });
 
         if has_relationships {
-            let mut changes = Changeset::new(caller);
+            let mut changes = Changeset::new_in(self, caller);
             changes.spawned(entity);
             changes.plan_relationships(self);
             // The entity was just spawned, and other entities are only planned if they exist.
@@ -2619,7 +2623,7 @@ impl World {
         let ids = unsafe { self.bundles.get_unchecked(bundle_id) }
             .explicit_components()
             .to_vec();
-        let mut changes = Changeset::new(caller);
+        let mut changes = Changeset::new_in(self, caller);
         let mut invalid = Vec::new();
         for (entity, bundle) in batch {
             if self.entities().get_spawned(entity).is_err() {

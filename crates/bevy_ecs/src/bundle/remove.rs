@@ -4,7 +4,7 @@ use core::ptr::NonNull;
 
 use crate::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
-    bundle::{Bundle, BundleId, BundleInfo},
+    bundle::{BundleId, BundleInfo},
     change_detection::{MaybeLocation, Tick},
     component::{ComponentId, Components, StorageType},
     entity::{Entity, EntityLocation},
@@ -28,27 +28,6 @@ pub(crate) struct BundleRemover<'w> {
 }
 
 impl<'w> BundleRemover<'w> {
-    /// Creates a new [`BundleRemover`], if such a remover would do anything.
-    ///
-    /// If `require_all` is true, the [`BundleRemover`] is only created if the entire bundle is present on the archetype.
-    ///
-    /// `change_tick` should be the current change tick of the executing system.
-    ///
-    /// # Safety
-    /// Caller must ensure that `archetype_id` is valid
-    #[inline]
-    pub(crate) unsafe fn new<T: Bundle>(
-        world: &'w mut World,
-        archetype_id: ArchetypeId,
-        change_tick: Tick,
-        require_all: bool,
-    ) -> Option<Self> {
-        let bundle_id = world.register_bundle_info::<T>();
-
-        // SAFETY: we initialized this bundle_id in `init_info`, and caller ensures archetype is valid.
-        unsafe { Self::new_with_id(world, archetype_id, bundle_id, change_tick, require_all) }
-    }
-
     /// Creates a new [`BundleRemover`], if such a remover would do anything.
     ///
     /// If `require_all` is true, the [`BundleRemover`] is only created if the entire bundle is present on the archetype.

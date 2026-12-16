@@ -256,7 +256,7 @@ impl<'w> EntityWorldMut<'w> {
         let sources = sources.iter().collect::<Vec<_>>();
         let caller = MaybeLocation::caller();
         self.world_scope(|world| {
-            let mut changes = Changeset::new(caller);
+            let mut changes = Changeset::new_in(world, caller);
             for entity in world.linked_subtree(&sources) {
                 changes.despawn(entity);
             }
