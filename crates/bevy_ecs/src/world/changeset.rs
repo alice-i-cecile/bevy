@@ -482,7 +482,8 @@ impl Changeset {
             _ => None,
         };
 
-        let mut edits: SmallVec<[(Entity, RelationshipTargetOps, bool); 4]> = SmallVec::new();
+        let mut edits: SmallVec<[(Entity, ComponentId, RelationshipTargetOps, bool); 4]> =
+            SmallVec::new();
         for value in &changes.inserts {
             match accessor(value.id) {
                 Some(&RelationshipAccessor::Relationship {
@@ -508,28 +509,28 @@ impl Changeset {
                     };
                     if target == entity
                         || world.entities().get_spawned(target).is_err()
-                        || !(ops.can_add_in_place)(world, target, entity)
+                        || !(ops.can_add_in_place)(world, target, relationship_target, entity)
                     {
                         return false;
                     }
                     if let Some(previous) = current {
-                        if !(ops.can_remove_in_place)(world, previous) {
+                        if !(ops.can_remove_in_place)(world, previous, relationship_target) {
                             return false;
                         }
-                        edits.push((previous, ops, false));
+                        edits.push((previous, relationship_target, ops, false));
                     }
-                    edits.push((target, ops, true));
+                    edits.push((target, relationship_target, ops, true));
                 }
                 Some(RelationshipAccessor::RelationshipTarget { .. }) => return false,
                 None => {}
             }
         }
-        for (target, ops, adding) in edits {
+        for (target, id, ops, adding) in edits {
             self.edit(target, None, move |target| {
                 if adding {
-                    (ops.add_in_place)(target, entity);
+                    (ops.add_in_place)(target, id, entity);
                 } else {
-                    (ops.remove_in_place)(target, entity);
+                    (ops.remove_in_place)(target, id, entity);
                 }
             });
         }

@@ -1565,10 +1565,18 @@ impl<'w> EntityWorldMut<'w> {
         let bundle_id = self.world.register_bundle_info::<T>();
         // SAFETY: `bundle_id` was just registered.
         let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
-        if bundle_info.has_relationships {
-            let ids = bundle_info.explicit_components().to_vec();
-            if self.remove_relationships(&ids, caller) {
-                return self;
+        let mut in_place = None;
+        if bundle_info.has_relationships && self.archetype().has_relationships() {
+            let archetype = self.archetype();
+            let present = bundle_info
+                .iter_explicit_components()
+                .filter(|&id| archetype.contains(id));
+            in_place = InPlaceEdits::plan(self.world, self.entity, present, false);
+            if in_place.is_none() {
+                let ids = bundle_info.explicit_components().to_vec();
+                if self.remove_relationships(&ids, caller) {
+                    return self;
+                }
             }
         }
         let change_tick = self.world.change_tick();
@@ -1593,6 +1601,10 @@ impl<'w> EntityWorldMut<'w> {
         .0;
 
         self.location = Some(new_location);
+        // Observers saw the targets still listing this entity; they stop listing it with the removal.
+        if let Some(edits) = in_place {
+            edits.apply(self.world);
+        }
         self.world.flush();
         self.update_location();
         self
@@ -1968,8 +1980,8 @@ impl<'w> EntityWorldMut<'w> {
                 self.location = None;
                 return;
             }
-            let subtree = self.world.linked_subtree(&[self.entity]);
-            let despawned = match SubtreeDespawn::plan(self.world, &subtree) {
+            let (subtree, members) = self.world.linked_subtree_with_members(&[self.entity]);
+            let despawned = match SubtreeDespawn::plan(self.world, &subtree, &members) {
                 // Common case: only in-place edits to targets outside the subtree.
                 Some(plan) => plan.apply(self.world, &subtree, caller),
                 None => {
