@@ -1,7 +1,8 @@
 use crate::{
     archetype::Archetype,
     bundle::{
-        Bundle, BundleFromComponents, BundleInserter, BundleRemover, DynamicBundle, InsertMode,
+        Bundle, BundleFromComponents, BundleId, BundleInserter, BundleRemover, DynamicBundle,
+        InsertMode,
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{Component, ComponentId, Components, Mutable, StorageType},
@@ -12,7 +13,13 @@ use crate::{
         has_conflicts, QueryAccessError, ReadOnlyQueryData, ReleaseStateQueryData,
         SingleEntityQueryData,
     },
-    relationship::RelationshipHookMode,
+    relationship::{
+        sync::{
+            relate_inserted, reset_bundle_values, take_bundle_values, target_of, BundleValues,
+            TargetChanges,
+        },
+        RelationshipHookMode,
+    },
     resource::{Resource, ResourceEntities},
     storage::{SparseSets, Table},
     system::EntityCommands,
@@ -30,7 +37,9 @@ use core::{
     any::TypeId,
     marker::PhantomData,
     mem::{DropGuard, MaybeUninit},
+    ptr::NonNull,
 };
+use smallvec::SmallVec;
 
 /// A mutable reference to a particular [`Entity`], and the entire world.
 ///
@@ -1084,10 +1093,27 @@ impl<'w> EntityWorldMut<'w> {
     ) -> &mut Self {
         let location = self.location();
         let change_tick = self.world.change_tick();
+        let bundle_id = self.world.register_bundle_info::<T>();
+        if self.syncs_relationships(bundle_id, &relationship_hook_mode) {
+            let (bundle, ()) = bundle.partial_move(|bundle| {
+                // SAFETY:
+                // - `bundle_id` is the bundle of `T`, and `bundle` is only used afterwards to apply its effect.
+                // - `insert_relating` takes ownership of every value.
+                unsafe {
+                    let values = take_bundle_values(self.world, bundle_id, bundle);
+                    self.insert_relating(bundle_id, values, mode, caller);
+                }
+            });
+            // SAFETY: This is called exactly once after `get_components`, on the same bundle.
+            unsafe { T::apply_effect(bundle, self) };
+            return self;
+        }
         // SAFETY:
+        // - `bundle_id` was just registered.
         // - `location.archetype_id` is part of a valid `EntityLocation`.
-        let mut bundle_inserter =
-            unsafe { BundleInserter::new::<T>(self.world, location.archetype_id, change_tick) };
+        let mut bundle_inserter = unsafe {
+            BundleInserter::new_with_id(self.world, location.archetype_id, bundle_id, change_tick)
+        };
         // SAFETY:
         // - `location` matches current entity and thus must currently exist in the source
         //   archetype for this inserter and its location within the archetype.
@@ -1114,6 +1140,231 @@ impl<'w> EntityWorldMut<'w> {
         // - `bundle` points to the same `B` that `BundleInsert::insert` was called on.
         unsafe { T::apply_effect(bundle, self) };
         self
+    }
+
+    /// Returns true if inserting the bundle `bundle_id` with `relationship_hook_mode` keeps relationships in sync natively.
+    fn syncs_relationships(
+        &self,
+        bundle_id: BundleId,
+        relationship_hook_mode: &RelationshipHookMode,
+    ) -> bool {
+        // SAFETY: Only called with registered bundles.
+        let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        matches!(relationship_hook_mode, RelationshipHookMode::Run)
+            && !bundle_info.relationships.is_empty()
+            && !bundle_info.has_relationship_targets
+            && !bundle_info.requires_relationships
+    }
+
+    /// Removes the components of the bundle `bundle_id` this entity has, as [`BundleRemover::write`] does,
+    /// keeping the other side of each removed relationship in sync.
+    ///
+    /// Returns `None`, removing nothing, if the entity has none of them, or lacks any of them when `require_all` is true.
+    ///
+    /// # Safety
+    /// `bundle_id` must be registered in this entity's world, and `pre_remove` must uphold the rules of [`BundleRemover::write`].
+    unsafe fn remove_bundle<T: 'static>(
+        &mut self,
+        bundle_id: BundleId,
+        require_all: bool,
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+        pre_remove: impl FnOnce(
+            &mut SparseSets,
+            Option<&mut Table>,
+            &Components,
+            &[ComponentId],
+        ) -> (bool, T),
+    ) -> Option<T> {
+        let location = self.location();
+        // SAFETY: The caller ensures `bundle_id` is registered.
+        let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        if matches!(relationship_hook_mode, RelationshipHookMode::Run)
+            && !bundle_info.relationships.is_empty()
+            && !bundle_info.has_relationship_targets
+            && self.world.archetypes[location.archetype_id].has_relationships()
+        {
+            // SAFETY: Forwarded from the caller.
+            return unsafe {
+                self.remove_relating(location, bundle_id, require_all, caller, pre_remove)
+            };
+        }
+        let change_tick = self.world.change_tick();
+        // SAFETY: The caller ensures `bundle_id` is registered, and the archetype is valid, since this entity is in it.
+        let mut remover = unsafe {
+            BundleRemover::new_with_id(
+                self.world,
+                location.archetype_id,
+                bundle_id,
+                change_tick,
+                require_all,
+            )
+        }?;
+        remover.relationship_hook_mode = relationship_hook_mode;
+        remover.trigger_before_remove(self.entity, caller);
+        // SAFETY:
+        // - `location` is this entity's current location, in the remover's archetype.
+        // - The caller upholds the rules of `pre_remove`.
+        let (new_location, result) = unsafe { remover.write(self.entity, location, pre_remove) };
+        self.location = Some(new_location);
+        self.world.flush();
+        self.update_location();
+        Some(result)
+    }
+
+    /// Removes the components of the bundle `bundle_id` this entity, at `location`, has, with the other side of
+    /// each removed relationship kept in sync. See [`Self::remove_bundle`].
+    ///
+    /// # Safety
+    /// As for [`Self::remove_bundle`].
+    #[inline(never)]
+    unsafe fn remove_relating<T: 'static>(
+        &mut self,
+        location: EntityLocation,
+        bundle_id: BundleId,
+        require_all: bool,
+        caller: MaybeLocation,
+        pre_remove: impl FnOnce(
+            &mut SparseSets,
+            Option<&mut Table>,
+            &Components,
+            &[ComponentId],
+        ) -> (bool, T),
+    ) -> Option<T> {
+        let entity = self.entity;
+        let world: &World = self.world;
+        // SAFETY: The caller ensures `bundle_id` is registered.
+        let bundle_info = unsafe { world.bundles.get_unchecked(bundle_id) };
+        let mut changes = TargetChanges::new(entity);
+        for &id in bundle_info.explicit_components() {
+            if let Some(value) = world.get_by_id(entity, id)
+                // SAFETY: `value` is the component `id`.
+                && let Some(previous) = unsafe { target_of(world, id, value) }
+            {
+                changes.relate(world, id, Some(previous), None);
+            }
+        }
+        let change_tick = self.world.change_tick();
+        // SAFETY: The caller ensures `bundle_id` is registered, and the archetype is valid, since this entity is in it.
+        let mut remover = unsafe {
+            BundleRemover::new_with_id(
+                self.world,
+                location.archetype_id,
+                bundle_id,
+                change_tick,
+                require_all,
+            )
+        }?;
+        remover.relationship_hook_mode = RelationshipHookMode::Skip;
+        remover.trigger_before_remove(entity, caller);
+        if !changes.is_in_place() {
+            changes.trigger_before(self.world, caller);
+            // SAFETY: As above; the entity has not moved since.
+            remover = unsafe {
+                BundleRemover::new_with_id(
+                    self.world,
+                    location.archetype_id,
+                    bundle_id,
+                    change_tick,
+                    require_all,
+                )
+            }?;
+            remover.relationship_hook_mode = RelationshipHookMode::Skip;
+        }
+        // SAFETY:
+        // - `location` is this entity's current location, in the remover's archetype.
+        // - The caller upholds the rules of `pre_remove`.
+        let (new_location, result) = unsafe { remover.write(entity, location, pre_remove) };
+        self.location = Some(new_location);
+        changes.write(self.world, caller);
+        self.world.flush();
+        self.update_location();
+        Some(result)
+    }
+
+    /// Inserts `values`, the explicit components of the bundle `bundle_id` in order, with the other side of each
+    /// relationship among them kept in sync.
+    ///
+    /// Relationships pointing to an entity that does not exist, or to this entity when not allowed, are dropped with a warning.
+    ///
+    /// # Safety
+    /// - `bundle_id` must be registered in this entity's world, and contribute no required relationship
+    ///   or relationship target component.
+    /// - Each value must point to a value of its component, stored as the given storage type, which this takes ownership of.
+    unsafe fn insert_relating(
+        &mut self,
+        bundle_id: BundleId,
+        mut values: BundleValues,
+        mode: InsertMode,
+        caller: MaybeLocation,
+    ) {
+        let location = self.location();
+        let entity = self.entity;
+        // SAFETY: Forwarded from the caller.
+        let (bundle_id, changes) = unsafe {
+            relate_inserted(
+                self.world,
+                entity,
+                bundle_id,
+                &mut values,
+                mode == InsertMode::Keep,
+                caller,
+            )
+        };
+        if values.is_empty() {
+            reset_bundle_values(self.world);
+            return;
+        }
+        let change_tick = self.world.change_tick();
+        let bundle = DynamicInsertBundle::new(
+            values
+                .into_iter()
+                // SAFETY: The caller ensures this owns each value.
+                .map(|(storage_type, value)| (storage_type, unsafe { OwningPtr::new(value) })),
+        );
+        move_as_ptr!(bundle);
+        // SAFETY: `bundle_id` is registered, and the archetype is valid, since this entity is in it.
+        let mut inserter = unsafe {
+            BundleInserter::new_with_id(self.world, location.archetype_id, bundle_id, change_tick)
+        };
+        inserter.trigger_before_insert(entity, mode, caller, RelationshipHookMode::Skip);
+        if changes.is_in_place() {
+            // SAFETY:
+            // - `location` is this entity's current location, in the inserter's archetype.
+            // - `bundle` holds a value of each of the bundle's explicit components, in order.
+            self.location = Some(unsafe { inserter.write(entity, location, bundle, mode, caller) });
+            // SAFETY: Editing collections in place makes no structural change.
+            changes.edit_in_place(unsafe { inserter.world_mut() });
+            inserter.trigger_after_insert(entity, mode, caller, RelationshipHookMode::Skip);
+        } else {
+            changes.trigger_before(self.world, caller);
+            // SAFETY: As above; the entity has not moved since.
+            let mut inserter = unsafe {
+                BundleInserter::new_with_id(
+                    self.world,
+                    location.archetype_id,
+                    bundle_id,
+                    change_tick,
+                )
+            };
+            // SAFETY: As above.
+            self.location = Some(unsafe { inserter.write(entity, location, bundle, mode, caller) });
+            let created = changes.write(self.world, caller);
+            // SAFETY: As above; this only triggers the insertion from `location`.
+            let inserter = unsafe {
+                BundleInserter::new_with_id(
+                    self.world,
+                    location.archetype_id,
+                    bundle_id,
+                    change_tick,
+                )
+            };
+            inserter.trigger_after_insert(entity, mode, caller, RelationshipHookMode::Skip);
+            TargetChanges::trigger_after(self.world, &created, caller);
+        }
+        reset_bundle_values(self.world);
+        self.world.flush();
+        self.update_location();
     }
 
     /// Inserts a dynamic [`Component`] into the entity.
@@ -1169,6 +1420,21 @@ impl<'w> EntityWorldMut<'w> {
         // SAFETY:
         // init done above via init_component_info
         let storage_type = unsafe { self.world.bundles.get_storage_unchecked(bundle_id) };
+        if self.syncs_relationships(bundle_id, &relationship_hook_insert_mode) {
+            // SAFETY: The caller ensures `component` is a value of the component, which this takes ownership of.
+            unsafe {
+                self.insert_relating(
+                    bundle_id,
+                    SmallVec::from_elem(
+                        (storage_type, NonNull::new_unchecked(component.as_ptr())),
+                        1,
+                    ),
+                    mode,
+                    caller,
+                );
+            }
+            return self;
+        }
 
         // SAFETY:
         // - bundle initialized above
@@ -1242,6 +1508,30 @@ impl<'w> EntityWorldMut<'w> {
             &self.world.components,
             component_ids,
         );
+        if self.syncs_relationships(bundle_id, &relationship_hook_insert_mode) {
+            // SAFETY: init done above via init_dynamic_info
+            let storage_types = unsafe { self.world.bundles.get_storages_unchecked(bundle_id) };
+            let values = storage_types
+                .iter()
+                .zip(iter_components)
+                .map(|(&storage_type, value)| {
+                    // SAFETY: An `OwningPtr` is never null.
+                    (storage_type, unsafe {
+                        NonNull::new_unchecked(value.as_ptr())
+                    })
+                })
+                .collect();
+            // SAFETY: The caller ensures each value is of its component, which this takes ownership of.
+            unsafe {
+                self.insert_relating(
+                    bundle_id,
+                    values,
+                    InsertMode::Replace,
+                    MaybeLocation::caller(),
+                );
+            }
+            return self;
+        }
 
         // SAFETY:
         // init done above via init_dynamic_info
@@ -1292,19 +1582,16 @@ impl<'w> EntityWorldMut<'w> {
     pub fn take<T: Bundle + BundleFromComponents>(&mut self) -> Option<T> {
         let location = self.location();
         let entity = self.entity;
-        let change_tick = self.world.change_tick();
-
-        let mut remover =
-            // SAFETY: The archetype id must be valid since this entity is in it.
-            unsafe { BundleRemover::new::<T>(self.world, location.archetype_id, change_tick, true) }?;
+        let bundle_id = self.world.register_bundle_info::<T>();
         // SAFETY:
-        // - The passed location has the same archetype as the remover, since they came from the same location.
-        // - `location` was obtained from a valid `Self`.
-        let (new_location, result) = unsafe {
-            remover.remove(
-                entity,
-                location,
+        // - `bundle_id` was just registered.
+        // - The closure takes ownership of every removed component.
+        unsafe {
+            self.remove_bundle(
+                bundle_id,
+                true,
                 MaybeLocation::caller(),
+                RelationshipHookMode::Run,
                 |sets, table, components, bundle_components| {
                     let mut bundle_components = bundle_components.iter().copied();
                     (
@@ -1330,12 +1617,7 @@ impl<'w> EntityWorldMut<'w> {
                     )
                 },
             )
-        };
-        self.location = Some(new_location);
-
-        self.world.flush();
-        self.update_location();
-        Some(result)
+        }
     }
 
     /// Removes any components in the [`Bundle`] from the entity.
@@ -1352,31 +1634,17 @@ impl<'w> EntityWorldMut<'w> {
 
     #[inline]
     pub(crate) fn remove_with_caller<T: Bundle>(&mut self, caller: MaybeLocation) -> &mut Self {
-        let location = self.location();
-        let change_tick = self.world.change_tick();
-
-        let Some(mut remover) =
-            // SAFETY: The archetype id must be valid since this entity is in it.
-            (unsafe { BundleRemover::new::<T>(self.world, location.archetype_id, change_tick, false) })
-        else {
-            return self;
-        };
-        // SAFETY:
-        // - The remover archetype came from the passed location and the removal can not fail.
-        // - `location` was obtained from a valid `Self`.
-        let new_location = unsafe {
-            remover.remove(
-                self.entity,
-                location,
+        let bundle_id = self.world.register_bundle_info::<T>();
+        // SAFETY: `bundle_id` is registered, and nothing is taken.
+        unsafe {
+            self.remove_bundle(
+                bundle_id,
+                false,
                 caller,
+                RelationshipHookMode::Run,
                 BundleRemover::empty_pre_remove,
-            )
+            );
         }
-        .0;
-
-        self.location = Some(new_location);
-        self.world.flush();
-        self.update_location();
         self
     }
 
@@ -1394,38 +1662,17 @@ impl<'w> EntityWorldMut<'w> {
         &mut self,
         caller: MaybeLocation,
     ) -> &mut Self {
-        let location = self.location();
         let bundle_id = self.world.register_contributed_bundle_info::<T>();
-        let change_tick = self.world.change_tick();
-
-        // SAFETY: We just created the bundle, and the archetype is valid, since we are in it.
-        let Some(mut remover) = (unsafe {
-            BundleRemover::new_with_id(
-                self.world,
-                location.archetype_id,
+        // SAFETY: `bundle_id` is registered, and nothing is taken.
+        unsafe {
+            self.remove_bundle(
                 bundle_id,
-                change_tick,
                 false,
-            )
-        }) else {
-            return self;
-        };
-        // SAFETY:
-        // - The remover archetype came from the passed location and the removal can not fail.
-        // - `location` was obtained from a valid `Self`.
-        let new_location = unsafe {
-            remover.remove(
-                self.entity,
-                location,
                 caller,
+                RelationshipHookMode::Run,
                 BundleRemover::empty_pre_remove,
-            )
+            );
         }
-        .0;
-
-        self.location = Some(new_location);
-        self.world.flush();
-        self.update_location();
         self
     }
 
@@ -1445,7 +1692,6 @@ impl<'w> EntityWorldMut<'w> {
     pub(crate) fn retain_with_caller<T: Bundle>(&mut self, caller: MaybeLocation) -> &mut Self {
         let old_location = self.location();
         let retained_bundle = self.world.register_bundle_info::<T>();
-        let change_tick = self.world.change_tick();
         let archetypes = &mut self.world.archetypes;
 
         // SAFETY: `retained_bundle` exists as we just registered it.
@@ -1463,34 +1709,16 @@ impl<'w> EntityWorldMut<'w> {
             to_remove,
         );
 
-        // SAFETY: We just created the bundle, and the archetype is valid, since we are in it.
-        let Some(mut remover) = (unsafe {
-            BundleRemover::new_with_id(
-                self.world,
-                old_location.archetype_id,
+        // SAFETY: `remove_bundle` is registered, and nothing is taken.
+        unsafe {
+            self.remove_bundle(
                 remove_bundle,
-                change_tick,
                 false,
-            )
-        }) else {
-            return self;
-        };
-        // SAFETY:
-        // - The remover archetype came from the passed location and the removal can not fail.
-        // - `old_location` was obtained from a valid `Self`.
-        let new_location = unsafe {
-            remover.remove(
-                self.entity,
-                old_location,
                 caller,
+                RelationshipHookMode::Run,
                 BundleRemover::empty_pre_remove,
-            )
+            );
         }
-        .0;
-
-        self.location = Some(new_location);
-        self.world.flush();
-        self.update_location();
         self
     }
 
@@ -1513,8 +1741,6 @@ impl<'w> EntityWorldMut<'w> {
         component_id: ComponentId,
         caller: MaybeLocation,
     ) -> &mut Self {
-        let location = self.location();
-        let change_tick = self.world.change_tick();
         let components = &mut self.world.components;
 
         let bundle_id = self.world.bundles.init_component_info(
@@ -1523,34 +1749,16 @@ impl<'w> EntityWorldMut<'w> {
             component_id,
         );
 
-        // SAFETY: We just created the bundle, and the archetype is valid, since we are in it.
-        let Some(mut remover) = (unsafe {
-            BundleRemover::new_with_id(
-                self.world,
-                location.archetype_id,
+        // SAFETY: `bundle_id` is registered, and nothing is taken.
+        unsafe {
+            self.remove_bundle(
                 bundle_id,
-                change_tick,
                 false,
-            )
-        }) else {
-            return self;
-        };
-        // SAFETY:
-        // - The remover archetype came from the passed location and the removal can not fail.
-        // - `location` was obtained from a valid `Self`.
-        let new_location = unsafe {
-            remover.remove(
-                self.entity,
-                location,
                 caller,
+                RelationshipHookMode::Run,
                 BundleRemover::empty_pre_remove,
-            )
+            );
         }
-        .0;
-
-        self.location = Some(new_location);
-        self.world.flush();
-        self.update_location();
         self
     }
 
@@ -1585,8 +1793,6 @@ impl<'w> EntityWorldMut<'w> {
             &[ComponentId],
         ) -> (bool, T),
     ) -> &mut Self {
-        let location = self.location();
-        let change_tick = self.world.change_tick();
         let components = &mut self.world.components;
 
         let bundle_id = self.world.bundles.init_dynamic_info(
@@ -1595,27 +1801,10 @@ impl<'w> EntityWorldMut<'w> {
             component_ids,
         );
 
-        // SAFETY: We just created the bundle, and the archetype is valid, since we are in it.
-        let Some(mut remover) = (unsafe {
-            BundleRemover::new_with_id(
-                self.world,
-                location.archetype_id,
-                bundle_id,
-                change_tick,
-                false,
-            )
-        }) else {
-            return self;
-        };
-        remover.relationship_hook_mode = relationship_hook_mode;
-        // SAFETY:
-        // - The remover archetype came from the passed location and the removal can not fail.
-        // - `location` was obtained from a valid `Self`.
-        let new_location = unsafe { remover.remove(self.entity, location, caller, pre_remove) }.0;
-
-        self.location = Some(new_location);
-        self.world.flush();
-        self.update_location();
+        // SAFETY: `bundle_id` was just registered, and the caller upholds the rules of `pre_remove`.
+        unsafe {
+            self.remove_bundle(bundle_id, false, caller, relationship_hook_mode, pre_remove);
+        }
         self
     }
 
@@ -1631,9 +1820,6 @@ impl<'w> EntityWorldMut<'w> {
 
     #[inline]
     pub(crate) fn clear_with_caller(&mut self, caller: MaybeLocation) -> &mut Self {
-        let location = self.location();
-        let change_tick = self.world.change_tick();
-
         // PERF: this should not be necessary
         let component_ids: Vec<ComponentId> = self.archetype().components().to_vec();
         let components = &mut self.world.components;
@@ -1644,34 +1830,16 @@ impl<'w> EntityWorldMut<'w> {
             component_ids.as_slice(),
         );
 
-        // SAFETY: We just created the bundle, and the archetype is valid, since we are in it.
-        let Some(mut remover) = (unsafe {
-            BundleRemover::new_with_id(
-                self.world,
-                location.archetype_id,
+        // SAFETY: `bundle_id` is registered, and nothing is taken.
+        unsafe {
+            self.remove_bundle(
                 bundle_id,
-                change_tick,
                 false,
-            )
-        }) else {
-            return self;
-        };
-        // SAFETY:
-        // - The remover archetype came from the passed location and the removal can not fail.
-        // - `location` was obtained from a valid `Self`.
-        let new_location = unsafe {
-            remover.remove(
-                self.entity,
-                location,
                 caller,
+                RelationshipHookMode::Run,
                 BundleRemover::empty_pre_remove,
-            )
+            );
         }
-        .0;
-
-        self.location = Some(new_location);
-        self.world.flush();
-        self.update_location();
         self
     }
 
@@ -1714,15 +1882,49 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     pub(crate) fn despawn_no_free_no_flush_with_caller(&mut self, caller: MaybeLocation) {
-        self.trigger_before_despawn(caller);
+        let Some(location) = self.location else {
+            return;
+        };
+        let archetype = &self.world.archetypes[location.archetype_id];
+        if archetype.has_relationships() && !archetype.has_relationship_targets() {
+            self.despawn_relating(location, caller);
+        } else {
+            self.trigger_before_despawn(caller, RelationshipHookMode::Run);
+            self.despawn_no_free_no_flush_untriggered(caller);
+        }
+    }
+
+    /// Despawns this entity, at `location`, which has relationships but no relationship targets,
+    /// with each of its targets ceasing to list it.
+    #[inline(never)]
+    fn despawn_relating(&mut self, location: EntityLocation, caller: MaybeLocation) {
+        let world: &World = self.world;
+        let archetype = &world.archetypes[location.archetype_id];
+        let mut changes = TargetChanges::new(self.entity);
+        for &id in archetype.components() {
+            if let Some(value) = world.get_by_id(self.entity, id)
+                // SAFETY: `value` is the component `id`.
+                && let Some(previous) = unsafe { target_of(world, id, value) }
+            {
+                changes.relate(world, id, Some(previous), None);
+            }
+        }
+        self.trigger_before_despawn(caller, RelationshipHookMode::Skip);
+        changes.trigger_before(self.world, caller);
         self.despawn_no_free_no_flush_untriggered(caller);
+        changes.write(self.world, caller);
     }
 
     /// Triggers [`Despawn`](crate::lifecycle::Despawn), [`Discard`](crate::lifecycle::Discard)
     /// and [`Remove`](crate::lifecycle::Remove) for every component on this entity.
     ///
     /// Must be called before [`Self::despawn_no_free_no_flush_untriggered`] when the world should observe the despawn.
-    pub(crate) fn trigger_before_despawn(&mut self, caller: MaybeLocation) {
+    #[inline]
+    pub(crate) fn trigger_before_despawn(
+        &mut self,
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+    ) {
         let Some(location) = self.location else {
             return;
         };
@@ -1744,7 +1946,7 @@ impl<'w> EntityWorldMut<'w> {
                 self.entity,
                 &mut archetype.components(),
                 caller,
-                RelationshipHookMode::Run,
+                relationship_hook_mode,
             );
             deferred_world.trigger_on_remove(
                 archetype,
@@ -1757,6 +1959,7 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     /// Despawns this entity without running any lifecycle hooks or observers, and without freeing it.
+    #[inline]
     pub(crate) fn despawn_no_free_no_flush_untriggered(&mut self, caller: MaybeLocation) {
         let Some(location) = self.location else {
             // If there is no location, we are already despawned
@@ -2396,6 +2599,32 @@ impl<'a> From<&'a mut EntityWorldMut<'_>> for FilteredEntityMut<'a, 'static> {
     }
 }
 
+/// A bundle of type-erased component values, each with its storage type, in the order of a [`BundleInfo`](crate::bundle::BundleInfo)'s explicit components.
+pub(crate) struct DynamicInsertBundle<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> {
+    components: I,
+}
+
+impl<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> DynamicInsertBundle<'a, I> {
+    /// Creates a bundle of the given values.
+    pub(crate) fn new(components: I) -> Self {
+        Self { components }
+    }
+}
+
+impl<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> DynamicBundle
+    for DynamicInsertBundle<'a, I>
+{
+    type Effect = ();
+    unsafe fn get_components(
+        mut ptr: MovingPtr<'_, Self>,
+        func: &mut impl FnMut(StorageType, OwningPtr<'_>),
+    ) {
+        (&mut ptr.components).for_each(|(t, ptr)| func(t, ptr));
+    }
+
+    unsafe fn apply_effect(_ptr: MovingPtr<'_, MaybeUninit<Self>>, _entity: &mut EntityWorldMut) {}
+}
+
 /// Inserts a dynamic [`Bundle`] into the entity.
 ///
 /// # Safety
@@ -2417,31 +2646,7 @@ unsafe fn insert_dynamic_bundle<
     caller: MaybeLocation,
     relationship_hook_insert_mode: RelationshipHookMode,
 ) -> EntityLocation {
-    struct DynamicInsertBundle<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> {
-        components: I,
-    }
-
-    impl<'a, I: Iterator<Item = (StorageType, OwningPtr<'a>)>> DynamicBundle
-        for DynamicInsertBundle<'a, I>
-    {
-        type Effect = ();
-        unsafe fn get_components(
-            mut ptr: MovingPtr<'_, Self>,
-            func: &mut impl FnMut(StorageType, OwningPtr<'_>),
-        ) {
-            (&mut ptr.components).for_each(|(t, ptr)| func(t, ptr));
-        }
-
-        unsafe fn apply_effect(
-            _ptr: MovingPtr<'_, MaybeUninit<Self>>,
-            _entity: &mut EntityWorldMut,
-        ) {
-        }
-    }
-
-    let bundle = DynamicInsertBundle {
-        components: storage_types.zip(components),
-    };
+    let bundle = DynamicInsertBundle::new(storage_types.zip(components));
 
     move_as_ptr!(bundle);
 

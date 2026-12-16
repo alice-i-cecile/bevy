@@ -144,7 +144,6 @@ struct Owner(Entity);
 struct Marker;
 
 #[test]
-#[ignore = "hooks add the source to its target through commands, after observers run"]
 fn spawn() {
     let (mut world, log) = watched_world();
     let parent = world.spawn_empty().id();
@@ -154,7 +153,6 @@ fn spawn() {
 }
 
 #[test]
-#[ignore = "hooks add the source to its target through commands, after observers run"]
 fn insert_and_reparent() {
     let (mut world, log) = watched_world();
     let [a, b] = core::array::from_fn(|_| world.spawn_empty().id());
@@ -169,7 +167,6 @@ fn insert_and_reparent() {
 }
 
 #[test]
-#[ignore = "hooks remove the emptied target through commands, then add it back"]
 fn reinserting_the_same_target_changes_nothing_else() {
     let (mut world, log) = watched_world();
     let parent = world.spawn_empty().id();
@@ -187,7 +184,6 @@ fn reinserting_the_same_target_changes_nothing_else() {
 }
 
 #[test]
-#[ignore = "hooks remove the emptied target through commands, after observers run"]
 fn remove() {
     let (mut world, log) = watched_world();
     let parent = world.spawn_empty().id();
@@ -203,7 +199,6 @@ fn remove() {
 }
 
 #[test]
-#[ignore = "hooks remove the emptied target through commands, after observers run"]
 fn despawn_source() {
     let (mut world, log) = watched_world();
     let parent = world.spawn_empty().id();
@@ -265,7 +260,6 @@ fn inserting_a_target_sets_its_sources() {
 }
 
 #[test]
-#[ignore = "invalid relationships are added, then removed through commands"]
 fn invalid_relationships_are_never_added() {
     let (mut world, log) = watched_world();
     let dead = world.spawn_empty().id();
@@ -281,7 +275,6 @@ fn invalid_relationships_are_never_added() {
 }
 
 #[test]
-#[ignore = "hooks evict the previous source through commands, after observers run"]
 fn one_to_one_evicts() {
     let (mut world, log) = watched_world();
     let owner = world.spawn_empty().id();

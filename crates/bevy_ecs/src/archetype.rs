@@ -717,6 +717,19 @@ impl Archetype {
         self.flags().contains(ArchetypeFlags::ON_DESPAWN_HOOK)
     }
 
+    /// Returns true if any component in this archetype is part of a relationship, on either side.
+    #[inline]
+    pub(crate) fn has_relationships(&self) -> bool {
+        self.flags()
+            .intersects(ArchetypeFlags::RELATIONSHIP | ArchetypeFlags::RELATIONSHIP_TARGET)
+    }
+
+    /// Returns true if any component in this archetype is a [`RelationshipTarget`](crate::relationship::RelationshipTarget).
+    #[inline]
+    pub(crate) fn has_relationship_targets(&self) -> bool {
+        self.flags().contains(ArchetypeFlags::RELATIONSHIP_TARGET)
+    }
+
     /// Returns true if any of the components in this archetype have at least one [`Add`] observer
     ///
     /// [`Add`]: crate::lifecycle::Add

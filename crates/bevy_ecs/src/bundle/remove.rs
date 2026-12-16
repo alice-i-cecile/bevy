@@ -4,7 +4,7 @@ use core::ptr::NonNull;
 
 use crate::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
-    bundle::{Bundle, BundleId, BundleInfo},
+    bundle::{BundleId, BundleInfo},
     change_detection::{MaybeLocation, Tick},
     component::{ComponentId, Components, StorageType},
     entity::{Entity, EntityLocation},
@@ -30,27 +30,6 @@ pub(crate) struct BundleRemover<'w> {
 }
 
 impl<'w> BundleRemover<'w> {
-    /// Creates a new [`BundleRemover`], if such a remover would do anything.
-    ///
-    /// If `require_all` is true, the [`BundleRemover`] is only created if the entire bundle is present on the archetype.
-    ///
-    /// `change_tick` should be the current change tick of the executing system.
-    ///
-    /// # Safety
-    /// Caller must ensure that `archetype_id` is valid
-    #[inline]
-    pub(crate) unsafe fn new<T: Bundle>(
-        world: &'w mut World,
-        archetype_id: ArchetypeId,
-        change_tick: Tick,
-        require_all: bool,
-    ) -> Option<Self> {
-        let bundle_id = world.register_bundle_info::<T>();
-
-        // SAFETY: we initialized this bundle_id in `init_info`, and caller ensures archetype is valid.
-        unsafe { Self::new_with_id(world, archetype_id, bundle_id, change_tick, require_all) }
-    }
-
     /// Creates a new [`BundleRemover`], if such a remover would do anything.
     ///
     /// If `require_all` is true, the [`BundleRemover`] is only created if the entire bundle is present on the archetype.
@@ -127,7 +106,7 @@ impl<'w> BundleRemover<'w> {
         Some(remover)
     }
 
-    /// This can be passed to [`remove`](Self::remove) as the `pre_remove` function if you don't want to do anything before removing.
+    /// This can be passed to [`write`](Self::write) as the `pre_remove` function if you don't want to do anything before removing.
     pub fn empty_pre_remove(
         _: &mut SparseSets,
         _: Option<&mut Table>,
@@ -135,31 +114,6 @@ impl<'w> BundleRemover<'w> {
         _: &[ComponentId],
     ) -> (bool, ()) {
         (true, ())
-    }
-
-    /// Performs the removal, running all lifecycle hooks and observers.
-    ///
-    /// `pre_remove` should return a bool for if the components still need to be dropped.
-    ///
-    /// # Safety
-    /// - `location` must have the same archetype as the remover.
-    /// - `location` must be valid for the given `Entity`.
-    #[inline]
-    pub(crate) unsafe fn remove<T: 'static>(
-        &mut self,
-        entity: Entity,
-        location: EntityLocation,
-        caller: MaybeLocation,
-        pre_remove: impl FnOnce(
-            &mut SparseSets,
-            Option<&mut Table>,
-            &Components,
-            &[ComponentId],
-        ) -> (bool, T),
-    ) -> (EntityLocation, T) {
-        self.trigger_before_remove(entity, caller);
-        // SAFETY: preconditions forwarded from the caller
-        unsafe { self.write(entity, location, pre_remove) }
     }
 
     /// Triggers [`Discard`](crate::lifecycle::Discard) and [`Remove`](crate::lifecycle::Remove)
@@ -200,7 +154,9 @@ impl<'w> BundleRemover<'w> {
     /// without running any lifecycle hooks or observers.
     ///
     /// # Safety
-    /// Same as [`Self::remove`].
+    /// - `location` must have the same archetype as the remover.
+    /// - `location` must be valid for the given `Entity`.
+    /// - `pre_remove` returns whether the removed components still need to be dropped, and takes ownership of them if not.
     #[inline]
     pub(crate) unsafe fn write<T: 'static>(
         &mut self,

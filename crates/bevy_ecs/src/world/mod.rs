@@ -18,6 +18,7 @@ pub use crate::{
 };
 pub use bevy_ecs_macros::FromWorld;
 pub use deferred_world::DeferredWorld;
+pub(crate) use entity_access::DynamicInsertBundle;
 pub use entity_access::{
     ComponentEntry, DynamicComponentFetch, EntityMut, EntityMutExcept, EntityRef, EntityRefExcept,
     EntityWorldMut, FilteredEntityMut, FilteredEntityRef, OccupiedComponentEntry,
@@ -41,7 +42,9 @@ use crate::{
         ComponentsQueuedRegistrator, ComponentsRegistrator, Mutable, RequiredComponents,
         RequiredComponentsError,
     },
-    entity::{Entities, Entity, EntityAllocator, EntityNotSpawnedError, SpawnError},
+    entity::{
+        Entities, Entity, EntityAllocator, EntityLocation, EntityNotSpawnedError, SpawnError,
+    },
     entity_disabling::DefaultQueryFilters,
     error::{ErrorHandler, FallbackErrorHandler},
     lifecycle::{
@@ -51,7 +54,13 @@ use crate::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     observer::Observers,
     query::{QueryData, QueryFilter, QueryState},
-    relationship::{is_relationship, warn_relationship_mutation_refused, RelationshipHookMode},
+    relationship::{
+        is_relationship,
+        sync::{
+            relate_inserted, reset_bundle_values, take_bundle_values, BundleValues, TargetChanges,
+        },
+        warn_relationship_mutation_refused, RelationshipHookMode,
+    },
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},
     schedule::{Schedule, ScheduleLabel, Schedules},
     storage::{NonSendData, Storages, TableId},
@@ -65,11 +74,12 @@ use crate::{
 };
 use alloc::{collections::VecDeque, vec::Vec};
 use bevy_platform::{
-    cell::SyncUnsafeCell,
+    cell::{SyncCell, SyncUnsafeCell},
     sync::atomic::{AtomicU32, Ordering},
 };
 use bevy_ptr::{move_as_ptr, MovingPtr, OwningPtr, Ptr};
 use bevy_utils::prelude::DebugName;
+use bumpalo::Bump;
 use core::{any::TypeId, fmt, mem::DropGuard};
 use log::warn;
 use unsafe_world_cell::{UnsafeEntityCell, UnsafeWorldCell};
@@ -122,6 +132,8 @@ pub struct World {
     /// This must not be exposed as a `&mut` to untrusted code,
     /// as calling `apply()` on it could execute commands before [`Self::command_queue_start`].
     command_queue: SyncUnsafeCell<CommandQueue>,
+    /// Holds the values of a bundle while inserting or spawning it keeps its relationships in sync.
+    pub(crate) bundle_values: SyncCell<Bump>,
 }
 
 impl Default for World {
@@ -137,6 +149,7 @@ impl Default for World {
             bundles: Default::default(),
             observers: Observers::default(),
             removed_components: Default::default(),
+            bundle_values: SyncCell::new(Bump::new()),
             // Default value is `1`, and `last_change_tick`s default to `0`, such that changes
             // are detected on first system runs and for direct world queries.
             change_tick: AtomicU32::new(1),
@@ -1134,17 +1147,37 @@ impl World {
         caller: MaybeLocation,
     ) -> EntityWorldMut<'_> {
         let change_tick = self.change_tick();
-        let mut bundle_spawner = BundleSpawner::new::<B>(self, change_tick);
-        let (bundle, entity_location) = bundle.partial_move(|bundle| {
-            // SAFETY:
-            // - `B` matches `bundle_spawner`'s type
-            // -  `entity` is allocated but non-existent
-            // - `B::Effect` is unconstrained, and `B::apply_effect` is called exactly once on the bundle after this call.
-            // - This function ensures that the value pointed to by `bundle` must not be accessed for anything afterwards by consuming
-            //   the `MovingPtr`. The value is otherwise only used to call `apply_effect` within this function, and the safety invariants
-            //   of `DynamicBundle` ensure that only the elements that have not been moved out of by this call are accessed.
-            unsafe { bundle_spawner.spawn_at::<B>(entity, bundle, caller) }
-        });
+        let bundle_id = self.register_bundle_info::<B>();
+        // SAFETY: `bundle_id` was just registered.
+        let bundle_info = unsafe { self.bundles.get_unchecked(bundle_id) };
+        let (bundle, entity_location) = if !bundle_info.relationships.is_empty()
+            && !bundle_info.has_relationship_targets
+            && !bundle_info.requires_relationships
+        {
+            bundle.partial_move(|bundle| {
+                // SAFETY:
+                // - `bundle_id` is the bundle of `B`, and `bundle` is only used afterwards to apply its effect.
+                // - `entity` is allocated but non-existent, and `spawn_relating` takes ownership of every value.
+                unsafe {
+                    let values = take_bundle_values(self, bundle_id, bundle);
+                    self.spawn_relating(entity, bundle_id, values, caller)
+                }
+            })
+        } else {
+            // SAFETY: `bundle_id` was just registered.
+            let mut bundle_spawner =
+                unsafe { BundleSpawner::new_with_id(self, bundle_id, change_tick) };
+            bundle.partial_move(|bundle| {
+                // SAFETY:
+                // - `B` matches `bundle_spawner`'s type
+                // -  `entity` is allocated but non-existent
+                // - `B::Effect` is unconstrained, and `B::apply_effect` is called exactly once on the bundle after this call.
+                // - This function ensures that the value pointed to by `bundle` must not be accessed for anything afterwards by consuming
+                //   the `MovingPtr`. The value is otherwise only used to call `apply_effect` within this function, and the safety invariants
+                //   of `DynamicBundle` ensure that only the elements that have not been moved out of by this call are accessed.
+                unsafe { bundle_spawner.spawn_at::<B>(entity, bundle, caller) }
+            })
+        };
 
         let mut entity_location = Some(entity_location);
 
@@ -1161,6 +1194,61 @@ impl World {
         // - `bundle` had it's `get_components` function called exactly once inside `spawn_non_existent`.
         unsafe { B::apply_effect(bundle, &mut entity) };
         entity
+    }
+
+    /// Spawns `entity` with `values`, the explicit components of the bundle `bundle_id` in order, with the other side
+    /// of each relationship among them kept in sync.
+    ///
+    /// Relationships pointing to an entity that does not exist, or to `entity` when not allowed, are dropped with a warning.
+    ///
+    /// # Safety
+    /// - `entity` must be allocated but not spawned.
+    /// - `bundle_id` must be registered, and contribute no required relationship or relationship target component.
+    /// - Each value must point to a value of its component, stored as the given storage type, which this takes ownership of.
+    unsafe fn spawn_relating(
+        &mut self,
+        entity: Entity,
+        bundle_id: BundleId,
+        mut values: BundleValues,
+        caller: MaybeLocation,
+    ) -> EntityLocation {
+        // SAFETY: Forwarded from the caller.
+        let (bundle_id, changes) =
+            unsafe { relate_inserted(self, entity, bundle_id, &mut values, false, caller) };
+        let bundle = DynamicInsertBundle::new(
+            values
+                .into_iter()
+                // SAFETY: The caller ensures this owns each value.
+                .map(|(storage_type, value)| (storage_type, unsafe { OwningPtr::new(value) })),
+        );
+        move_as_ptr!(bundle);
+        let change_tick = self.change_tick();
+        if changes.is_in_place() {
+            // SAFETY: `bundle_id` is registered.
+            let mut spawner = unsafe { BundleSpawner::new_with_id(self, bundle_id, change_tick) };
+            // SAFETY:
+            // - `entity` is allocated but not spawned.
+            // - `bundle` holds a value of each of the bundle's explicit components, in order.
+            let location = unsafe { spawner.write(entity, bundle, caller) };
+            // SAFETY: Editing collections in place makes no structural change.
+            changes.edit_in_place(unsafe { spawner.world_mut() });
+            spawner.trigger_after_spawn(entity, caller, RelationshipHookMode::Skip);
+            reset_bundle_values(self);
+            return location;
+        }
+        changes.trigger_before(self, caller);
+        // SAFETY: As above.
+        let mut spawner = unsafe { BundleSpawner::new_with_id(self, bundle_id, change_tick) };
+        // SAFETY: As above.
+        unsafe { spawner.write(entity, bundle, caller) };
+        let created = changes.write(self, caller);
+        // SAFETY: As above; this only triggers the spawn.
+        let spawner = unsafe { BundleSpawner::new_with_id(self, bundle_id, change_tick) };
+        spawner.trigger_after_spawn(entity, caller, RelationshipHookMode::Skip);
+        TargetChanges::trigger_after(self, &created, caller);
+        reset_bundle_values(self);
+        // Other entities' changes may have moved this one.
+        self.entities.get_spawned(entity).unwrap()
     }
 
     /// A faster version of [`spawn_at`](Self::spawn_at) for the empty bundle.

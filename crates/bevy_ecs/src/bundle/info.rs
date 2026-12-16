@@ -16,6 +16,7 @@ use crate::{
         ComponentId, Components, ComponentsRegistrator, RequiredComponentConstructor, StorageType,
     },
     entity::Entity,
+    relationship::RelationshipAccessor,
     storage::{SparseSetIndex, SparseSets, Storages, Table, TableRow},
 };
 
@@ -74,6 +75,13 @@ pub struct BundleInfo {
 
     /// The list of constructors for all required components indirectly contributed by this bundle.
     pub(super) required_component_constructors: Box<[RequiredComponentConstructor]>,
+
+    /// The positions, among the explicit components, of those that are [`Relationship`](crate::relationship::Relationship)s.
+    pub(crate) relationships: Box<[usize]>,
+    /// Whether any explicit component is a [`RelationshipTarget`](crate::relationship::RelationshipTarget).
+    pub(crate) has_relationship_targets: bool,
+    /// Whether any required component is part of a relationship.
+    pub(crate) requires_relationships: bool,
 }
 
 impl BundleInfo {
@@ -144,6 +152,30 @@ impl BundleInfo {
             .map(|(_, required_component)| required_component.constructor)
             .collect::<Box<_>>();
 
+        let accessor = |id: &ComponentId| {
+            // SAFETY: These ids are valid, as checked above.
+            unsafe { components.get_info_unchecked(*id) }.relationship_accessor()
+        };
+        let (explicit, required) = component_ids.split_at(explicit_component_ids.len());
+        let relationships = explicit
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| {
+                matches!(
+                    accessor(id),
+                    Some(RelationshipAccessor::Relationship { .. })
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let has_relationship_targets = explicit.iter().any(|id| {
+            matches!(
+                accessor(id),
+                Some(RelationshipAccessor::RelationshipTarget { .. })
+            )
+        });
+        let requires_relationships = required.iter().any(|id| accessor(id).is_some());
+
         // SAFETY: The caller ensures that component_ids:
         // - is valid for the associated world
         // - has had its storage initialized
@@ -152,6 +184,9 @@ impl BundleInfo {
             id,
             contributed_component_ids: component_ids.into(),
             required_component_constructors: required_components,
+            relationships,
+            has_relationship_targets,
+            requires_relationships,
         }
     }
 

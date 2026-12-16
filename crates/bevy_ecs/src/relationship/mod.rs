@@ -3,6 +3,7 @@
 mod related_methods;
 mod relationship_query;
 mod relationship_source_collection;
+pub(crate) mod sync;
 
 #[cfg(test)]
 mod consistency_tests;
@@ -1436,13 +1437,13 @@ mod tests {
         impl Rel {
             fn on_add(world: DeferredWorld, context: HookContext) {
                 let &Rel(target) = world.get(context.entity).unwrap();
-                assert!(!world.entity(target).contains::<RelTarget>());
+                assert!(world.entity(target).contains::<RelTarget>());
                 ADD_CALLED.store(true, core::sync::atomic::Ordering::Relaxed);
             }
 
             fn on_insert(world: DeferredWorld, context: HookContext) {
                 let &Rel(target) = world.get(context.entity).unwrap();
-                assert!(!world.entity(target).contains::<RelTarget>());
+                assert!(world.entity(target).contains::<RelTarget>());
                 INSERT_CALLED.store(true, core::sync::atomic::Ordering::Relaxed);
             }
 

@@ -115,7 +115,7 @@ impl<'w> BundleSpawner<'w> {
     ) -> EntityLocation {
         // SAFETY: preconditions forwarded from the caller
         let location = unsafe { self.write(entity, bundle, caller) };
-        self.trigger_after_spawn(entity, caller);
+        self.trigger_after_spawn(entity, caller, RelationshipHookMode::Run);
         location
     }
 
@@ -173,10 +173,26 @@ impl<'w> BundleSpawner<'w> {
         location
     }
 
+    /// Returns the world this spawner writes to.
+    ///
+    /// # Safety
+    /// Until the returned reference is dropped, the caller must make no structural change to the world:
+    /// no entity may be spawned, despawned or moved, and no component, bundle, archetype or table may be registered or created.
+    #[inline]
+    pub(crate) unsafe fn world_mut(&mut self) -> &mut World {
+        // SAFETY: The caller upholds the rules that keep this spawner's pointers valid.
+        unsafe { self.world.world_mut() }
+    }
+
     /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert)
     /// for every component that [`Self::write`] spawned `entity` with.
     #[inline]
-    pub(crate) fn trigger_after_spawn(&self, entity: Entity, caller: MaybeLocation) {
+    pub(crate) fn trigger_after_spawn(
+        &self,
+        entity: Entity,
+        caller: MaybeLocation,
+        relationship_hook_mode: RelationshipHookMode,
+    ) {
         // SAFETY: We do not make any structural changes to the archetype graph through self.world so these pointers always remain valid
         let bundle_info = unsafe { self.bundle_info.as_ref() };
         // SAFETY: We have no outstanding mutable references to world.
@@ -199,7 +215,7 @@ impl<'w> BundleSpawner<'w> {
                 entity,
                 bundle_info.contributed_components(),
                 caller,
-                RelationshipHookMode::Run,
+                relationship_hook_mode,
             );
         }
     }

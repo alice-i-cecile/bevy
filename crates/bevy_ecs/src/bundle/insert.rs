@@ -430,6 +430,17 @@ impl<'w> BundleInserter<'w> {
         new_location
     }
 
+    /// Returns the world this inserter writes to.
+    ///
+    /// # Safety
+    /// Until the returned reference is dropped, the caller must make no structural change to the world:
+    /// no entity may be spawned, despawned or moved, and no component, bundle, archetype or table may be registered or created.
+    #[inline]
+    pub(crate) unsafe fn world_mut(&mut self) -> &mut World {
+        // SAFETY: The caller upholds the rules that keep this inserter's pointers valid.
+        unsafe { self.world.world_mut() }
+    }
+
     /// Triggers [`Add`](crate::lifecycle::Add) and [`Insert`](crate::lifecycle::Insert)
     /// for the components that [`Self::write`] added to `entity`.
     #[inline]
