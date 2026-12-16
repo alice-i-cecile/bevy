@@ -1153,7 +1153,7 @@ fn popup_despawn(
     };
 
     // The color input is gone too if the whole widget is being torn down.
-    let Ok(ColorInputValue(value)) = q_color_input.get(parent.get()) else {
+    let Ok(ColorInputValue(value)) = q_color_input.get(parent.parent()) else {
         return;
     };
 
@@ -1175,7 +1175,7 @@ fn popup_ready(
         return;
     };
 
-    let Ok((ColorInputValue(value), mut state)) = q_color_input.get_mut(parent.get()) else {
+    let Ok((ColorInputValue(value), mut state)) = q_color_input.get_mut(parent.parent()) else {
         warn!("Could not locate popup parent");
         return;
     };

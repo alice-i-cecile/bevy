@@ -822,8 +822,8 @@ pub(crate) fn relationship_field<'a>(
 /// Returns true if `ty` names [`Entity`](bevy_ecs::entity::Entity): a relationship to at most one target.
 fn is_entity_type(ty: &Type) -> bool {
     matches!(ty, Type::Path(path)
-        if path.qself.is_none()
-            && path.path.segments.last().is_some_and(|segment| {
-                segment.ident == "Entity" && segment.arguments.is_none()
-            }))
+    if path.qself.is_none()
+        && path.path.segments.last().is_some_and(|segment| {
+            segment.ident == "Entity" && segment.arguments.is_none()
+        }))
 }

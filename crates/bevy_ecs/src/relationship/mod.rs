@@ -150,31 +150,12 @@ pub trait Relationship: Component + Sized {
     /// Creates this [`Relationship`] pointing to `targets`.
     fn from_targets(targets: Self::Targets) -> Self;
 
-    /// TODO(ALICE): DECIDE WHETHER TO KEEP. SINGLE-TARGET CONVENIENCE FROM MAIN: THE FIRST TARGET, OR `Entity::PLACEHOLDER` IF THERE IS NONE.
-    #[inline]
-    fn get(&self) -> Entity {
-        self.targets().iter().next().unwrap_or(Entity::PLACEHOLDER)
-    }
-
     /// Creates this [`Relationship`] pointing to `entity` alone.
     #[inline]
     fn from(entity: Entity) -> Self {
         let mut targets = Self::Targets::with_capacity(1);
         targets.add(entity);
         Self::from_targets(targets)
-    }
-
-    /// TODO(ALICE): DECIDE WHETHER TO KEEP. MAKES THIS RELATIONSHIP POINT TO `entity` ALONE, KEEPING ITS OTHER FIELDS.
-    ///
-    /// # Warning
-    ///
-    /// This should generally not be called by user code: the [`RelationshipTarget`] of the previous
-    /// and new related entities are not updated.
-    #[inline]
-    fn set_risky(&mut self, entity: Entity) {
-        let targets = self.targets_mut_risky();
-        targets.clear();
-        targets.add(entity);
     }
 }
 
@@ -1225,7 +1206,7 @@ mod tests {
 
     use crate::lifecycle::HookContext;
     use crate::prelude::{ChildOf, Children};
-    use crate::relationship::{Relationship, RelationshipAccessor};
+    use crate::relationship::RelationshipAccessor;
     use crate::world::{DeferredWorld, World};
     use crate::{component::Component, entity::Entity};
     use alloc::vec::Vec;
@@ -1279,7 +1260,7 @@ mod tests {
         world.entity_mut(a).insert(Rel(a));
         assert!(world.entity(a).contains::<Rel>());
         assert!(world.entity(a).contains::<RelTarget>());
-        assert_eq!(world.entity(a).get::<Rel>().unwrap().get(), a);
+        assert_eq!(world.entity(a).get::<Rel>().unwrap().0, a);
         assert_eq!(&*world.entity(a).get::<RelTarget>().unwrap().0, &[a]);
     }
 

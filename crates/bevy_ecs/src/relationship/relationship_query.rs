@@ -12,11 +12,11 @@ use super::SourceIter;
 impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// If the given `entity` contains the `R` [`Relationship`] component, returns the
     /// target entity of that relationship.
-    pub fn related<R: Relationship>(&'w self, entity: Entity) -> Option<Entity>
+    pub fn related<R: Relationship<Targets = Entity>>(&'w self, entity: Entity) -> Option<Entity>
     where
         <D as QueryData>::ReadOnly: QueryData<Item<'w, 's> = &'w R>,
     {
-        self.get(entity).map(R::get).ok()
+        self.get(entity).map(|r| *r.targets()).ok()
     }
 
     /// If the given `entity` contains the `S` [`RelationshipTarget`] component, returns the
@@ -40,13 +40,13 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///
     /// For relationship graphs that contain loops, this could loop infinitely.
     /// If your relationship is not a tree (like Bevy's hierarchy), be sure to stop if you encounter a duplicate entity.
-    pub fn root_ancestor<R: Relationship>(&'w self, entity: Entity) -> Entity
+    pub fn root_ancestor<R: Relationship<Targets = Entity>>(&'w self, entity: Entity) -> Entity
     where
         <D as QueryData>::ReadOnly: QueryData<Item<'w, 's> = &'w R>,
     {
         // Recursively search up the tree until we're out of parents
         match self.get(entity) {
-            Ok(parent) => self.root_ancestor(parent.get()),
+            Ok(parent) => self.root_ancestor(*parent.targets()),
             Err(_) => entity,
         }
     }
@@ -75,7 +75,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     }
 
     /// Iterates all sibling entities that also have the `R` [`Relationship`] with the same target entity.
-    pub fn iter_siblings<R: Relationship>(
+    pub fn iter_siblings<R: Relationship<Targets = Entity>>(
         &'w self,
         entity: Entity,
     ) -> impl Iterator<Item = Entity> + 'w
@@ -84,7 +84,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     {
         self.get(entity)
             .ok()
-            .and_then(|(maybe_parent, _)| maybe_parent.map(R::get))
+            .and_then(|(maybe_parent, _)| maybe_parent.map(|r| *r.targets()))
             .and_then(|parent| self.get(parent).ok())
             .and_then(|(_, maybe_children)| maybe_children)
             .into_iter()
@@ -132,7 +132,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///
     /// For relationship graphs that contain loops, this could loop infinitely.
     /// If your relationship is not a tree (like Bevy's hierarchy), be sure to stop if you encounter a duplicate entity.
-    pub fn iter_ancestors<R: Relationship>(
+    pub fn iter_ancestors<R: Relationship<Targets = Entity>>(
         &'w self,
         entity: Entity,
     ) -> AncestorIter<'w, 's, D, F, R>
@@ -237,7 +237,7 @@ where
 }
 
 /// An [`Iterator`] of [`Entity`]s over the ancestors of an [`Entity`].
-pub struct AncestorIter<'w, 's, D: QueryData, F: QueryFilter, R: Relationship>
+pub struct AncestorIter<'w, 's, D: QueryData, F: QueryFilter, R: Relationship<Targets = Entity>>
 where
     D::ReadOnly: QueryData<Item<'w, 's> = &'w R>,
 {
@@ -245,7 +245,8 @@ where
     next: Option<Entity>,
 }
 
-impl<'w, 's, D: QueryData, F: QueryFilter, R: Relationship> AncestorIter<'w, 's, D, F, R>
+impl<'w, 's, D: QueryData, F: QueryFilter, R: Relationship<Targets = Entity>>
+    AncestorIter<'w, 's, D, F, R>
 where
     D::ReadOnly: QueryData<Item<'w, 's> = &'w R>,
 {
@@ -258,7 +259,7 @@ where
     }
 }
 
-impl<'w, 's, D: QueryData, F: QueryFilter, R: Relationship> Iterator
+impl<'w, 's, D: QueryData, F: QueryFilter, R: Relationship<Targets = Entity>> Iterator
     for AncestorIter<'w, 's, D, F, R>
 where
     D::ReadOnly: QueryData<Item<'w, 's> = &'w R>,
@@ -266,7 +267,7 @@ where
     type Item = Entity;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next = self.parent_query.get(self.next?).ok().map(R::get);
+        self.next = self.parent_query.get(self.next?).ok().map(|r| *r.targets());
         self.next
     }
 }
