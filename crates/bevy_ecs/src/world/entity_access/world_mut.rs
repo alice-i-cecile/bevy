@@ -1046,6 +1046,9 @@ impl<'w> EntityWorldMut<'w> {
             let ids: Vec<ComponentId> = bundle_info.explicit_components().to_vec();
             let entity = self.entity;
             let mut changes = Changeset::new_in(self.world, caller);
+            if mode == InsertMode::Keep {
+                changes.keep_existing(entity);
+            }
             let world: &World = self.world;
             let (bundle, ()) = bundle.partial_move(|bundle| {
                 let mut ids = ids.iter();
@@ -1054,14 +1057,7 @@ impl<'w> EntityWorldMut<'w> {
                 // - each value is either moved into `changes` or dropped
                 unsafe {
                     T::get_components(bundle, &mut |_, ptr| {
-                        let id = *ids.next().unwrap();
-                        if mode == InsertMode::Keep && world.entity(entity).contains_id(id) {
-                            if let Some(drop) = world.components().get_info_unchecked(id).drop() {
-                                drop(ptr);
-                            }
-                        } else {
-                            changes.insert_by_id(world, entity, id, ptr);
-                        }
+                        changes.insert_by_id(world, entity, *ids.next().unwrap(), ptr);
                     });
                 }
             });
@@ -1145,18 +1141,14 @@ impl<'w> EntityWorldMut<'w> {
         caller: MaybeLocation,
     ) -> &mut Self {
         if self.is_relationship(component_id) {
-            if mode == InsertMode::Keep && self.contains_id(component_id) {
-                // SAFETY: `component_id` is valid, and `component` is a value of it per precondition.
-                if let Some(drop) =
-                    unsafe { self.world.components().get_info_unchecked(component_id) }.drop()
-                {
-                    unsafe { drop(component) };
-                }
-                return self;
-            }
             // SAFETY: `component` is a value of `component_id` per precondition.
             unsafe {
-                self.insert_relationships(&[component_id], Some(component).into_iter(), caller);
+                self.insert_relationships(
+                    &[component_id],
+                    Some(component).into_iter(),
+                    mode,
+                    caller,
+                );
             }
             return self;
         }
@@ -1214,9 +1206,13 @@ impl<'w> EntityWorldMut<'w> {
         &mut self,
         component_ids: &[ComponentId],
         components: impl Iterator<Item = OwningPtr<'a>>,
+        mode: InsertMode,
         caller: MaybeLocation,
     ) {
         let mut changes = Changeset::new_in(self.world, caller);
+        if mode == InsertMode::Keep {
+            changes.keep_existing(self.entity);
+        }
         for (&id, component) in component_ids.iter().zip(components) {
             // SAFETY: forwarded from the caller.
             unsafe { changes.insert_by_id(self.world, self.entity, id, component) };
@@ -1265,7 +1261,12 @@ impl<'w> EntityWorldMut<'w> {
         if component_ids.iter().any(|&id| self.is_relationship(id)) {
             // SAFETY: forwarded from the caller.
             unsafe {
-                self.insert_relationships(component_ids, iter_components, MaybeLocation::caller());
+                self.insert_relationships(
+                    component_ids,
+                    iter_components,
+                    InsertMode::Replace,
+                    MaybeLocation::caller(),
+                );
             }
             return self;
         }
@@ -2613,6 +2614,7 @@ pub(crate) unsafe fn write_dynamic_bundle<
     location: EntityLocation,
     components: I,
     storage_types: S,
+    insert_mode: InsertMode,
     caller: MaybeLocation,
 ) -> EntityLocation {
     let bundle = DynamicInsertBundle {
@@ -2622,7 +2624,7 @@ pub(crate) unsafe fn write_dynamic_bundle<
     move_as_ptr!(bundle);
 
     // SAFETY: Same as `insert_dynamic_bundle`.
-    unsafe { bundle_inserter.write(entity, location, bundle, InsertMode::Replace, caller) }
+    unsafe { bundle_inserter.write(entity, location, bundle, insert_mode, caller) }
 }
 
 /// Inserts a dynamic [`Bundle`] into the entity.

@@ -15,7 +15,6 @@ pub mod unsafe_world_cell;
 
 pub use crate::{
     change_detection::{Mut, Ref, CHECK_TICK_THRESHOLD},
-    entity::EntityHashSet,
     world::command_queue::CommandQueue,
 };
 pub use bevy_ecs_macros::FromWorld;
@@ -29,6 +28,7 @@ pub use entity_fetch::{EntityFetcher, WorldEntityFetch};
 pub use identifier::WorldId;
 pub use spawn_batch::*;
 
+use crate::entity::EntityHashSet;
 use crate::{
     archetype::{ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
     bundle::{
@@ -2631,6 +2631,9 @@ impl World {
                 continue;
             }
             move_as_ptr!(bundle);
+            if insert_mode == InsertMode::Keep {
+                changes.keep_existing(entity);
+            }
             let world: &World = self;
             let mut ids = ids.iter();
             // SAFETY:
@@ -2639,14 +2642,7 @@ impl World {
             // - `B::Effect: NoBundleEffect`
             unsafe {
                 B::get_components(bundle, &mut |_, ptr| {
-                    let id = *ids.next().unwrap();
-                    if insert_mode == InsertMode::Keep && world.entity(entity).contains_id(id) {
-                        if let Some(drop) = world.components().get_info_unchecked(id).drop() {
-                            drop(ptr);
-                        }
-                    } else {
-                        changes.insert_by_id(world, entity, id, ptr);
-                    }
+                    changes.insert_by_id(world, entity, *ids.next().unwrap(), ptr);
                 });
             }
         }

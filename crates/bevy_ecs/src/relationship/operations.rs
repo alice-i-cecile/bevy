@@ -1053,4 +1053,66 @@ mod tests {
 
         assert!(!world.entity(clone).contains::<Children>());
     }
+
+    #[test]
+    fn invalid_required_relationships_are_not_added() {
+        #[derive(Component)]
+        struct Orphaned;
+
+        let mut world = World::new();
+        let dead = world.spawn_empty().id();
+        world.despawn(dead);
+        world.register_required_components_with::<Orphaned, ChildOf>(move || ChildOf(dead));
+        let added = consistency_log!(world, Add<ChildOf>);
+
+        let e = world.spawn_empty().id();
+        world.entity_mut(e).insert(Orphaned);
+
+        assert!(world.entity(e).contains::<Orphaned>());
+        assert!(!world.entity(e).contains::<ChildOf>());
+        assert!(added.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn insert_if_new_uses_bundle_required_component_precedence() {
+        #[derive(Component, Default, Debug, PartialEq)]
+        struct V(u8);
+
+        #[derive(Component)]
+        #[require(V(1))]
+        struct A;
+
+        #[derive(Component)]
+        #[require(V(2))]
+        struct B;
+
+        #[derive(Component)]
+        struct Adopted;
+
+        #[derive(Component)]
+        struct Fostered;
+
+        let mut world = World::new();
+        let p1 = world.spawn_empty().id();
+        let p2 = world.spawn_empty().id();
+        world.register_required_components_with::<Adopted, ChildOf>(move || ChildOf(p1));
+        world.register_required_components_with::<Fostered, ChildOf>(move || ChildOf(p2));
+
+        // Without relationships, as a baseline.
+        let e = world.spawn(A).id();
+        world.entity_mut(e).remove::<V>();
+        world.entity_mut(e).insert_if_new((A, B));
+        assert_eq!(world.entity(e).get::<V>(), Some(&V(1)));
+
+        let e = world.spawn(Adopted).id();
+        world.entity_mut(e).remove::<ChildOf>();
+        world.entity_mut(e).insert_if_new((Adopted, Fostered));
+        assert_eq!(world.entity(e).get::<ChildOf>().unwrap().parent(), p1);
+        assert_eq!(&**world.entity(p1).get::<Children>().unwrap(), &[e]);
+
+        let e = world.spawn(Adopted).id();
+        world.entity_mut(e).remove::<ChildOf>();
+        world.entity_mut(e).insert_if_new(Adopted);
+        assert_eq!(world.entity(e).get::<ChildOf>().unwrap().parent(), p1);
+    }
 }

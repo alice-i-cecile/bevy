@@ -13,7 +13,7 @@ use log::warn;
 
 use crate::{
     archetype::{ArchetypeCreated, ArchetypeId, ARCHETYPE_CREATED},
-    bundle::{BundleId, BundleInserter, BundleRemover},
+    bundle::{BundleId, BundleInserter, BundleRemover, InsertMode},
     change_detection::MaybeLocation,
     component::{Component, ComponentId, Components},
     entity::{
@@ -67,6 +67,10 @@ struct EntityChanges {
     spawned: bool,
     /// Takes ownership of removed values instead of dropping them.
     take: Option<TakeRemoved>,
+    /// Inserted values do not replace components the entity already has.
+    keep_existing: bool,
+    /// Components that must not be added, even when required by an inserted component.
+    suppressed: Vec<ComponentId>,
 }
 
 /// Takes ownership of the removed components listed, from the given location.
@@ -111,13 +115,16 @@ struct EntityPlan {
     removed: Option<(BundleId, ArchetypeId)>,
     /// The archetype after insertions, and the bundle used to get there.
     inserted: Option<(BundleId, ArchetypeId)>,
+    /// The archetype after removing suppressed components the insertion required, and the bundle used to get there.
+    suppressed: Option<(BundleId, ArchetypeId)>,
     /// Components whose value is overwritten or removed, explicitly or not.
     touched: Vec<ComponentId>,
 }
 
 impl EntityPlan {
     fn new(&self) -> ArchetypeId {
-        self.inserted
+        self.suppressed
+            .or(self.inserted)
             .or(self.removed)
             .map_or(self.old, |(_, archetype)| archetype)
     }
@@ -171,6 +178,8 @@ impl Changeset {
                     despawn: false,
                     spawned: false,
                     take: None,
+                    keep_existing: false,
+                    suppressed: Vec::new(),
                 });
                 let index = self.entries.len() - 1;
                 if self.entries.len() == Self::INDEXED_LEN + 1 {
@@ -287,6 +296,11 @@ impl Changeset {
     /// for all of its components.
     pub(crate) fn spawned(&mut self, entity: Entity) {
         self.entry(entity).spawned = true;
+    }
+
+    /// Makes values inserted on `entity` keep any component it already has, like [`InsertMode::Keep`](crate::bundle::InsertMode::Keep).
+    pub(crate) fn keep_existing(&mut self, entity: Entity) {
+        self.entry(entity).keep_existing = true;
     }
 
     /// Takes ownership of the components removed from `entity` instead of dropping them.
@@ -462,6 +476,9 @@ impl Changeset {
                 changes
                     .inserts
                     .iter()
+                    .filter(|value| {
+                        !(changes.keep_existing && world.entity(source).contains_id(value.id))
+                    })
                     .map(|value| (value.id, value.ptr))
                     .collect()
             };
@@ -644,9 +661,14 @@ impl Changeset {
             self.remove_by_id(entity, id);
             // An invalid insert must leave the entity's existing components untouched,
             // but spawned entities already hold the invalid value, which must be removed.
+            let had_component = world.entity(entity).contains_id(id);
             let changes = self.entry(entity);
             if !changes.spawned {
                 changes.removes.retain(|&removed| removed != id);
+                // A component requiring the relationship must not bring it back.
+                if !had_component {
+                    changes.suppressed.push(id);
+                }
             }
         }
         for (source, relationship, target) in detached {
@@ -797,14 +819,17 @@ impl Changeset {
                 .get_spawned(changes.entity)
                 .unwrap()
                 .archetype_id;
+            let old_archetype = &world.archetypes[old];
             let mut plan = EntityPlan {
                 old,
                 removed: None,
                 inserted: None,
+                suppressed: None,
                 touched: changes
                     .inserts
                     .iter()
                     .map(|value| value.id)
+                    .filter(|&id| !(changes.keep_existing && old_archetype.contains(id)))
                     .chain(changes.removes.iter().copied())
                     .chain(changes.edits.iter().filter_map(|edit| edit.replaces))
                     .collect(),
@@ -868,6 +893,45 @@ impl Changeset {
                     created.push(archetype);
                 }
                 plan.inserted = Some((bundle_id, archetype));
+
+                // Required components must not bring back components that were suppressed.
+                let added_suppressed: Vec<ComponentId> = changes
+                    .suppressed
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        world.archetypes[archetype].contains(id)
+                            && !world.archetypes[old].contains(id)
+                    })
+                    .collect();
+                if !added_suppressed.is_empty() {
+                    let bundle_id = world.bundles.init_dynamic_info(
+                        &mut world.storages,
+                        &world.components,
+                        &added_suppressed,
+                    );
+                    // SAFETY: `bundle_id` was just initialized, and `archetype` is valid.
+                    let (without, is_new) = unsafe {
+                        world
+                            .bundles
+                            .get_unchecked(bundle_id)
+                            .remove_bundle_from_archetype(
+                                &mut world.archetypes,
+                                &mut world.storages,
+                                &world.components,
+                                &world.observers,
+                                archetype,
+                                true,
+                                change_tick,
+                            )
+                    };
+                    // Removing with `intersection` always succeeds.
+                    let without = without.unwrap();
+                    if is_new {
+                        created.push(without);
+                    }
+                    plan.suppressed = Some((bundle_id, without));
+                }
             }
             plans.push(plan);
         }
@@ -1021,6 +1085,11 @@ impl Changeset {
                 };
                 // Ownership of the values moves into the world: if writing panics, they leak instead of being dropped twice.
                 let values = core::mem::take(&mut changes.inserts);
+                let insert_mode = if changes.keep_existing {
+                    InsertMode::Keep
+                } else {
+                    InsertMode::Replace
+                };
                 // SAFETY: every pointer holds an owned value of its component, in the bundle's order.
                 unsafe {
                     write_dynamic_bundle(
@@ -1029,12 +1098,33 @@ impl Changeset {
                         location,
                         values.iter().map(|value| OwningPtr::new(value.ptr)),
                         storage_types.iter().copied(),
+                        insert_mode,
                         self.caller,
                     );
                 }
                 // SAFETY: `bundle_id` was initialized in `plan`.
                 *unsafe { world.bundles.get_storages_unchecked(bundle_id) } =
                     core::mem::take(&mut storage_types);
+            }
+
+            if let Some((bundle_id, _)) = plan.suppressed {
+                let location = world.entities().get_spawned(changes.entity).unwrap();
+                // SAFETY: `bundle_id` was initialized in `plan`, and `location` is current.
+                let remover = unsafe {
+                    BundleRemover::new_with_id(
+                        world,
+                        location.archetype_id,
+                        bundle_id,
+                        change_tick,
+                        false,
+                    )
+                };
+                if let Some(mut remover) = remover {
+                    // SAFETY: `location` is the entity's current location in the remover's archetype.
+                    unsafe {
+                        remover.write(changes.entity, location, BundleRemover::empty_pre_remove)
+                    };
+                }
             }
 
             for edit in changes.edits.drain(..) {
