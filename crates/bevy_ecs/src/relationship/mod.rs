@@ -4,6 +4,9 @@ mod related_methods;
 mod relationship_query;
 mod relationship_source_collection;
 
+#[cfg(test)]
+mod consistency_tests;
+
 use alloc::boxed::Box;
 use bevy_platform::sync::Arc;
 use bevy_ptr::{OwningPtr, Ptr, PtrMut};
