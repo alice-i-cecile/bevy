@@ -402,6 +402,28 @@ mod tests {
     }
 
     #[test]
+    fn in_place_changes_keep_both_sides_consistent_for_observers() {
+        let mut world = World::new();
+        let [p, q] = core::array::from_fn(|_| world.spawn_empty().id());
+        let [a, b, c, d] = [p, p, q, q].map(|parent| world.spawn(ChildOf(parent)).id());
+        let inserted = consistency_log!(world, Insert<ChildOf>);
+        let discarded = consistency_log!(world, Discard<ChildOf>);
+
+        // Each change leaves every target with other sources, so it edits them in place.
+        world.entity_mut(a).insert(ChildOf(q));
+        world.entity_mut(c).remove::<ChildOf>();
+        world.despawn(d);
+
+        assert_eq!(*inserted.lock().unwrap(), vec![(a, Some(q), true)]);
+        assert_eq!(
+            *discarded.lock().unwrap(),
+            vec![(a, Some(p), true), (c, Some(q), true), (d, Some(q), true)]
+        );
+        assert_eq!(&**world.get::<Children>(p).unwrap(), &[b]);
+        assert_eq!(&**world.get::<Children>(q).unwrap(), &[a]);
+    }
+
+    #[test]
     fn remove_observers_see_the_old_relationship() -> Result {
         let mut world = World::new();
         let log = consistency_log!(world, Remove<ChildOf>);
