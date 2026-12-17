@@ -56,9 +56,7 @@ use crate::{
     query::{QueryData, QueryFilter, QueryState},
     relationship::{
         is_relationship,
-        sync::{
-            bundle_values, plan_inserted, reset_bundle_values, BundleValues, RelatedChanges,
-        },
+        sync::{bundle_values, plan_inserted, reset_bundle_values, BundleValues, RelatedChanges},
         warn_relationship_mutation_refused,
     },
     resource::{IsResource, Resource, ResourceEntities, IS_RESOURCE},

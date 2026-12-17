@@ -113,6 +113,17 @@ impl<'w> BundleRemover<'w> {
         (true, ())
     }
 
+    /// Returns the world this remover removes from.
+    ///
+    /// # Safety
+    /// Until the returned reference is dropped, the caller must make no structural change to the world:
+    /// no entity may be spawned, despawned or moved, and no component, bundle, archetype or table may be registered or created.
+    #[inline]
+    pub(crate) unsafe fn world_mut(&mut self) -> &mut World {
+        // SAFETY: The caller upholds the rules that keep this remover's pointers valid.
+        unsafe { self.world.world_mut() }
+    }
+
     /// Triggers [`Discard`](crate::lifecycle::Discard) and [`Remove`](crate::lifecycle::Remove)
     /// for the components of this bundle present on `entity`.
     ///

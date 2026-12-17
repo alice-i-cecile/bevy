@@ -930,6 +930,80 @@ pub(crate) fn valid_sources(
     sources
 }
 
+/// The target of `entity`'s only relationship among `ids`, and that target's relationship target component,
+/// if that is the only other entity removing the components `ids` from `entity` affects.
+///
+/// Returns `None` if `ids` include a relationship target `entity` has that lists any source, more than one relationship
+/// `entity` has, or a relationship of `entity` to itself.
+pub(crate) fn single_target(
+    world: &World,
+    entity: Entity,
+    ids: impl IntoIterator<Item = ComponentId>,
+) -> Option<(Entity, ComponentId)> {
+    let mut single = None;
+    for id in ids {
+        match world
+            .components()
+            .get_info(id)
+            .and_then(|info| info.relationship_accessor())
+        {
+            Some(&RelationshipAccessor::Relationship {
+                entity_field_offset,
+                relationship_target,
+                ..
+            }) => {
+                let Some(value) = world.get_by_id(entity, id) else {
+                    continue;
+                };
+                // SAFETY: `value` is the relationship, whose `Entity` field is at `entity_field_offset`.
+                let target = unsafe { *value.byte_add(entity_field_offset).deref::<Entity>() };
+                if single.is_some() || target == entity {
+                    return None;
+                }
+                single = Some((target, relationship_target));
+            }
+            Some(RelationshipAccessor::RelationshipTarget { ops, .. }) => {
+                if let Some(listed) = world.get_by_id(entity, id)
+                    // SAFETY: `listed` is the component `id`, which `ops` were registered for.
+                    && unsafe { (ops.len)(listed) } > 0
+                {
+                    return None;
+                }
+            }
+            None => {}
+        }
+    }
+    single
+}
+
+/// Stops `target`'s relationship target `id` listing `source`, in place, unless that would leave it empty
+/// when it is not about to be despawned, in which case this changes nothing and returns false.
+///
+/// Makes no structural change, and registers nothing.
+pub(crate) fn leave_in_place(
+    world: &mut World,
+    source: Entity,
+    target: Entity,
+    id: ComponentId,
+    despawning: Option<&EntityHashSet>,
+) -> bool {
+    let ops = *target_ops(world, id);
+    let Ok(mut target_mut) = world.get_entity_mut(target) else {
+        return false;
+    };
+    let Ok(mut listed) = target_mut.get_mut_by_id(id) else {
+        return false;
+    };
+    // SAFETY: `listed` is the component `id`, which `ops` were registered for.
+    let len = unsafe { (ops.len)(listed.as_ref()) };
+    if len <= 1 && !despawning.is_some_and(|despawning| despawning.contains(&target)) {
+        return false;
+    }
+    // SAFETY: As above.
+    unsafe { (ops.remove)(listed.as_mut(), source) };
+    true
+}
+
 /// Every entity linked to `root` through linked relationship targets, transitively, breadth-first, without `root`,
 /// and the same entities as a set, with `root`.
 pub(crate) fn linked_subtree(world: &World, root: Entity) -> (Vec<Entity>, EntityHashSet) {

@@ -17,8 +17,9 @@ use crate::{
     },
     relationship::{
         sync::{
-            bundle_values, invalid_target, linked_subtree, plan_inserted, reset_bundle_values,
-            valid_sources, BundleValues, PendingBundle, RelatedChanges,
+            bundle_values, invalid_target, leave_in_place, linked_subtree, plan_inserted,
+            reset_bundle_values, single_target, valid_sources, BundleValues, PendingBundle,
+            RelatedChanges,
         },
         RelationshipAccessor,
     },
@@ -1266,15 +1267,14 @@ impl<'w> EntityWorldMut<'w> {
         ) -> (bool, T),
     ) -> Option<T> {
         let entity = self.entity;
-        let world: &World = self.world;
-        // SAFETY: The caller ensures `bundle_id` is registered.
-        let bundle_info = unsafe { world.bundles.get_unchecked(bundle_id) };
-        let mut changes = RelatedChanges::default();
-        for &id in bundle_info.explicit_components() {
-            changes.unrelate(world, entity, id);
-        }
-        changes.exclude(entity, |id| bundle_info.explicit_components().contains(&id));
         let change_tick = self.world.change_tick();
+        // SAFETY: The caller ensures `bundle_id` is registered.
+        let bundle_info = unsafe { self.world.bundles.get_unchecked(bundle_id) };
+        let single = single_target(
+            self.world,
+            entity,
+            bundle_info.explicit_components().iter().copied(),
+        );
         // SAFETY: The caller ensures `bundle_id` is registered, and the archetype is valid, since this entity is in it.
         let mut remover = unsafe {
             BundleRemover::new_with_id(
@@ -1285,7 +1285,30 @@ impl<'w> EntityWorldMut<'w> {
                 require_all,
             )
         }?;
+        // Lifecycle triggers cannot make structural changes, so planning after them sees what the write will.
         remover.trigger_before_remove(entity, caller);
+        if let Some((target, id)) = single
+            // SAFETY: Editing a collection in place makes no structural change.
+            && leave_in_place(unsafe { remover.world_mut() }, entity, target, id, None)
+        {
+            // SAFETY:
+            // - `location` is this entity's current location, in the remover's archetype.
+            // - The caller upholds the rules of `pre_remove`.
+            let (new_location, result) = unsafe { remover.write(entity, location, pre_remove) };
+            self.location = Some(new_location);
+            self.world.flush();
+            self.update_location();
+            return Some(result);
+        }
+        // SAFETY: Planning only reads.
+        let world: &World = unsafe { remover.world_mut() };
+        // SAFETY: The caller ensures `bundle_id` is registered.
+        let bundle_info = unsafe { world.bundles.get_unchecked(bundle_id) };
+        let mut changes = RelatedChanges::default();
+        for &id in bundle_info.explicit_components() {
+            changes.unrelate(world, entity, id);
+        }
+        changes.exclude(entity, |id| bundle_info.explicit_components().contains(&id));
         if !changes.is_in_place() {
             changes.trigger_before(self.world, caller);
             // SAFETY: As above; the entity has not moved since.
@@ -1950,6 +1973,17 @@ impl<'w> EntityWorldMut<'w> {
         caller: MaybeLocation,
         despawning: Option<&EntityHashSet>,
     ) {
+        // Lifecycle triggers cannot make structural changes, so planning after them sees what the write will.
+        self.trigger_before_despawn(caller);
+        let world: &World = self.world;
+        let archetype = &world.archetypes[location.archetype_id];
+        if let Some((target, id)) =
+            single_target(world, self.entity, archetype.components().iter().copied())
+            && leave_in_place(self.world, self.entity, target, id, despawning)
+        {
+            self.despawn_no_free_no_flush_untriggered(caller);
+            return;
+        }
         let world: &World = self.world;
         let archetype = &world.archetypes[location.archetype_id];
         let mut changes =
@@ -1958,7 +1992,6 @@ impl<'w> EntityWorldMut<'w> {
             changes.unrelate(world, self.entity, id);
         }
         changes.exclude(self.entity, |_| true);
-        self.trigger_before_despawn(caller);
         changes.trigger_before(self.world, caller);
         self.despawn_no_free_no_flush_untriggered(caller);
         changes.write(self.world, caller);
