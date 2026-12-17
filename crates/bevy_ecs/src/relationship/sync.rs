@@ -348,7 +348,8 @@ impl<'a> RelatedChanges<'a> {
     /// Records `target`'s relationship target `id` changing from listing `previous` to listing `sources`:
     /// sources it no longer lists lose their relationship, and the others point at `target`.
     ///
-    /// `sources` must be distinct and valid, and `target`'s new value is written separately.
+    /// `sources` must be distinct and valid, `kept` must hold the same entities, and `target`'s new value is written
+    /// separately.
     pub(crate) fn set_sources(
         &mut self,
         world: &World,
@@ -356,6 +357,7 @@ impl<'a> RelatedChanges<'a> {
         id: ComponentId,
         previous: &[Entity],
         sources: &[Entity],
+        kept: &EntityHashSet,
     ) {
         let Some(&RelationshipAccessor::RelationshipTarget { relationship, .. }) = world
             .components()
@@ -376,7 +378,6 @@ impl<'a> RelatedChanges<'a> {
             return;
         };
         let ops = target_ops(world, id);
-        let kept: EntityHashSet = sources.iter().copied().collect();
         // A source listed by the same operation is not evicted.
         if !self.removes.is_empty() {
             self.removes.retain(|&mut (removed, removed_id)| {
@@ -771,7 +772,7 @@ unsafe fn relate_inserted(
         let mut listed = Vec::new();
         // SAFETY: The caller ensures the value points to a value of the component `id`, which `ops` were registered for.
         unsafe { (ops.for_each)(Ptr::new(values[index].1), &mut |source| listed.push(source)) };
-        let mut sources = valid_sources(world, entity, id, &listed, caller);
+        let (mut sources, mut kept) = valid_sources(world, entity, id, &listed, caller);
         // An entity pointing at itself in the same bundle stays listed.
         if let Some(&RelationshipAccessor::RelationshipTarget { relationship, .. }) = world
             .components()
@@ -783,7 +784,7 @@ unsafe fn relate_inserted(
                 .find(|&&own| ids[own] == relationship && !invalid.contains(&own))
             // SAFETY: The caller ensures the value points to a value of the component `relationship`.
             && unsafe { target_of(world, relationship, Ptr::new(values[own].1)) } == Some(entity)
-            && !sources.contains(&entity)
+            && kept.insert(entity)
         {
             sources.push(entity);
         }
@@ -802,7 +803,7 @@ unsafe fn relate_inserted(
             // SAFETY: `previous` is the component `id`, which `ops` were registered for.
             unsafe { (ops.for_each)(previous, &mut |source| previous_sources.push(source)) };
         }
-        changes.set_sources(world, entity, id, &previous_sources, &sources);
+        changes.set_sources(world, entity, id, &previous_sources, &sources, &kept);
     }
     if invalid.is_empty() {
         changes.exclude(entity, |id| ids.contains(&id));
@@ -887,7 +888,8 @@ pub(crate) unsafe fn plan_inserted<'a, 'v, T: Bundle>(
     (planned, bundle)
 }
 
-/// The entities in `listed` that `target`'s relationship target `id` can list as sources, each once, in order.
+/// The entities in `listed` that `target`'s relationship target `id` can list as sources, each once, in order,
+/// and the same entities as a set.
 ///
 /// Entities that do not exist, or `target` itself when the relationship does not allow that, are dropped with a warning.
 pub(crate) fn valid_sources(
@@ -896,7 +898,7 @@ pub(crate) fn valid_sources(
     id: ComponentId,
     listed: &[Entity],
     caller: MaybeLocation,
-) -> Vec<Entity> {
+) -> (Vec<Entity>, EntityHashSet) {
     let allow_self_referential = world
         .components()
         .get_info(id)
@@ -904,6 +906,7 @@ pub(crate) fn valid_sources(
         .is_some_and(RelationshipAccessor::allow_self_referential);
     let mut seen = EntityHashSet::with_capacity(listed.len());
     let mut sources = Vec::with_capacity(listed.len());
+    let mut dropped = Vec::new();
     for &source in listed {
         if !seen.insert(source) {
             continue;
@@ -917,6 +920,7 @@ pub(crate) fn valid_sources(
             sources.push(source);
             continue;
         }
+        dropped.push(source);
         let location = caller
             .map(|location| format!("{location}: "))
             .unwrap_or_default();
@@ -927,7 +931,10 @@ pub(crate) fn valid_sources(
             warn!("{location}The {name} on entity {target} lists entity {source}, which does not exist. It has been dropped.");
         }
     }
-    sources
+    for source in dropped {
+        seen.remove(&source);
+    }
+    (sources, seen)
 }
 
 /// The target of `entity`'s only relationship among `ids`, and that target's relationship target component,

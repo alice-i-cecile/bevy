@@ -1150,12 +1150,13 @@ impl<'w> EntityWorldMut<'w> {
         let mut previous = Vec::new();
         // SAFETY: `current` is the component `id`, which `ops` were registered for.
         unsafe { (ops.for_each)(current, &mut |source| previous.push(source)) };
-        let mut sources = valid_sources(world, entity, id, sources, caller);
+        let (mut sources, mut kept) = valid_sources(world, entity, id, sources, caller);
         if ops.single && sources.len() > 1 {
             sources.drain(..sources.len() - 1);
+            kept = sources.iter().copied().collect();
         }
         let mut changes = RelatedChanges::default();
-        changes.set_sources(world, entity, id, &previous, &sources);
+        changes.set_sources(world, entity, id, &previous, &sources, &kept);
 
         let bundle = self.world.bundles.init_component_info(
             &mut self.world.storages,
