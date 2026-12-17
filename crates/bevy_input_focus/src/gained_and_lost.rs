@@ -272,12 +272,12 @@ mod tests {
     }
 
     #[test]
-    fn events_propagate_to_parent() {
+    fn events_propagate_to_parent() -> Result {
         let mut app = setup_app();
         take_log(&mut app);
 
         let child = app.world_mut().spawn_empty().id();
-        let parent = app.world_mut().spawn_empty().add_child(child).id();
+        let parent = app.world_mut().spawn_empty().add_child(child)?.id();
 
         app.world_mut()
             .resource_mut::<InputFocus>()
@@ -307,6 +307,7 @@ mod tests {
             log.contains(&FocusEvent::Lost(parent)),
             "parent should receive FocusLost via propagation"
         );
+        Ok(())
     }
 
     #[test]

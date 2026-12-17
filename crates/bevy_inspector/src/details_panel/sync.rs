@@ -654,7 +654,13 @@ fn spawn_copy_button(world: &mut World, slot: Entity, key: &ComponentKey) {
     world
         .entity_mut(button)
         .insert(InspectorDetailsCopy(key.clone()));
-    world.entity_mut(parent).insert_child(index, button);
+    if world
+        .entity_mut(parent)
+        .insert_child(index, button)
+        .is_err()
+    {
+        return;
+    }
     world.entity_mut(slot).despawn();
 }
 

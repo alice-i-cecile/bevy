@@ -245,6 +245,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use bevy_ecs::error::Result;
     use bevy_ecs::{
         component::Component,
         entity::{Entity, EntityHashMap, EntityMapper, MapEntities},
@@ -310,7 +311,8 @@ mod tests {
     }
 
     #[test]
-    fn components_not_defined_in_dynamic_world_should_not_be_affected_by_scene_entity_map() {
+    fn components_not_defined_in_dynamic_world_should_not_be_affected_by_scene_entity_map() -> Result
+    {
         // Testing that dynamic world reloading applies EntityMap correctly to MapEntities components.
 
         // First, we create a simple world with a parent and a child relationship
@@ -324,7 +326,7 @@ mod tests {
         let original_child_entity = world.spawn_empty().id();
         world
             .entity_mut(original_parent_entity)
-            .add_child(original_child_entity);
+            .add_child(original_child_entity)?;
 
         // We then write this relationship to a new dynamic world, and then write that dynamic world back to the
         // world to create another parent and child relationship
@@ -348,7 +350,7 @@ mod tests {
         // Original Parent <- Original Child <- Dynamic World Parent <- Dynamic World Child
         world
             .entity_mut(original_child_entity)
-            .add_child(from_dynamic_parent_entity);
+            .add_child(from_dynamic_parent_entity)?;
 
         // We then reload the dynamic world to make sure that from_dynamic_world_parent_entity's parent component
         // isn't updated with the entity map, since this component isn't defined in the dynamic world.
@@ -387,6 +389,7 @@ mod tests {
                 .parent(),
             "something is wrong with this test or the code reloading dynamic worlds since the relationship between dynamic world entities is broken"
         );
+        Ok(())
     }
 
     // Regression test for https://github.com/bevyengine/bevy/issues/14300

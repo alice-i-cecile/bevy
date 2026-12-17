@@ -98,7 +98,7 @@ fn apply_tab_list_scene(mut list: EntityWorldMut) -> bevy_ecs::error::Result {
     if let Some(selected) = selected {
         list.insert(SelectedTab(selected));
     }
-    list.add_children(&tabs);
+    list.add_children(&tabs)?;
     if let Some(mut node) = list.get_mut::<Node>() {
         node.flex_shrink = 0.0;
     }

@@ -16,6 +16,7 @@ use bevy_ecs::{
     name::Name,
     query::QueryBuilder,
     reflect::{AppTypeRegistry, ReflectComponent, ReflectEvent, ReflectMessage, ReflectResource},
+    relationship::RelationshipError,
     resource::Resource,
     schedule::Schedules,
     system::{In, Local},
@@ -1552,12 +1553,12 @@ pub fn process_remote_reparent_entities_request(
     if let Some(parent) = maybe_parent {
         let mut parent_commands =
             get_entity_mut(world, parent).map_err(|_| BrpError::entity_not_found(parent))?;
-        for entity in entities {
-            if entity == parent {
-                return Err(BrpError::self_reparent(entity));
-            }
-            parent_commands.add_child(entity);
-        }
+        parent_commands
+            .add_children(&entities)
+            .map_err(|error| match error {
+                RelationshipError::MissingEntity(entity) => BrpError::entity_not_found(entity),
+                RelationshipError::SelfReferential(entity) => BrpError::self_reparent(entity),
+            })?;
     }
     // If `None`, remove the entities' parents.
     else {

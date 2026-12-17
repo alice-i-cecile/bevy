@@ -2719,6 +2719,7 @@ impl Plugin for NumberInputPlugin {
 mod tests {
     use super::*;
     use bevy_app::App;
+    use bevy_ecs::error::Result;
     use bevy_ecs::world::World;
     use bevy_input_focus::FocusCause;
 
@@ -3677,7 +3678,7 @@ mod tests {
     }
 
     #[test]
-    fn despawn_disabled_number_input_does_not_panic() {
+    fn despawn_disabled_number_input_does_not_panic() -> Result {
         let mut world = World::new();
         world.init_resource::<UiTheme>();
         world.init_resource::<InputFocus>();
@@ -3700,7 +3701,7 @@ mod tests {
 
         let number_input = world
             .spawn((FeathersNumberInput, InteractionDisabled))
-            .add_child(text_id)
+            .add_child(text_id)?
             .id();
 
         world
@@ -3710,6 +3711,7 @@ mod tests {
 
         world.despawn(number_input);
         world.flush();
+        Ok(())
     }
 
     /// How the app in [`editing_app`] responds to a [`ValueChange`].
@@ -3772,6 +3774,7 @@ mod tests {
             .world_mut()
             .spawn((FeathersNumberInput, value, NumberInputUnits::new(units)))
             .add_child(text_id)
+            .unwrap()
             .observe(number_input_on_insert_value)
             .id();
         match accept {
@@ -3998,6 +4001,7 @@ mod tests {
             .world_mut()
             .spawn((FeathersNumberInput, value, NumberInputUnits::new(units)))
             .add_child(text_id)
+            .unwrap()
             .observe(number_input_on_insert_value)
             .observe(
                 |change: On<ValueChange<f64>>, mut changes: ResMut<ValueChanges>| {

@@ -538,7 +538,10 @@ impl WorldInstanceSpawner {
                 // this case shouldn't happen anyway
                 .is_none_or(|entity| entity.contains::<ChildOf>())
             {
-                world.entity_mut(parent).add_child(entity);
+                world
+                    .entity_mut(parent)
+                    .add_child(entity)
+                    .expect("world instance entities exist, and the parent is not one of them");
             }
         }
     }
@@ -746,6 +749,7 @@ pub fn world_instance_spawner(
 mod tests {
     use bevy_app::App;
     use bevy_asset::{AssetPlugin, AssetServer, Handle};
+    use bevy_ecs::error::Result;
     use bevy_ecs::{
         component::Component,
         hierarchy::Children,
@@ -1114,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn world_asset_child_order_preserved_when_archetype_order_mismatched() {
+    fn world_asset_child_order_preserved_when_archetype_order_mismatched() -> Result {
         let mut app = App::new();
 
         app.add_plugins(ScheduleRunnerPlugin::default())
@@ -1145,7 +1149,7 @@ mod tests {
 
         asset_world
             .entity_mut(root)
-            .add_children(&[child0, child1, child2]);
+            .add_children(&[child0, child1, child2])?;
 
         let world_asset = WorldAsset::new(asset_world);
         let handle = app
@@ -1170,6 +1174,7 @@ mod tests {
             world.entity(children[2]).get::<ComponentA>().unwrap().x,
             2.0
         );
+        Ok(())
     }
 
     #[test]

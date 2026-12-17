@@ -398,6 +398,22 @@ pub fn clone_relationship_target<T: RelationshipTarget>(
     }
 }
 
+/// An error returned when entities cannot be related or unrelated, as the related methods of
+/// [`EntityWorldMut`](crate::world::EntityWorldMut) do.
+///
+/// These methods check every entity before changing anything, so a call that returns this error has changed nothing.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipError {
+    /// An entity involved in the operation does not exist.
+    #[error("Entity {0} does not exist")]
+    MissingEntity(Entity),
+    /// The operation would relate an entity to itself, which this relationship does not allow.
+    ///
+    /// See [`Relationship::ALLOW_SELF_REFERENTIAL`].
+    #[error("Entity {0} cannot be related to itself by this relationship")]
+    SelfReferential(Entity),
+}
+
 /// Configures the conditions under which the Relationship insert/discard hooks will be run.
 #[derive(Copy, Clone, Debug)]
 pub enum RelationshipHookMode {

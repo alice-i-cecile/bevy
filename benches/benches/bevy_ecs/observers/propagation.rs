@@ -86,7 +86,7 @@ fn spawn_listener_hierarchy(world: &mut World) -> (Vec<Entity>, Vec<Entity>, Vec
             let child = world.spawn_empty().id();
             nodes.push(child);
 
-            world.entity_mut(parent).add_child(child);
+            world.entity_mut(parent).add_child(child).unwrap();
             parent = child;
         }
         nodes.pop();

@@ -685,7 +685,7 @@ mod test {
     }
 
     #[test]
-    fn reparented_and_orphaned_trees_still_propagate() {
+    fn reparented_and_orphaned_trees_still_propagate() -> Result {
         ComputeTaskPool::get_or_init(TaskPool::default);
         let mut world = World::new();
         world.insert_resource(StaticTransformOptimizations::default());
@@ -696,8 +696,8 @@ mod test {
         let b = world.spawn(Transform::from_xyz(100.0, 0.0, 0.0)).id();
         let c = world.spawn(Transform::from_xyz(1.0, 0.0, 0.0)).id();
         let g = world.spawn(Transform::from_xyz(2.0, 0.0, 0.0)).id();
-        world.entity_mut(a).add_child(c);
-        world.entity_mut(c).add_child(g);
+        world.entity_mut(a).add_child(c)?;
+        world.entity_mut(c).add_child(g)?;
         schedule.run(&mut world);
         let at =
             |world: &World, entity| world.get::<GlobalTransform>(entity).unwrap().translation();
@@ -706,7 +706,7 @@ mod test {
 
         // Reparent the whole subtree from `a` to `b`.
         world.entity_mut(c).remove::<ChildOf>();
-        world.entity_mut(b).add_child(c);
+        world.entity_mut(b).add_child(c)?;
         schedule.run(&mut world);
         assert_eq!(at(&world, c), Vec3::new(101.0, 0.0, 0.0));
         assert_eq!(at(&world, g), Vec3::new(103.0, 0.0, 0.0));
@@ -727,9 +727,10 @@ mod test {
         // The first child of an isolated root enters the tree in one frame.
         let d = world.spawn(Transform::from_xyz(5.0, 0.0, 0.0)).id();
         let h = world.spawn(Transform::from_xyz(0.5, 0.0, 0.0)).id();
-        world.entity_mut(d).add_child(h);
+        world.entity_mut(d).add_child(h)?;
         schedule.run(&mut world);
         assert_eq!(at(&world, h), Vec3::new(5.5, 0.0, 0.0));
+        Ok(())
     }
 
     #[test]
@@ -953,7 +954,8 @@ mod test {
 
         app.world_mut()
             .spawn(Transform::IDENTITY)
-            .add_children(&[child]);
+            .add_children(&[child])
+            .unwrap();
 
         let mut child_entity = app.world_mut().entity_mut(child);
 
@@ -977,7 +979,7 @@ mod test {
     }
 
     #[test]
-    fn global_transform_should_not_be_overwritten_after_reparenting() {
+    fn global_transform_should_not_be_overwritten_after_reparenting() -> Result {
         let translation = Vec3::ONE;
         let mut world = World::new();
 
@@ -993,7 +995,7 @@ mod test {
         // Spawn parent and child with identical transform bundles
         let parent = spawn_transform_bundle();
         let child = spawn_transform_bundle();
-        world.entity_mut(parent).add_child(child);
+        world.entity_mut(parent).add_child(child)?;
 
         // Run schedule to propagate transforms
         schedule.run(&mut world);
@@ -1010,7 +1012,7 @@ mod test {
 
         // Reparent child
         world.entity_mut(child).remove::<ChildOf>();
-        world.entity_mut(parent).add_child(child);
+        world.entity_mut(parent).add_child(child)?;
 
         // Run schedule to propagate transforms
         schedule.run(&mut world);
@@ -1024,6 +1026,7 @@ mod test {
             child_global_transform,
             *world.entity(child).get::<GlobalTransform>().unwrap()
         );
+        Ok(())
     }
 
     // Regression test for https://github.com/bevyengine/bevy/issues/25416

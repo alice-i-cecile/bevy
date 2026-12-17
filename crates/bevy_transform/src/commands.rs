@@ -52,6 +52,11 @@ impl BuildChildrenTransformExt for EntityWorldMut<'_> {
                     .get_entity_mut(parent)
                     .ok()?
                     .add_child(child)
+                    .inspect_err(|_error| {
+                        #[cfg(feature = "trace")]
+                        tracing::warn!("Failed to set the parent of {child} in place: {_error}");
+                    })
+                    .ok()?
                     .get::<GlobalTransform>()
                     .copied()
             })?;
