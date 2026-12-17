@@ -1912,9 +1912,7 @@ impl<'w> EntityWorldMut<'w> {
     /// The linked entities are freed once commands have been applied.
     #[inline(never)]
     fn despawn_linked(&mut self, caller: MaybeLocation) {
-        let linked = linked_subtree(self.world, self.entity);
-        let mut despawning: EntityHashSet = linked.iter().copied().collect();
-        despawning.insert(self.entity);
+        let (linked, despawning) = linked_subtree(self.world, self.entity);
         // Despawning gives each entity a new generation, which is what gets freed.
         let mut despawned = Vec::with_capacity(linked.len());
         for &entity in linked.iter().rev() {

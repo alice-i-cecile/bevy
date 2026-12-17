@@ -223,12 +223,14 @@ impl<'a> RelatedChanges<'a> {
             source,
             edit: ops.remove,
         });
-        let despawning = self
-            .despawning
-            .is_some_and(|despawning| despawning.contains(&target));
         // SAFETY: `listed` is the component `id`, which `ops` were registered for.
         let len = unsafe { (ops.len)(listed) };
-        if !despawning && len + joining <= leaving && !self.removes.contains(&(target, id)) {
+        if len + joining <= leaving
+            && !self.removes.contains(&(target, id))
+            && !self
+                .despawning
+                .is_some_and(|despawning| despawning.contains(&target))
+        {
             self.removes.push((target, id));
         }
     }
@@ -904,8 +906,9 @@ pub(crate) fn valid_sources(
     sources
 }
 
-/// Every entity linked to `root` through linked relationship targets, transitively, breadth-first, without `root`.
-pub(crate) fn linked_subtree(world: &World, root: Entity) -> Vec<Entity> {
+/// Every entity linked to `root` through linked relationship targets, transitively, breadth-first, without `root`,
+/// and the same entities as a set, with `root`.
+pub(crate) fn linked_subtree(world: &World, root: Entity) -> (Vec<Entity>, EntityHashSet) {
     let mut linked = Vec::new();
     let mut seen = EntityHashSet::default();
     seen.insert(root);
@@ -928,6 +931,7 @@ pub(crate) fn linked_subtree(world: &World, root: Entity) -> Vec<Entity> {
                 {
                     // SAFETY: `listed` is the component `id`, which `ops` were registered for.
                     unsafe {
+                        seen.reserve((ops.len)(listed));
                         (ops.for_each)(listed, &mut |source| {
                             if seen.insert(source) {
                                 linked.push(source);
@@ -940,7 +944,7 @@ pub(crate) fn linked_subtree(world: &World, root: Entity) -> Vec<Entity> {
         next = linked.get(index).copied();
         index += 1;
     }
-    linked
+    (linked, seen)
 }
 
 /// A remover of `entity`'s component `id`, which does not run relationship hooks.
