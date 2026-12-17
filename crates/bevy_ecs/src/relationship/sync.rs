@@ -149,6 +149,19 @@ impl<'a> RelatedChanges<'a> {
         else {
             return;
         };
+        self.relate_with(world, source, id, relationship_target, previous, target);
+    }
+
+    /// As [`Self::relate`], for the relationship `id` whose relationship target is `relationship_target`.
+    fn relate_with(
+        &mut self,
+        world: &World,
+        source: Entity,
+        id: ComponentId,
+        relationship_target: ComponentId,
+        previous: Option<Entity>,
+        target: Option<Entity>,
+    ) {
         let ops = target_ops(world, relationship_target);
         if let Some(previous) = previous {
             self.leave(world, source, relationship_target, ops, previous);
@@ -248,6 +261,7 @@ impl<'a> RelatedChanges<'a> {
     ) {
         let Some(&RelationshipAccessor::Relationship {
             entity_field_offset,
+            relationship_target,
             ..
         }) = world
             .components()
@@ -270,7 +284,14 @@ impl<'a> RelatedChanges<'a> {
             offset: entity_field_offset,
             target,
         });
-        self.relate(world, source, id, Some(previous), Some(target));
+        self.relate_with(
+            world,
+            source,
+            id,
+            relationship_target,
+            Some(previous),
+            Some(target),
+        );
     }
 
     /// Records `entity` losing its component `id`, if it is part of a relationship:
@@ -283,6 +304,7 @@ impl<'a> RelatedChanges<'a> {
         {
             Some(&RelationshipAccessor::Relationship {
                 entity_field_offset,
+                relationship_target,
                 ..
             }) => {
                 let Some(value) = world.get_by_id(entity, id) else {
@@ -290,7 +312,7 @@ impl<'a> RelatedChanges<'a> {
                 };
                 // SAFETY: `value` is the relationship, whose `Entity` field is at `entity_field_offset`.
                 let target = unsafe { *value.byte_add(entity_field_offset).deref::<Entity>() };
-                self.relate(world, entity, id, Some(target), None);
+                self.relate_with(world, entity, id, relationship_target, Some(target), None);
             }
             Some(RelationshipAccessor::RelationshipTarget { .. }) => {
                 self.unrelate_sources(world, entity, id);
