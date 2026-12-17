@@ -11,7 +11,7 @@
 //! [`Insert`]: crate::lifecycle::Insert
 
 use alloc::{format, vec::Vec};
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_ptr::{MovingPtr, OwningPtr, Ptr, PtrMut};
 use core::{mem::ManuallyDrop, ptr::NonNull};
 use log::warn;
@@ -435,7 +435,12 @@ impl<'a> RelatedChanges<'a> {
 
     /// Makes the in-place edits, without triggering anything.
     pub(crate) fn edit_in_place(&self, world: &mut World) {
-        for edit in &self.edits {
+        self.edit(world, |_| true);
+    }
+
+    /// Edits collections in place, as [`Self::edit_in_place`], for the edits `f` returns true for.
+    fn edit(&self, world: &mut World, mut f: impl FnMut(&Edit) -> bool) {
+        for edit in self.edits.iter().filter(|edit| f(edit)) {
             let Ok(mut target) = world.get_entity_mut(edit.target) else {
                 continue;
             };
@@ -466,7 +471,13 @@ impl<'a> RelatedChanges<'a> {
     ///
     /// Returns what [`Self::trigger_after`] must trigger.
     pub(crate) fn write(&self, world: &mut World, caller: MaybeLocation) -> Written {
-        self.edit_in_place(world);
+        if self.removes.is_empty() {
+            self.edit_in_place(world);
+        } else {
+            // Collections removed anyway are left as they are.
+            let removed: HashSet<(Entity, ComponentId)> = self.removes.iter().copied().collect();
+            self.edit(world, |edit| !removed.contains(&(edit.target, edit.id)));
+        }
         for &(entity, id) in &self.removes {
             let Ok(location) = world.entities().get_spawned(entity) else {
                 continue;
