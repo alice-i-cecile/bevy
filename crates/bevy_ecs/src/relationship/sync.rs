@@ -878,7 +878,7 @@ pub(crate) fn valid_sources(
         .get_info(id)
         .and_then(|info| info.relationship_accessor())
         .is_some_and(RelationshipAccessor::allow_self_referential);
-    let mut seen = EntityHashSet::default();
+    let mut seen = EntityHashSet::with_capacity(listed.len());
     let mut sources = Vec::with_capacity(listed.len());
     for &source in listed {
         if !seen.insert(source) {
