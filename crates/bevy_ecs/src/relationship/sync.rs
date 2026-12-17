@@ -935,6 +935,7 @@ pub(crate) fn valid_sources(
 ///
 /// Returns `None` if `ids` include a relationship target `entity` has that lists any source, more than one relationship
 /// `entity` has, or a relationship of `entity` to itself.
+#[inline(always)]
 pub(crate) fn single_target(
     world: &World,
     entity: Entity,
@@ -980,6 +981,7 @@ pub(crate) fn single_target(
 /// when it is not about to be despawned, in which case this changes nothing and returns false.
 ///
 /// Makes no structural change, and registers nothing.
+#[inline]
 pub(crate) fn leave_in_place(
     world: &mut World,
     source: Entity,
