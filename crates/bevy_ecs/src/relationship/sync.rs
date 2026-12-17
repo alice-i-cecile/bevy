@@ -1055,6 +1055,7 @@ pub(crate) fn linked_subtree(world: &World, root: Entity) -> (Vec<Entity>, Entit
 }
 
 /// A remover of `entity`'s component `id`, which does not run relationship hooks.
+#[inline(always)]
 fn remover(world: &mut World, entity: Entity, id: ComponentId) -> Option<BundleRemover<'_>> {
     let location = world.entities().get_spawned(entity).ok()?;
     let bundle = world
@@ -1069,6 +1070,7 @@ fn remover(world: &mut World, entity: Entity, id: ComponentId) -> Option<BundleR
 }
 
 /// An inserter of the component `id` on `entity`, with `entity`'s location, the bundle of `id` and its storage type.
+#[inline(always)]
 fn inserter(
     world: &mut World,
     entity: Entity,
