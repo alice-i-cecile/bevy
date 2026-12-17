@@ -11,6 +11,7 @@
 //! [`Insert`]: crate::lifecycle::Insert
 
 use alloc::{format, vec::Vec};
+use bevy_platform::collections::HashMap;
 use bevy_ptr::{MovingPtr, OwningPtr, Ptr, PtrMut};
 use core::{mem::ManuallyDrop, ptr::NonNull};
 use log::warn;
@@ -71,11 +72,13 @@ pub(crate) type Written = SmallVec<[(Entity, ArchetypeId, BundleId); 1]>;
 /// How a change to one entity affects the entities it is related to.
 #[derive(Default)]
 pub(crate) struct RelatedChanges<'a> {
-    /// Entities about to be despawned by the same operation, which keep relationship targets that end up empty.
+    /// Entities despawned by the same operation, whose components are left as they are.
     despawning: Option<&'a EntityHashSet>,
     edits: SmallVec<[Edit; 2]>,
     /// How many sources leave and join each target, by target and relationship target component.
     counts: SmallVec<[(Entity, ComponentId, usize, usize); 1]>,
+    /// The position of each target in `counts`, once there are too many to search.
+    count_index: HashMap<(Entity, ComponentId), usize>,
     /// Components other entities lose: targets losing their last source, and sources losing their relationship.
     removes: SmallVec<[(Entity, ComponentId); 1]>,
     retargets: SmallVec<[Retarget; 1]>,
@@ -93,17 +96,27 @@ impl<'a> RelatedChanges<'a> {
 
     /// The number of sources leaving and joining `target`'s relationship target `id`.
     fn count(&mut self, target: Entity, id: ComponentId) -> (&mut usize, &mut usize) {
-        let index = match self
-            .counts
-            .iter()
-            .position(|&(counted, counted_id, ..)| counted == target && counted_id == id)
-        {
-            Some(index) => index,
-            None => {
-                self.counts.push((target, id, 0, 0));
-                self.counts.len() - 1
+        const SEARCHED: usize = 16;
+        let found = if self.counts.len() < SEARCHED {
+            self.counts
+                .iter()
+                .position(|&(counted, counted_id, ..)| counted == target && counted_id == id)
+        } else {
+            if self.count_index.is_empty() {
+                self.count_index = (self.counts.iter().enumerate())
+                    .map(|(index, &(counted, counted_id, ..))| ((counted, counted_id), index))
+                    .collect();
             }
+            self.count_index.get(&(target, id)).copied()
         };
+        let index = found.unwrap_or_else(|| {
+            self.counts.push((target, id, 0, 0));
+            let index = self.counts.len() - 1;
+            if index >= SEARCHED {
+                self.count_index.insert((target, id), index);
+            }
+            index
+        });
         let (_, _, leaving, joining) = &mut self.counts[index];
         (leaving, joining)
     }
@@ -219,6 +232,12 @@ impl<'a> RelatedChanges<'a> {
         ops: &RelationshipCollectionOps,
         target: Entity,
     ) {
+        if self
+            .despawning
+            .is_some_and(|despawning| despawning.contains(&target))
+        {
+            return;
+        }
         let Some(listed) = world
             .get_entity(target)
             .ok()
@@ -238,12 +257,8 @@ impl<'a> RelatedChanges<'a> {
         });
         // SAFETY: `listed` is the component `id`, which `ops` were registered for.
         let len = unsafe { (ops.len)(listed) };
-        if len + joining <= leaving
-            && !self.removes.contains(&(target, id))
-            && !self
-                .despawning
-                .is_some_and(|despawning| despawning.contains(&target))
-        {
+        // The last source to leave empties the target, unless another joins after all.
+        if len + joining == leaving {
             self.removes.push((target, id));
         }
     }
@@ -338,7 +353,11 @@ impl<'a> RelatedChanges<'a> {
         // SAFETY: `listed` is the component `id`, which `ops` were registered for.
         unsafe {
             (ops.for_each)(listed, &mut |source| {
-                if source != target {
+                if source != target
+                    && !self
+                        .despawning
+                        .is_some_and(|despawning| despawning.contains(&source))
+                {
                     self.removes.push((source, relationship));
                 }
             });
@@ -984,8 +1003,8 @@ pub(crate) fn single_target(
     single
 }
 
-/// Stops `target`'s relationship target `id` listing `source`, in place, unless that would leave it empty
-/// when it is not about to be despawned, in which case this changes nothing and returns false.
+/// Stops `target`'s relationship target `id` listing `source`, in place, unless that would leave it empty,
+/// in which case this changes nothing and returns false.
 ///
 /// Makes no structural change, and registers nothing.
 #[inline]
@@ -994,7 +1013,6 @@ pub(crate) fn leave_in_place(
     source: Entity,
     target: Entity,
     id: ComponentId,
-    despawning: Option<&EntityHashSet>,
 ) -> bool {
     let ops = *target_ops(world, id);
     let Ok(mut target_mut) = world.get_entity_mut(target) else {
@@ -1005,7 +1023,7 @@ pub(crate) fn leave_in_place(
     };
     // SAFETY: `listed` is the component `id`, which `ops` were registered for.
     let len = unsafe { (ops.len)(listed.as_ref()) };
-    if len <= 1 && !despawning.is_some_and(|despawning| despawning.contains(&target)) {
+    if len <= 1 {
         return false;
     }
     // SAFETY: As above.
@@ -1013,13 +1031,35 @@ pub(crate) fn leave_in_place(
     true
 }
 
-/// Every entity linked to `root` through linked relationship targets, transitively, breadth-first, without `root`,
-/// and the same entities as a set, with `root`.
-pub(crate) fn linked_subtree(world: &World, root: Entity) -> (Vec<Entity>, EntityHashSet) {
+/// Every entity linked to `roots` through linked relationship targets, transitively, breadth-first, without the roots
+/// it lists first, those roots, and all of these entities as a set.
+///
+/// Roots linked to another root are listed among the linked entities, so that reversing the order puts every entity
+/// before those it is linked to.
+pub(crate) fn linked_subtree(
+    world: &World,
+    roots: &[Entity],
+) -> (Vec<Entity>, Vec<Entity>, EntityHashSet) {
+    let (linked, seen, nested) = walk_linked(world, roots);
+    let outer: Vec<Entity> = roots
+        .iter()
+        .filter(|&root| !nested.contains(root))
+        .copied()
+        .collect();
+    if nested.is_empty() || outer.is_empty() {
+        return (linked, roots.to_vec(), seen);
+    }
+    let (linked, seen, _) = walk_linked(world, &outer);
+    (linked, outer, seen)
+}
+
+/// Walks [`linked_subtree`] from `roots`, also returning the roots found linked to another root.
+fn walk_linked(world: &World, roots: &[Entity]) -> (Vec<Entity>, EntityHashSet, EntityHashSet) {
     let mut linked = Vec::new();
-    let mut seen = EntityHashSet::default();
-    seen.insert(root);
-    let mut next = Some(root);
+    let mut seen: EntityHashSet = roots.iter().copied().collect();
+    let mut nested = EntityHashSet::default();
+    let mut pending = roots.iter().copied();
+    let mut next = pending.next();
     let mut index = 0;
     while let Some(entity) = next {
         if let Ok(entity) = world.get_entity(entity)
@@ -1042,16 +1082,23 @@ pub(crate) fn linked_subtree(world: &World, root: Entity) -> (Vec<Entity>, Entit
                         (ops.for_each)(listed, &mut |source| {
                             if seen.insert(source) {
                                 linked.push(source);
+                            } else if roots.len() > 1
+                                && source != entity.id()
+                                && roots.contains(&source)
+                            {
+                                nested.insert(source);
                             }
                         });
                     }
                 }
             }
         }
-        next = linked.get(index).copied();
-        index += 1;
+        next = pending.next().or_else(|| {
+            index += 1;
+            linked.get(index - 1).copied()
+        });
     }
-    (linked, seen)
+    (linked, seen, nested)
 }
 
 /// A remover of `entity`'s component `id`, which does not run relationship hooks.

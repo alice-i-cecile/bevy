@@ -272,6 +272,81 @@ fn linked_despawn() {
 }
 
 #[test]
+fn linked_despawn_is_one_operation() {
+    let (mut world, log) = watched_world();
+    let root = world.spawn_empty().id();
+    let [a, b] = [
+        world.spawn(ChildOf(root)).id(),
+        world.spawn(ChildOf(root)).id(),
+    ];
+    let liked = world.spawn_empty().id();
+    world.entity_mut(b).insert(Likes(liked));
+    let fan = world.spawn(Likes(a)).id();
+    // Every despawn trigger sees the tree intact.
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let seen = listed.clone();
+    world.add_observer(move |_: On<Despawn<ChildOf>>, children: Query<&Children>| {
+        seen.lock()
+            .unwrap()
+            .push(children.get(root).map_or(0, |c| c.len()));
+    });
+    events(&log);
+    world.despawn(root);
+    assert_consistent(&mut world, &log);
+    assert_eq!(*listed.lock().unwrap(), vec![2, 2]);
+    assert!(!world.entity(liked).contains::<LikedBy>());
+    assert!(!world.entity(fan).contains::<Likes>());
+    // Entities outside the operation lose what it takes from them after every despawn trigger.
+    let seen = events(&log);
+    let last_despawn = seen.iter().rposition(|e| e.starts_with("Despawn")).unwrap();
+    for lost in [
+        format!("Discard LikedBy {liked}"),
+        format!("Discard Likes {fan}"),
+    ] {
+        assert!(seen.iter().position(|e| *e == lost).unwrap() > last_despawn);
+    }
+
+    let parent = world.spawn_empty().id();
+    let [c, d] = [
+        world.spawn(ChildOf(parent)).id(),
+        world.spawn(ChildOf(parent)).id(),
+    ];
+    let parent_listed = Arc::new(Mutex::new(Vec::new()));
+    let seen = parent_listed.clone();
+    world.add_observer(move |_: On<Despawn<ChildOf>>, children: Query<&Children>| {
+        seen.lock()
+            .unwrap()
+            .push(children.get(parent).map_or(0, |c| c.len()));
+    });
+    events(&log);
+    world.entity_mut(parent).despawn_children();
+    assert_consistent(&mut world, &log);
+    assert!(world.get_entity(c).is_err() && world.get_entity(d).is_err());
+    assert!(!world.entity(parent).contains::<Children>());
+    assert_eq!(*parent_listed.lock().unwrap(), vec![2, 2]);
+    let seen = events(&log);
+    let last_despawn = seen.iter().rposition(|e| e.starts_with("Despawn")).unwrap();
+    let discard = format!("Discard Children {parent}");
+    assert!(seen.iter().position(|e| *e == discard).unwrap() > last_despawn);
+
+    // Sources linked to other sources are still despawned before them.
+    let liked = world.spawn_empty().id();
+    let inner = world.spawn(Likes(liked)).id();
+    let outer = world.spawn(Likes(liked)).id();
+    world.entity_mut(inner).insert(ChildOf(outer));
+    events(&log);
+    world.entity_mut(liked).despawn_related::<LikedBy>();
+    assert_consistent(&mut world, &log);
+    assert!(world.get_entity(inner).is_err() && world.get_entity(outer).is_err());
+    let seen = events(&log);
+    let position = |event: String| seen.iter().position(|e| *e == event).unwrap();
+    assert!(
+        position(format!("Despawn ChildOf {inner}"))
+            < position(format!("Despawn Children {outer}"))
+    );
+}
+
+#[test]
 fn inserting_a_target_sets_its_sources() {
     let (mut world, log) = watched_world();
     let [liked, other, a, b, c] = core::array::from_fn(|_| world.spawn_empty().id());

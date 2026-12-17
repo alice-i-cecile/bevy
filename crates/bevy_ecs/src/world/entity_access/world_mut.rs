@@ -6,9 +6,7 @@ use crate::{
     },
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{Component, ComponentId, Components, Mutable, StorageType},
-    entity::{
-        Entity, EntityCloner, EntityClonerBuilder, EntityHashSet, EntityLocation, OptIn, OptOut,
-    },
+    entity::{Entity, EntityCloner, EntityClonerBuilder, EntityLocation, OptIn, OptOut},
     event::{EntityEvent, EventTriggerState},
     observer::IntoEntityObserver,
     query::{
@@ -1290,7 +1288,7 @@ impl<'w> EntityWorldMut<'w> {
         remover.trigger_before_remove(entity, caller);
         if let Some((target, id)) = single
             // SAFETY: Editing a collection in place makes no structural change.
-            && leave_in_place(unsafe { remover.world_mut() }, entity, target, id, None)
+            && leave_in_place(unsafe { remover.world_mut() }, entity, target, id)
         {
             // SAFETY:
             // - `location` is this entity's current location, in the remover's archetype.
@@ -1917,78 +1915,38 @@ impl<'w> EntityWorldMut<'w> {
     fn despawn_with_relationships(&mut self, location: EntityLocation, caller: MaybeLocation) {
         if self.world.archetypes[location.archetype_id].has_linked_relationship_targets() {
             self.despawn_linked(caller);
-        }
-        let Some(location) = self.location else {
-            return;
-        };
-        if self.world.archetypes[location.archetype_id].has_relationships() {
-            self.despawn_relating(location, caller, None);
         } else {
-            self.trigger_before_despawn(caller);
-            self.despawn_no_free_no_flush_untriggered(caller);
+            self.despawn_relating(location, caller);
         }
     }
 
-    /// Despawns every entity linked to this one through its linked relationship targets, leaves first,
-    /// each in its own operation that keeps both sides of its relationships in sync.
-    ///
-    /// Relationship targets of entities being despawned this way are kept until they are despawned, even if they end up empty.
-    /// The linked entities are freed once commands have been applied.
+    /// Despawns this entity and every entity linked to it, as one operation: see [`despawn_linked`].
     #[inline(never)]
     fn despawn_linked(&mut self, caller: MaybeLocation) {
-        let (linked, despawning) = linked_subtree(self.world, self.entity);
-        // Despawning gives each entity a new generation, which is what gets freed.
-        let mut despawned = Vec::with_capacity(linked.len());
-        for &entity in linked.iter().rev() {
-            let Ok(location) = self.world.entities().get_spawned(entity) else {
-                continue;
-            };
-            let relates = self.world.archetypes[location.archetype_id].has_relationships();
-            // SAFETY: `location` is `entity`'s current location.
-            let mut linked = unsafe { EntityWorldMut::new(self.world, entity, Some(location)) };
-            if relates {
-                linked.despawn_relating(location, caller, Some(&despawning));
-            } else {
-                linked.trigger_before_despawn(caller);
-                linked.despawn_no_free_no_flush_untriggered(caller);
-            }
-            despawned.push(linked.entity);
+        if let Some(&entity) = despawn_linked(self.world, &[self.entity], caller).first() {
+            self.entity = entity;
         }
-        self.world.commands().queue(move |world: &mut World| {
-            for entity in despawned {
-                // A command may have respawned the entity; only free it if it is still empty.
-                if let Ok(None) = world.entities.get(entity) {
-                    world.entity_allocator.free(entity);
-                }
-            }
-        });
-        self.location = self.world.entities().get_spawned(self.entity).ok();
+        self.location = None;
     }
 
     /// Despawns this entity, at `location`, which has relationships:
     /// each of its targets stops listing it, and each of its sources loses its relationship.
     #[inline(never)]
-    fn despawn_relating(
-        &mut self,
-        location: EntityLocation,
-        caller: MaybeLocation,
-        despawning: Option<&EntityHashSet>,
-    ) {
+    fn despawn_relating(&mut self, location: EntityLocation, caller: MaybeLocation) {
         // Lifecycle triggers cannot make structural changes, so planning after them sees what the write will.
         self.trigger_before_despawn(caller);
         let world: &World = self.world;
         let archetype = &world.archetypes[location.archetype_id];
         if let Some((target, id)) =
             single_target(world, self.entity, archetype.components().iter().copied())
-            && leave_in_place(self.world, self.entity, target, id, despawning)
+            && leave_in_place(self.world, self.entity, target, id)
         {
             self.despawn_no_free_no_flush_untriggered(caller);
             return;
         }
         let world: &World = self.world;
         let archetype = &world.archetypes[location.archetype_id];
-        let mut changes =
-            despawning.map_or_else(RelatedChanges::default, RelatedChanges::despawning);
+        let mut changes = RelatedChanges::default();
         for &id in archetype.components() {
             changes.unrelate(world, self.entity, id);
         }
@@ -2619,6 +2577,64 @@ impl<'w> EntityWorldMut<'w> {
         });
         self
     }
+}
+
+/// Despawns `roots` and every entity linked to them through linked relationship targets, as one operation.
+///
+/// Every entity's [`Despawn`](crate::lifecycle::Despawn), [`Discard`](crate::lifecycle::Discard) and
+/// [`Remove`](crate::lifecycle::Remove) are triggered first, children first, while all of them still exist.
+/// Then entities outside the operation lose what it takes from them, and everything is despawned at once.
+///
+/// Returns the new generation of each root that was spawned and is not linked to another root, which, unlike the
+/// other entities, is not freed.
+/// The linked entities are freed once commands have been applied.
+pub(crate) fn despawn_linked(
+    world: &mut World,
+    roots: &[Entity],
+    caller: MaybeLocation,
+) -> SmallVec<[Entity; 1]> {
+    let (linked, outer, despawning) = linked_subtree(world, roots);
+    let roots = &outer;
+    let order = || linked.iter().rev().chain(roots.iter().rev()).copied();
+    for entity in order() {
+        if let Ok(location) = world.entities().get_spawned(entity) {
+            // SAFETY: `location` is `entity`'s current location.
+            unsafe { EntityWorldMut::new(world, entity, Some(location)) }
+                .trigger_before_despawn(caller);
+        }
+    }
+    let mut changes = RelatedChanges::despawning(&despawning);
+    for entity in order() {
+        if let Ok(entity_ref) = world.get_entity(entity)
+            && entity_ref.archetype().has_relationships()
+        {
+            for &id in entity_ref.archetype().components() {
+                changes.unrelate(world, entity, id);
+            }
+        }
+    }
+    changes.trigger_before(world, caller);
+    // Despawning gives each entity a new generation, which is what gets freed.
+    let mut despawn = |entity| {
+        let location = world.entities().get_spawned(entity).ok()?;
+        // SAFETY: `location` is `entity`'s current location.
+        let mut entity_mut = unsafe { EntityWorldMut::new(world, entity, Some(location)) };
+        entity_mut.despawn_no_free_no_flush_untriggered(caller);
+        Some(entity_mut.entity)
+    };
+    let despawned: Vec<Entity> = linked.iter().rev().filter_map(|&e| despawn(e)).collect();
+    let despawned_roots = roots.iter().rev().filter_map(|&e| despawn(e)).collect();
+    let written = changes.write(world, caller);
+    RelatedChanges::trigger_after(world, &written, caller);
+    world.commands().queue(move |world: &mut World| {
+        for entity in despawned {
+            // A command may have respawned the entity; only free it if it is still empty.
+            if let Ok(None) = world.entities.get(entity) {
+                world.entity_allocator.free(entity);
+            }
+        }
+    });
+    despawned_roots
 }
 
 impl<'w> From<EntityWorldMut<'w>> for EntityRef<'w> {

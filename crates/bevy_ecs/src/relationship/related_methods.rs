@@ -5,7 +5,7 @@ use crate::{
     prelude::Children,
     relationship::{Relationship, RelationshipSourceCollection, RelationshipTarget},
     system::{Commands, EntityCommands},
-    world::{EntityWorldMut, World},
+    world::{despawn_linked, EntityWorldMut, World},
 };
 use bevy_platform::prelude::{Box, Vec};
 use core::marker::PhantomData;
@@ -225,15 +225,16 @@ impl<'w> EntityWorldMut<'w> {
     /// This entity will not be despawned.
     pub fn despawn_related<S: RelationshipTarget>(&mut self) -> &mut Self {
         if let Some(sources) = self.get::<S>() {
-            // We have to collect here to defer removal, allowing observers and hooks to see this data
-            // before it is finally removed.
             let sources = sources.iter().collect::<Vec<_>>();
+            let caller = MaybeLocation::caller();
             self.world_scope(|world| {
-                // Reversed to avoid left-shift overhead; see benchmarks in https://github.com/bevyengine/bevy/pull/27025.
-                for entity in sources.into_iter().rev() {
-                    if let Ok(entity_mut) = world.get_entity_mut(entity) {
-                        entity_mut.despawn();
-                    };
+                let despawned = despawn_linked(world, &sources, caller);
+                world.flush();
+                for entity in despawned {
+                    // A command may have respawned the entity; only free it if it is still empty.
+                    if let Ok(None) = world.entities.get(entity) {
+                        world.entity_allocator.free(entity);
+                    }
                 }
             });
         }

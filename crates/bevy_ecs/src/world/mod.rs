@@ -18,7 +18,7 @@ pub use crate::{
 };
 pub use bevy_ecs_macros::FromWorld;
 pub use deferred_world::DeferredWorld;
-pub(crate) use entity_access::DynamicInsertBundle;
+pub(crate) use entity_access::{despawn_linked, DynamicInsertBundle};
 pub use entity_access::{
     ComponentEntry, DynamicComponentFetch, EntityMut, EntityMutExcept, EntityRef, EntityRefExcept,
     EntityWorldMut, FilteredEntityMut, FilteredEntityRef, OccupiedComponentEntry,
