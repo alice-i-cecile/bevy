@@ -16,8 +16,8 @@ use crate::{
     relationship::{
         sync::{
             bundle_values, invalid_target, leave_in_place, linked_subtree, plan_inserted,
-            reset_bundle_values, single_target, valid_sources, BundleValues, PendingBundle,
-            RelatedChanges,
+            reset_bundle_values, single_target, valid_sources, BundleValues, LinkedSubtree,
+            PendingBundle, RelatedChanges,
         },
         RelationshipAccessor,
     },
@@ -2593,22 +2593,22 @@ pub(crate) fn despawn_linked(
     roots: &[Entity],
     caller: MaybeLocation,
 ) -> SmallVec<[Entity; 1]> {
-    let (linked, outer, despawning) = linked_subtree(world, roots);
-    let roots = &outer;
-    let order = || linked.iter().rev().chain(roots.iter().rev()).copied();
-    for entity in order() {
-        if let Ok(location) = world.entities().get_spawned(entity) {
-            // SAFETY: `location` is `entity`'s current location.
-            unsafe { EntityWorldMut::new(world, entity, Some(location)) }
-                .trigger_before_despawn(caller);
-        }
+    let LinkedSubtree {
+        visited,
+        roots,
+        set: despawning,
+    } = linked_subtree(world, roots);
+    // Children first. Triggers make no structural change, so the locations stay valid until the despawns.
+    for &(entity, location) in visited.iter().rev() {
+        // SAFETY: `location` is `entity`'s current location.
+        unsafe { EntityWorldMut::new(world, entity, Some(location)) }
+            .trigger_before_despawn(caller);
     }
     let mut changes = RelatedChanges::despawning(&despawning);
-    for entity in order() {
-        if let Ok(entity_ref) = world.get_entity(entity)
-            && entity_ref.archetype().has_relationships()
-        {
-            for &id in entity_ref.archetype().components() {
+    for &(entity, location) in visited.iter().rev() {
+        let archetype = &world.archetypes()[location.archetype_id];
+        if archetype.has_relationships() {
+            for &id in archetype.components() {
                 changes.unrelate(world, entity, id);
             }
         }
@@ -2622,8 +2622,17 @@ pub(crate) fn despawn_linked(
         entity_mut.despawn_no_free_no_flush_untriggered(caller);
         Some(entity_mut.entity)
     };
-    let despawned: Vec<Entity> = linked.iter().rev().filter_map(|&e| despawn(e)).collect();
-    let despawned_roots = roots.iter().rev().filter_map(|&e| despawn(e)).collect();
+    let (roots, linked) = visited.split_at(roots);
+    let despawned: Vec<Entity> = linked
+        .iter()
+        .rev()
+        .filter_map(|&(e, _)| despawn(e))
+        .collect();
+    let despawned_roots = roots
+        .iter()
+        .rev()
+        .filter_map(|&(e, _)| despawn(e))
+        .collect();
     let written = changes.write(world, caller);
     RelatedChanges::trigger_after(world, &written, caller);
     world.commands().queue(move |world: &mut World| {
