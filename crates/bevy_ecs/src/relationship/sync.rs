@@ -12,7 +12,7 @@
 
 use alloc::{format, vec::Vec};
 use bevy_ptr::{MovingPtr, OwningPtr, Ptr, PtrMut};
-use core::ptr::NonNull;
+use core::{mem::ManuallyDrop, ptr::NonNull};
 use log::warn;
 use smallvec::SmallVec;
 
@@ -836,6 +836,8 @@ pub(crate) unsafe fn plan_inserted<'a, 'v, T: Bundle>(
     changes: &mut RelatedChanges<'static>,
 ) -> (BundleId, PendingBundle<'a, 'v, T>) {
     let first_required = values.len();
+    // Planning may drop values in place: if it panics, the bundle must be leaked rather than dropped again.
+    let typed = typed.map(ManuallyDrop::new);
     // SAFETY: Forwarded from the caller.
     let planned = unsafe {
         let required = construct_required_relationships(world, entity, bundle_id, values);
@@ -850,7 +852,7 @@ pub(crate) unsafe fn plan_inserted<'a, 'v, T: Bundle>(
             changes,
         )
     };
-    let bundle = match typed {
+    let bundle = match typed.map(ManuallyDrop::into_inner) {
         Some(typed) if planned == bundle_id => PendingBundle::Typed(typed),
         typed => {
             if let Some(typed) = typed {
