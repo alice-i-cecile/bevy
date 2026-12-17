@@ -59,7 +59,8 @@ use crate::{
     world::{
         command_queue::CommandQueueRunner,
         error::{
-            EntityDespawnError, EntityMutableFetchError, TryInsertBatchError, TryRunScheduleError,
+            EntityDespawnError, EntityMutableFetchError, ModifyComponentError, TryInsertBatchError,
+            TryRunScheduleError,
         },
     },
 };
@@ -1395,7 +1396,7 @@ impl World {
     }
 
     /// Temporarily removes a [`Component`] `T` from the provided [`Entity`] and
-    /// runs the provided closure on it, returning the result if `T` was available.
+    /// runs the provided closure on it, returning its result.
     /// This will trigger the `Discard` and `Insert` component hooks without
     /// causing an archetype move, and without needing to clone the component out.
     ///
@@ -1404,6 +1405,16 @@ impl World {
     ///
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut`](World::get_mut).
+    ///
+    /// # Errors
+    ///
+    /// - [`ModifyComponentError::Relationship`] for [`Relationship`](crate::relationship::Relationship)
+    ///   components, whatever the entity, as they would desync from their
+    ///   [`RelationshipTarget`](crate::relationship::RelationshipTarget) if modified in place: insert a new value
+    ///   instead. Relationships are identified by [`Component::relationship_accessor`], which
+    ///   `#[derive(Component)]` provides.
+    /// - [`ModifyComponentError::EntityFetch`] if the entity cannot be fetched.
+    /// - [`ModifyComponentError::MissingComponent`] if the entity does not have the component.
     ///
     /// # Examples
     ///
@@ -1421,9 +1432,10 @@ impl World {
     /// #
     /// world.modify_component(entity, |foo: &mut Foo| {
     ///     foo.0 = true;
-    /// });
+    /// })?;
     /// #
     /// # assert_eq!(world.get::<Foo>(entity), Some(&Foo(true)));
+    /// # Ok::<(), BevyError>(())
     /// ```
     #[inline]
     #[track_caller]
@@ -1431,17 +1443,13 @@ impl World {
         &mut self,
         entity: Entity,
         f: impl FnOnce(&mut T) -> R,
-    ) -> Result<Option<R>, EntityMutableFetchError> {
-        let mut world = DeferredWorld::from(&mut *self);
-
-        let result = world.modify_component_with_relationship_hook_mode(
-            entity,
-            RelationshipHookMode::Run,
-            f,
-        )?;
-
-        self.flush();
-        Ok(result)
+    ) -> Result<R, ModifyComponentError> {
+        let component_id = self.register_component::<T>();
+        self.modify_component_by_id(entity, component_id, |component| {
+            // SAFETY: `component_id` is the id of `T`.
+            let mut component = unsafe { component.with_type::<T>() };
+            f(&mut component)
+        })
     }
 
     /// Temporarily removes a [`Component`] identified by the provided
@@ -1456,6 +1464,10 @@ impl World {
     /// If you do not need to ensure the above hooks are triggered, and your component
     /// is mutable, prefer using [`get_mut_by_id`](World::get_mut_by_id).
     ///
+    /// # Errors
+    ///
+    /// As for [`modify_component`](World::modify_component).
+    ///
     /// You should prefer the typed [`modify_component`](World::modify_component)
     /// whenever possible.
     #[inline]
@@ -1465,15 +1477,25 @@ impl World {
         entity: Entity,
         component_id: ComponentId,
         f: impl for<'a> FnOnce(MutUntyped<'a>) -> R,
-    ) -> Result<Option<R>, EntityMutableFetchError> {
+    ) -> Result<R, ModifyComponentError> {
+        if self
+            .components
+            .get_info(component_id)
+            .is_some_and(ComponentInfo::is_relationship)
+        {
+            return Err(ModifyComponentError::Relationship(component_id));
+        }
+
         let mut world = DeferredWorld::from(&mut *self);
 
-        let result = world.modify_component_by_id_with_relationship_hook_mode(
-            entity,
-            component_id,
-            RelationshipHookMode::Run,
-            f,
-        )?;
+        let result = world
+            .modify_component_by_id_with_relationship_hook_mode(
+                entity,
+                component_id,
+                RelationshipHookMode::Run,
+                f,
+            )?
+            .ok_or(ModifyComponentError::MissingComponent(component_id))?;
 
         self.flush();
         Ok(result)
